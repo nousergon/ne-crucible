@@ -13,6 +13,8 @@ const FORCED: f64 = 1e-9;
 /// The budget always leaves a bit more than the trades that must happen.
 const ROOM: f64 = 1e-6;
 const HALVINGS: usize = 50;
+/// New names whose aims differ by less than this want the same weight.
+const TIE: f64 = 1e-9;
 
 /// All that is known of one name on the day. The last two of a book are the benchmark and cash.
 #[derive(Clone, Debug, Default)]
@@ -320,7 +322,7 @@ impl Day<'_> {
         let held = self.held();
         let first = !(0..held.len()).any(|i| self.is_stock(i) && held[i] > 0.0);
         let pace = if first { 1.0 } else { self.settings.aim_adjustment_rate };
-        let step = |pace: f64| self.step(pace, aim, limits, !first);
+        let step = |pace: f64| self.step(pace, aim, limits, !first, &[]);
         let traded = |step: &Step| turnover(&step.weights, &held) - step.dropped;
         let Some(budget) = budget else {
             return Ok((step(pace)?, None));
@@ -341,10 +343,69 @@ impl Day<'_> {
                 high = middle;
             }
         }
+        let best = self.best_forecast_first(low, aim, limits, !first, best, &traded, budget)?;
         Ok((best, Some(budget)))
     }
 
-    fn step(&self, pace: f64, aim: &[f64], limits: &Limits, pace_cash: bool) -> Result<Step, Fault> {
+    /// When the budget is short, new names that want the same weight would be bought in the order rounding noise
+    /// puts them in. They are bought by the best forecast first instead, then by ticker, each while the budget
+    /// lasts (Brian, 2026-12-26).
+    #[allow(clippy::too_many_arguments)]
+    fn best_forecast_first(
+        &self,
+        pace: f64,
+        aim: &[f64],
+        limits: &Limits,
+        pace_cash: bool,
+        best: Step,
+        traded: &impl Fn(&Step) -> f64,
+        budget: f64,
+    ) -> Result<Step, Fault> {
+        let new = |i: usize| self.is_stock(i) && self.stocks[i].held <= 0.0 && aim[i] >= self.settings.min_position_pct;
+        let mut settle: Vec<Option<bool>> = vec![None; self.stocks.len()];
+        let mut ties: Vec<usize> = Vec::new();
+        for i in (0..self.stocks.len()).filter(|i| new(*i)) {
+            let same = |j: usize| j != i && new(j) && (aim[j] - aim[i]).abs() <= TIE;
+            let bought = |j: usize| best.weights[j] > 0.0;
+            let group: Vec<usize> = (0..self.stocks.len()).filter(|j| *j == i || same(*j)).collect();
+            if group.len() > 1 && group.iter().any(|j| !bought(*j)) {
+                ties.push(i);
+            }
+        }
+        if ties.is_empty() {
+            return Ok(best);
+        }
+        for &i in &ties {
+            settle[i] = Some(false);
+        }
+        ties.sort_by(|a, b| self.stocks[*b].alpha.total_cmp(&self.stocks[*a].alpha).then(a.cmp(b)));
+        let mut chosen = self.step(pace, aim, limits, pace_cash, &settle)?;
+        if traded(&chosen) > budget {
+            // Leaving the tied names out moves the rest more than the budget allows; the step stands.
+            return Ok(best);
+        }
+        for i in ties {
+            settle[i] = Some(true);
+            let tried = self.step(pace, aim, limits, pace_cash, &settle)?;
+            if traded(&tried) <= budget {
+                chosen = tried;
+            } else {
+                settle[i] = Some(false);
+            }
+        }
+        Ok(chosen)
+    }
+
+    /// `settle` names new names whose fate is decided outside the pace: `true` keeps one at the smallest
+    /// position at least, `false` leaves it out.
+    fn step(
+        &self,
+        pace: f64,
+        aim: &[f64],
+        limits: &Limits,
+        pace_cash: bool,
+        settle: &[Option<bool>],
+    ) -> Result<Step, Fault> {
         let cash = self.cash();
         let names = 0..self.stocks.len();
         let mut weights = Vec::new();
@@ -363,12 +424,19 @@ impl Day<'_> {
             if i == cash && !pace_cash {
                 weight = aim[i];
             }
+            match settle.get(i).copied().flatten() {
+                Some(true) => weight = weight.max(self.settings.min_position_pct),
+                // Left out like a position too small to keep: its weight is excused from the budget the same way.
+                Some(false) => dropped += std::mem::take(&mut weight),
+                None => {}
+            }
             let small = i != cash && limits.least[i] <= 0.0 && weight > 0.0 && weight < self.settings.min_position_pct;
             if small {
                 dropped += std::mem::take(&mut weight);
             }
             weights.push(weight);
-            moves.push(i != cash && !must && !negative && !small);
+            let left_out = settle.get(i).copied().flatten() == Some(false);
+            moves.push(i != cash && !must && !negative && !small && !left_out);
         }
         let rest = 1.0 - sum(weights.iter().copied());
         if rest > 0.0 {

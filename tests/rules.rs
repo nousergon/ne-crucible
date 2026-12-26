@@ -326,3 +326,22 @@ fn an_exit_or_a_small_remainder_that_the_days_volume_changes() {
     assert!(volume(0.20, 1.0, true) < 1e-9);
     assert!((volume(0.02, 0.005, false) - 0.01).abs() < 1e-6);
 }
+
+#[test]
+fn a_tie_between_new_names_left_to_rounding() {
+    // Brian, 2026-12-26: two new names want the same capped weight and the budget pays for one. The better
+    // forecast is bought; with equal forecasts, the first by ticker. Without the rule neither is bought, or
+    // rounding picks one.
+    let tie = |alpha_4: f64, alpha_5: f64| {
+        let mut stocks = holding(stocks());
+        for (i, alpha) in [(4, alpha_4), (5, alpha_5)] {
+            stocks[i].most = 0.02;
+            stocks[i].alpha = alpha;
+        }
+        build(&stocks, &base_settings("  max_daily_turnover: 0.138"), 1.0)
+    };
+    let equal = tie(0.051, 0.051);
+    assert!(equal[4] > 0.0 && equal[5] < 1e-9, "{equal:?}");
+    let better = tie(0.051, 0.052);
+    assert!(better[5] > 0.0 && better[4] < 1e-9, "{better:?}");
+}
