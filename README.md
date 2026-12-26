@@ -1,28 +1,35 @@
-# template-rust
+# ne-crucible
 
-The starting point for a new Rust repository: no unsafe code, no warnings, one check command, one CI job.
+Builds the day's stock portfolio from plain files: the book held, a model's alphas, and the strategy's settings. It
+is the Rust rebuild of the calculating part of [Crucible](https://github.com/nousergon/crucible), checked against the
+books Crucible made.
 
-## Start a repository from it
+## Status
 
-Use the command in [template-typescript](https://github.com/nousergon/template-typescript#start-a-repository-from-it), which also sets what GitHub does not copy: description, topics, labels, merge rules and required checks. Its last line becomes:
-
-```
-setup template-rust NAME 'What it does, in one sentence' '["rust","TOPIC"]' )
-```
-
-Then put its name in `Cargo.toml`, run `cargo build`, and replace this file, `ARCHITECTURE.md` and `src/main.rs`.
+The portfolio step only. Features, rankings and a daily read-only run come next. Nothing here sends an order.
 
 ## Use
 
-Needs [rustup](https://rustup.rs) and `make`. The first `cargo` command installs the Rust version named in `rust-toolchain.toml`.
+Needs [rustup](https://rustup.rs) and `make`. The first `cargo` command installs the Rust version named in
+`rust-toolchain.toml`.
 
-| Command      | What it does                                             |
-| ------------ | -------------------------------------------------------- |
-| `cargo run`  | Run the program                                          |
-| `make check` | Format, lint, types and tests. CI runs the same command. |
-| `make fix`   | Fix format and simple lint findings                      |
+| Command | What it does |
+| --- | --- |
+| `cargo run --release -- compare DAYS_FOLDER DAY...` | Build each recorded day again and compare it with the recorded book. One JSON line per day; exit 1 if one differs |
+| `make check` | Format, lint and tests. CI runs the same command |
 
-## What is not here
+A recorded day is a folder of Crucible's files for one day: `input_session_inputs.json`, `input_hard_risk.json`,
+`input_s_params.yaml`, `input_s_arm.yaml`, `input_panel.parquet`, `input_features.parquet` and
+`result_order_book.json`. Recorded days hold positions and signals, so they live with the operator, never here.
 
-- Release files are added when a program needs them. The standard tool is [dist](https://github.com/axodotdev/cargo-dist).
-- License checks on dependencies, with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), are added with the first release. GitHub's alerts cover known vulnerabilities until then.
+A day passes when every order is within one share of the recorded one, the same names trade, and every alpha rank is
+the same.
+
+## Where each rule is tested
+
+`tests/rules.rs` has one small invented day per rule, named for the failure it prevents. The rule numbers (E10,
+E12, ...) are those of the operator's rules list and also appear in the code's comments.
+
+## License
+
+AGPL-3.0-or-later, like Crucible.
