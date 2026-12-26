@@ -1,4 +1,4 @@
-//! `ne-crucible compare|features|members|session DAYS_FOLDER DAY...` or `write-features DAY_FOLDER OUT_FILE`: builds each recorded day's book, features,
+//! `ne-crucible compare|features|members|session|chain DAYS_FOLDER DAY...` or `write-features DAY_FOLDER OUT_FILE`: builds each recorded day's book, features,
 //! universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
 //! line per day and exits with 1 if a day differs or can't be read.
 
@@ -9,14 +9,35 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE";
+const USAGE: &str =
+    "usage: compare|features|members|session|chain DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 
 /// Builds one recorded day and returns whether it came out the same.
 fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
+    compare_book(folder, recorded::read(folder)?, Instant::now())
+}
+
+/// Builds one recorded day from its prices, company records and model scores through features, the cut and
+/// the session to the book, and returns whether the book came out the same as the recorded one. The book
+/// held, the hard-risk decision and the settings are the recorded ones.
+fn compare_chain(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
-    let record = recorded::read(folder)?;
+    let day = recorded::read_features(folder)?;
+    let built = features::build(&day.bars, &day.day, &day.companies, liquidity_floor()?)?;
+    let (cut, _) = recorded::read_members(folder)?;
+    let members = rankings::members(&built, &cut)?;
+    let (scores, _, stances) = recorded::read_session(folder)?;
+    let mut session = session::build(&scores, &members, &day.bars, &built, &day.day);
+    if !stances {
+        // The engine sized every name in full before 2026-12-22.
+        session.stance_cap.fill(1.0);
+    }
+    compare_book(folder, recorded::read_built(folder, &session)?, start)
+}
+
+fn compare_book(folder: &Path, record: recorded::Record, start: Instant) -> Result<bool, Box<dyn Error>> {
     let day = Day {
         stocks: &record.stocks,
         settings: &record.settings,
@@ -170,6 +191,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         "features" => compare_features,
         "members" => compare_members,
         "session" => compare_session,
+        "chain" => compare_chain,
         _ => return Err(USAGE.into()),
     };
     if days.is_empty() {

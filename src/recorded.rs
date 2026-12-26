@@ -190,7 +190,25 @@ fn returns(file: &Path, day: &str, names: &[String]) -> Result<Vec<Vec<f64>>, Fa
 }
 
 pub fn read(folder: &Path) -> Result<Record, Fault> {
-    let session: Session = json(&folder.join("input_session_inputs.json"))?;
+    assemble(folder, json(&folder.join("input_session_inputs.json"))?)
+}
+
+/// A recorded day with the session built here in place of the recorded one: the book's other inputs (the
+/// book held, prices, hard-risk decision, settings) are the recorded ones.
+pub fn read_built(folder: &Path, built: &crate::session::Session) -> Result<Record, Fault> {
+    assemble(
+        folder,
+        Session {
+            tickers: built.tickers.clone(),
+            alpha_hat: built.alpha.clone(),
+            alpha_uncertainty: built.spread.clone(),
+            eligibility: built.eligible.clone(),
+            stance_caps: built.stance_cap.clone(),
+        },
+    )
+}
+
+fn assemble(folder: &Path, session: Session) -> Result<Record, Fault> {
     let names = session.tickers.len();
     let lengths = [
         session.alpha_hat.len(),
@@ -517,11 +535,12 @@ pub fn read_members(folder: &Path) -> Result<(crate::rankings::Cut, Vec<String>)
 
 /// A recorded day's model scores, the session the engine built from them, and whether that engine sized
 /// names by stance (before 2026-12-22 every cap was 1).
-pub fn read_session(folder: &Path) -> Result<(BTreeMap<String, f64>, crate::session::Session, bool), Fault> {
+pub fn read_session(folder: &Path) -> Result<(crate::model::Scores, crate::session::Session, bool), Fault> {
     #[derive(Deserialize)]
     struct Recorded {
         tickers: Vec<String>,
         alpha_hat: Vec<f64>,
+        alpha_uncertainty: Option<Vec<f64>>,
         eligibility: Vec<bool>,
         stance_caps: Vec<f64>,
         stance_caps_source: String,
@@ -533,8 +552,9 @@ pub fn read_session(folder: &Path) -> Result<(BTreeMap<String, f64>, crate::sess
     let session = crate::session::Session {
         tickers: r.tickers,
         alpha: r.alpha_hat,
+        spread: r.alpha_uncertainty,
         eligible: r.eligibility,
         stance_cap: r.stance_caps,
     };
-    Ok((scores.alpha, session, stances))
+    Ok((scores, session, stances))
 }
