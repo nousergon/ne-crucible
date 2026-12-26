@@ -309,3 +309,20 @@ fn a_cut_cap_that_the_days_volume_cant_reach() {
     let weights = build(&stocks, &base_settings("  max_pct_adv: 0.1"), 1.0);
     assert!((weights[0] - 0.19).abs() < 1e-6, "{weights:?}");
 }
+
+#[test]
+fn an_exit_or_a_small_remainder_that_the_days_volume_changes() {
+    // E21 and E25 with E18: a hard-risk exit is sold whole whatever the volume, and what the volume can't sell
+    // is kept even when it is under the minimum position, instead of being dropped and sold past the limit.
+    let volume = |held: f64, most: f64, exit: bool| {
+        let mut stocks = holding(stocks());
+        stocks[0].held = held;
+        stocks[BENCHMARK].held += 0.20 - held;
+        stocks[0].most = most;
+        stocks[0].exit = exit;
+        stocks[0].volume = Some(100_000.0);
+        build(&stocks, &base_settings("  max_pct_adv: 0.1"), 1.0)[0]
+    };
+    assert!(volume(0.20, 1.0, true) < 1e-9);
+    assert!((volume(0.02, 0.005, false) - 0.01).abs() < 1e-6);
+}

@@ -115,6 +115,14 @@ impl Day<'_> {
         })
     }
 
+    /// The part of a holding that the day's volume can't sell. None of an exit, which is sold whole.
+    fn unsold(&self, i: usize, out: bool) -> f64 {
+        match self.tradable(i) {
+            Some(trade) if !out => (self.stocks[i].held - trade).max(0.0),
+            _ => 0.0,
+        }
+    }
+
     /// The most of a name that may trade today, as a share of the book, when the day's volume limits it.
     fn tradable(&self, i: usize) -> Option<f64> {
         let volume = self.stocks[i]
@@ -153,11 +161,10 @@ impl Day<'_> {
                 (false, true) => cap,
                 (false, false) => cap.min(stock.held),
             };
-            // A sale the day's volume can't take in full goes as far as it can; the rest waits for the next day.
-            let most = match self.tradable(i) {
-                Some(trade) if stock.held - trade > most => stock.held - trade,
-                _ => most,
-            };
+            // A sale the day's volume can't take in full goes as far as it can; the rest is kept for the next day.
+            // A hard-risk or very negative exit is sold whole, whatever the volume.
+            let unsold = self.unsold(i, out);
+            let most = most.max(unsold);
             let room = (most - stock.held).max(0.0);
             let throttled = most.min(stock.held.min(most) + self.buying * room);
             limits.most.push(if i == self.cash() { most } else { throttled });
@@ -178,6 +185,10 @@ impl Day<'_> {
         let kept = sum(limits.least.iter().copied());
         if kept > room {
             limits.least.iter_mut().for_each(|least| *least *= room / kept);
+        }
+        // What the volume can't sell today is kept, however small, and isn't scaled away.
+        for (i, least) in limits.least.iter_mut().enumerate() {
+            *least = least.max(self.unsold(i, limits.out[i]));
         }
         limits
     }
@@ -253,7 +264,7 @@ impl Day<'_> {
                     } else {
                         limits.most[i]
                     },
-                    trade: self.tradable(i),
+                    trade: self.tradable(i).filter(|_| !limits.out[i]),
                     cost,
                 }
             })
