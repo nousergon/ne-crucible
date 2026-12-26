@@ -16,7 +16,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
     Fault,
-    features::{Bar, COMPANY_COLUMNS, Company, Features, Funds, PILLARS},
+    features::{Bar, COMPANY_COLUMNS, Company, Features, Funds},
     portfolio::Stock,
     settings::{self, Recipe, Settings},
 };
@@ -451,42 +451,10 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
 
 /// Every number column of a recorded features file.
 fn recorded_columns() -> Vec<&'static str> {
-    let mut names: Vec<&str> = vec![
-        "close_raw",
-        "dollar_volume_20d_raw",
-        "return_1d_log_return",
-        "momentum_20d_log_return",
-        "return_60d_log_return",
-        "mom_12_1_log_return",
-        "volatility_20d_ratio",
-        "close_to_sma50_ratio",
-        "close_to_sma200_ratio",
-        "rsi_14_ratio",
-        "liquidity_pass_raw",
-        "tech_score_ratio",
-        "momentum_20d_zscore",
-        "return_60d_zscore",
-        "mom_12_1_zscore",
-        "market_return_1d_log_return",
-        "beta_60d_raw",
-        "residual_return_1d_log_return",
-        "residual_vol_20d_ratio",
-        "residual_momentum_252d_skip21d_ratio",
-        "residual_momentum_252d_skip21d_zscore",
-        "momentum_change_21d_log_return",
-        "momentum_change_21d_zscore",
-        "momentum_5d_log_return",
-        "atr_14_ratio",
-        "vol_ratio_10_60_ratio",
-        "dist_from_52w_high_ratio",
-        "dist_from_52w_low_ratio",
-        "sustainable_growth_rate_ratio",
-        "institutional_accumulation_raw",
-        "return_120d_log_return",
-    ];
-    names.extend(COMPANY_COLUMNS);
-    names.extend(PILLARS.iter().map(|(p, _)| *p));
-    names
+    crate::model::COLUMNS
+        .into_iter()
+        .filter(|c| *c != crate::model::SECTOR)
+        .collect()
 }
 
 /// How each feature built here compares with the recorded one: the largest difference, relative to the value
@@ -551,19 +519,16 @@ pub fn read_members(folder: &Path) -> Result<(crate::rankings::Cut, Vec<String>)
 /// names by stance (before 2026-12-22 every cap was 1).
 pub fn read_session(folder: &Path) -> Result<(BTreeMap<String, f64>, crate::session::Session, bool), Fault> {
     #[derive(Deserialize)]
-    struct Scores {
-        predicted_alpha: BTreeMap<String, f64>,
-    }
-    #[derive(Deserialize)]
     struct Recorded {
         tickers: Vec<String>,
         alpha_hat: Vec<f64>,
         eligibility: Vec<bool>,
         stance_caps: Vec<f64>,
         stance_caps_source: String,
+        trading_day: String,
     }
-    let scores: Scores = json(&folder.join("input_predictions.json"))?;
     let r: Recorded = json(&folder.join("input_session_inputs.json"))?;
+    let scores = crate::model::read_scores(&folder.join("input_predictions.json"), &r.trading_day)?;
     let stances = !r.stance_caps_source.starts_with("uniform");
     let session = crate::session::Session {
         tickers: r.tickers,
@@ -571,5 +536,5 @@ pub fn read_session(folder: &Path) -> Result<(BTreeMap<String, f64>, crate::sess
         eligible: r.eligibility,
         stance_cap: r.stance_caps,
     };
-    Ok((scores.predicted_alpha, session, stances))
+    Ok((scores.alpha, session, stances))
 }
