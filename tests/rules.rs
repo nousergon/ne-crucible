@@ -105,7 +105,10 @@ fn build(stocks: &[Stock], settings: &Settings, buying: f64) -> Vec<f64> {
         notional: 1_000_000.0,
         buying,
     };
-    let weights = day.build(&risk()).unwrap();
+    let book = day.build(&risk()).unwrap();
+    // A day that only keeps its book because nothing fitted can't prove a rule.
+    assert!(!book.fallback, "no book fitted: {:?}", book.weights);
+    let weights = book.weights;
     // E11 and the budget of E10, on every day.
     assert!((weights.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{weights:?}");
     assert!(weights.iter().all(|w| *w >= -1e-9), "{weights:?}");
@@ -282,4 +285,27 @@ fn a_setting_that_is_ignored_instead_of_refused() {
     assert!(settings(yaml).is_err());
     let refused = std::panic::catch_unwind(|| base_settings("  vol_target_annual: 0.1"));
     assert!(refused.is_err());
+}
+
+#[test]
+fn a_setting_misspelled_or_out_of_range() {
+    // A key this code doesn't know, or a share of the book outside 0 to 1, is refused rather than read as a default.
+    for more in [
+        "  max_positon_pct: 0.1",
+        "  cash_sleeve_pct: 1.0",
+        "  max_position_pct: 0.0",
+    ] {
+        assert!(std::panic::catch_unwind(|| base_settings(more)).is_err(), "{more}");
+    }
+}
+
+#[test]
+fn a_cut_cap_that_the_days_volume_cant_reach() {
+    // E12 with E18: the cap falls below a holding further than a day's volume can sell. The sale goes as far as the
+    // volume allows, instead of no book fitting and the whole holding being kept.
+    let mut stocks = holding(stocks());
+    stocks[0].most = 0.10;
+    stocks[0].volume = Some(100_000.0);
+    let weights = build(&stocks, &base_settings("  max_pct_adv: 0.1"), 1.0);
+    assert!((weights[0] - 0.19).abs() < 1e-6, "{weights:?}");
 }

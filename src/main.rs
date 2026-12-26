@@ -21,8 +21,8 @@ fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
         notional: record.notional,
         buying: record.buying,
     };
-    let weights = day.build(&Risk::new(&record.returns)?)?;
-    let comparison = recorded::compare(&record, &weights);
+    let book = day.build(&Risk::new(&record.returns)?)?;
+    let comparison = recorded::compare(&record, &book.weights);
     let same = comparison.same();
     let fields = (
         comparison.orders,
@@ -32,9 +32,9 @@ fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let differences = comparison.differences.join("; ");
     let ms = start.elapsed().as_millis();
     if same {
-        info!(day = %folder.display(), orders = fields.0, shares_off = fields.1, weight_off = fields.2, ms, "same");
+        info!(day = %folder.display(), fallback = book.fallback, orders = fields.0, shares_off = fields.1, weight_off = fields.2, ms, "same");
     } else {
-        warn!(day = %folder.display(), orders = fields.0, shares_off = fields.1, weight_off = fields.2, ms, differences, "different");
+        warn!(day = %folder.display(), fallback = book.fallback, orders = fields.0, shares_off = fields.1, weight_off = fields.2, ms, differences, "different");
     }
     Ok(same)
 }

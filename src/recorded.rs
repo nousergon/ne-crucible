@@ -158,6 +158,18 @@ fn returns(file: &Path, day: &str, names: &[String]) -> Result<Vec<Vec<f64>>, Fa
 
 pub fn read(folder: &Path) -> Result<Record, Fault> {
     let session: Session = json(&folder.join("input_session_inputs.json"))?;
+    let names = session.tickers.len();
+    let lengths = [
+        session.alpha_hat.len(),
+        session.eligibility.len(),
+        session.stance_caps.len(),
+        session.alpha_uncertainty.as_ref().map_or(names, Vec::len),
+    ];
+    if lengths.iter().any(|length| *length != names) {
+        return Err(Fault::Input(format!(
+            "the session's lists don't all have {names} names"
+        )));
+    }
     let risk: HardRisk = json(&folder.join("input_hard_risk.json"))?;
     let book: Book = json(&folder.join("result_order_book.json"))?;
     let settings = settings::settings(&fs::read_to_string(folder.join("input_s_params.yaml"))?)?;

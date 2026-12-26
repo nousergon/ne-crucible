@@ -32,6 +32,13 @@ pub struct Stock {
     pub volume: Option<f64>,
 }
 
+/// The day's book, and whether no book fitted the limits so the one held was kept, less what must go.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Book {
+    pub weights: Vec<f64>,
+    pub fallback: bool,
+}
+
 pub struct Day<'a> {
     pub stocks: &'a [Stock],
     pub settings: &'a Settings,
@@ -85,11 +92,14 @@ impl Day<'_> {
         self.buying < 1.0
     }
 
-    pub fn build(&self, risk: &Risk) -> Result<Vec<f64>, Fault> {
+    pub fn build(&self, risk: &Risk) -> Result<Book, Fault> {
         let limits = self.limits();
         let budget = self.budget(&limits);
         let Some(best) = self.solve(&limits, risk)? else {
-            return Ok(self.nearest_to_held(&limits));
+            return Ok(Book {
+                weights: self.nearest_to_held(&limits),
+                fallback: true,
+            });
         };
         let aim = self.clean(best, &limits);
         let (step, budget) = self.towards(&aim, &limits, budget)?;
@@ -99,7 +109,18 @@ impl Day<'_> {
                 "it trades {traded:.6} of the book, over the budget"
             )));
         }
-        Ok(self.without_small_trades(step.weights, &limits))
+        Ok(Book {
+            weights: self.without_small_trades(step.weights, &limits),
+            fallback: false,
+        })
+    }
+
+    /// The most of a name that may trade today, as a share of the book, when the day's volume limits it.
+    fn tradable(&self, i: usize) -> Option<f64> {
+        let volume = self.stocks[i]
+            .volume
+            .filter(|volume| self.is_stock(i) && *volume > 0.0)?;
+        Some(self.settings.max_pct_adv? * volume / self.notional)
     }
 
     /// The rank of each eligible name by its alpha. Equal ones share the better rank.
@@ -131,6 +152,11 @@ impl Day<'_> {
                 (true, _) => 0.0,
                 (false, true) => cap,
                 (false, false) => cap.min(stock.held),
+            };
+            // A sale the day's volume can't take in full goes as far as it can; the rest waits for the next day.
+            let most = match self.tradable(i) {
+                Some(trade) if stock.held - trade > most => stock.held - trade,
+                _ => most,
             };
             let room = (most - stock.held).max(0.0);
             let throttled = most.min(stock.held.min(most) + self.buying * room);
@@ -227,10 +253,7 @@ impl Day<'_> {
                     } else {
                         limits.most[i]
                     },
-                    trade: set
-                        .max_pct_adv
-                        .zip(volume)
-                        .map(|(share, volume)| share * volume / self.notional),
+                    trade: self.tradable(i),
                     cost,
                 }
             })
