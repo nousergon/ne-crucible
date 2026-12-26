@@ -392,13 +392,19 @@ pub fn compare(record: &Record, built: &[f64]) -> Comparison {
                 .differences
                 .push(format!("{name} rank {:?} not {:?}", ranks.get(name), row.alpha_rank));
         }
+        let theirs = row.trade_shares.unwrap_or(0);
         let ours = match row.price {
             Some(price) => trade(weight, row.previous_shares.unwrap_or(0), price, record),
             // Cash and the benchmark have no price, and nobody trades them. Another name without one wasn't wanted.
             None if weight == 0.0 || sentinels.contains(&row.ticker) => 0,
-            None => i64::MAX,
+            None => {
+                comparison.orders += usize::from(theirs != 0);
+                comparison
+                    .differences
+                    .push(format!("{name} wanted at {weight:.4} but recorded with no price"));
+                continue;
+            }
         };
-        let theirs = row.trade_shares.unwrap_or(0);
         comparison.orders += usize::from(theirs != 0);
         let off = ours.saturating_sub(theirs).abs();
         comparison.most_shares_off = comparison.most_shares_off.max(off);
