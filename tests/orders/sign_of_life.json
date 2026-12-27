@@ -1,0 +1,17 @@
+{"common": {"money": 100000.0, "band": 0.02, "max_order": 30000.0, "max_session": 120000.0, "gap": 0.2, "largest": 0.25, "cash_kept": 0.03, "forecasts": {"AAA": 0.01, "BBB": 0.01, "CCC": 0.01, "DDD": 0.01}, "eligible": ["AAA", "BBB", "CCC", "DDD"], "put_off": {}, "inside_band": {}, "weights": {"AAA": 0.1, "BBB": 0.1}, "held": {"AAA": 100, "BBB": 200}, "cash": 0.8, "prices": {"AAA": 100.0, "BBB": 50.0, "CCC": 7.0, "DDD": 2500.0}},
+"cases": [
+{"name": "a day with an order needs no other", "weights": {"AAA": 0.1, "BBB": 0.0}, "inside_band": {"AAA": 0.015}, "expected": "not needed"},
+{"name": "nothing was left out, so there is no order", "expected": "none"},
+{"name": "the largest step wins", "weights": {"AAA": 0.1, "BBB": 0.1, "CCC": 0.0, "DDD": 0.0}, "put_off": {"CCC": 0.018}, "inside_band": {"AAA": -0.011, "BBB": 0.015}, "expected": ["CCC", "buy", 257]},
+{"name": "two equal steps go by name", "inside_band": {"BBB": 0.015, "AAA": 0.015}, "expected": ["AAA", "buy", 15]},
+{"name": "a new name put off is bought up to the band, not whole", "weights": {"AAA": 0.1, "BBB": 0.1, "CCC": 0.0, "DDD": 0.0}, "put_off": {"CCC": 0.09}, "expected": ["CCC", "buy", 285]},
+{"name": "a step down sells", "inside_band": {"AAA": -0.012}, "expected": ["AAA", "sell", 12]},
+{"name": "a buy with a forecast below zero is passed over", "inside_band": {"AAA": 0.015, "BBB": 0.01}, "forecasts": {"AAA": -0.001, "BBB": 0.0}, "expected": ["BBB", "buy", 20]},
+{"name": "a buy of a name that may not be held is passed over", "inside_band": {"AAA": 0.015, "BBB": 0.01}, "eligible": ["BBB"], "expected": ["BBB", "buy", 20]},
+{"name": "a forced name can't be bought", "weights": {"AAA": 0.1, "BBB": 0.1, "CCC": 0.0}, "put_off": {"CCC": 0.018}, "inside_band": {"BBB": 0.01}, "forced": ["CCC"], "expected": ["BBB", "buy", 20]},
+{"name": "no money above what is kept, so only a sell is left", "cash": 0.03, "weights": {"AAA": 0.1, "BBB": 0.1}, "inside_band": {"AAA": 0.015, "BBB": -0.01}, "expected": ["BBB", "sell", 20]},
+{"name": "little money above what is kept makes the buy smaller", "cash": 0.035, "inside_band": {"AAA": 0.015}, "expected": ["AAA", "buy", 5]},
+{"name": "a share that costs more than the step is passed over", "weights": {"AAA": 0.1, "BBB": 0.1, "CCC": 0.0, "DDD": 0.0}, "put_off": {"DDD": 0.019}, "inside_band": {"BBB": 0.01}, "expected": ["BBB", "buy", 20]},
+{"name": "half the room is left in a fall", "weights": {"AAA": 0.1, "BBB": 0.23}, "held": {"AAA": 100, "BBB": 460}, "cash": 0.67, "inside_band": {"BBB": 0.019}, "buy_multiplier": 0.5, "expected": ["BBB", "buy", 20]},
+{"name": "small money needs a step of at least 1,000", "money": 20000.0, "held": {"AAA": 20, "BBB": 40}, "inside_band": {"AAA": 0.06}, "expected": ["AAA", "buy", 10]}
+]}

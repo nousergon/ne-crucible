@@ -14,4 +14,9 @@ One row per module. A new module adds its row.
 | `src/solve.rs` | The one call to the optimizer: the best weights inside the limits |
 | `src/risk.rs` | How the names' returns move together (Ledoit-Wolf shrunk covariance) |
 | `src/settings.rs` | Reading the strategy's settings and cost model; refusing a value that isn't built |
+| `src/orders.rs` | From weights to whole shares: what to sell and buy, in which order, and when to refuse |
+| `src/small_order.rs` | The one small order on a day without any |
+| `src/timing.rs` | Whether now is a good moment for an order, and why |
+| `src/trading_day.rs` | The orders of a day, minute by minute, and the money that buys may spend |
+| `src/stops.rs` | Which stops at the broker to cancel and to place |
 | `src/recorded.rs` | Reading a recorded day of Crucible, and comparing a book built here with its recorded one |
