@@ -2,6 +2,8 @@
 # Builds what a release holds, into `candidate`: the program for Linux as a wheel, and a file that locks it and its
 # installer by hash. Then it installs them the way a server does. Needs the `release-build` group of pyproject.toml.
 set -eu
+# The version goes into Cargo's files for this build only.
+trap 'git checkout -- Cargo.toml Cargo.lock' EXIT
 nousergon-release-channel ensure-version-anchor
 version=$(python -m setuptools_scm)
 # Cargo writes 0.0.1.post2 as 0.0.1-post2.
