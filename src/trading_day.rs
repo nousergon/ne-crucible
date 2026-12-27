@@ -1,7 +1,8 @@
 //! The orders of one day. Each minute it says which go now, so that buys don't spend money that isn't there.
 //!
 //! Orders have no limit price, so all money is counted at the last price seen. An order can still be filled dearer; what
-//! that costs is taken from the buys that come after it.
+//! that costs is taken from the buys that come after it. What an order takes of the cash and of the limit for the day is
+//! answered in one place, `Line::takes`, whether it waits, went or is filled.
 
 use std::collections::BTreeSet;
 
@@ -29,62 +30,40 @@ pub struct Go {
 }
 
 #[derive(Debug)]
-enum State {
-    Waits,
-    /// Its shares, the price when it went, and what has been filled.
-    Went {
-        shares: u64,
-        price: f64,
-        filled: u64,
-        filled_worth: f64,
-    },
-}
-
-#[derive(Debug)]
 struct Line {
     of: Waiting,
     high: Option<f64>,
     low: Option<f64>,
     last: Option<f64>,
-    state: State,
+    /// The price when it went. Until then it waits.
+    went: Option<f64>,
+    filled: u64,
+    /// What the filled shares cost or brought.
+    paid: f64,
 }
 
 impl Line {
-    fn waits(&self) -> bool {
-        matches!(self.state, State::Waits)
-    }
-
     fn price(&self) -> f64 {
         self.last.unwrap_or(self.of.sized)
     }
 
-    /// What the order takes of the money or of the limit for the day: what was paid for the shares that are filled, and
-    /// for the others the price when it went or the last one seen. Never less than all shares at the price when it went.
+    fn sells(&self) -> bool {
+        self.of.order.side == Side::Sell
+    }
+
+    /// The money that all its shares are worth: what was paid for those that are filled, and for the others the last
+    /// price seen, or the one when it went if that was higher. A cheaper fill gives nothing back.
     fn takes(&self) -> f64 {
-        match self.state {
-            State::Waits => 0.0,
-            State::Went {
-                shares,
-                price,
-                filled,
-                filled_worth,
-            } => (shares as f64 * price).max(filled_worth + (shares - filled) as f64 * price.max(self.price())),
-        }
+        let (shares, went) = (self.of.order.shares, self.went.unwrap_or(0.0));
+        let open = (shares - self.filled) as f64 * self.price().max(went);
+        (self.paid + open).max(shares as f64 * went)
     }
 
     fn goes(&mut self, shares: u64, reason: Reason) -> Go {
-        self.state = State::Went {
-            shares,
-            price: self.price(),
-            filled: 0,
-            filled_worth: 0.0,
-        };
-        let order = &self.of.order;
+        self.went = Some(self.price());
+        self.of.order.shares = shares;
         Go {
-            order: Order {
-                shares,
-                ..order.clone()
-            },
+            order: self.of.order.clone(),
             reason,
         }
     }
@@ -128,7 +107,9 @@ impl TradingDay {
             high: None,
             low: None,
             last: None,
-            state: State::Waits,
+            went: None,
+            filled: 0,
+            paid: 0.0,
         };
         Ok(Self {
             timing,
@@ -163,8 +144,8 @@ impl TradingDay {
         let mut go = Vec::new();
         for i in 0..self.lines.len() {
             let line = &self.lines[i];
-            if line.waits()
-                && line.of.order.side == Side::Sell
+            if line.went.is_none()
+                && line.sells()
                 && let Some(reason) = self.reason(line, at, &prices)
             {
                 let line = &mut self.lines[i];
@@ -177,56 +158,41 @@ impl TradingDay {
 
     /// The broker filled so many shares more of an order that went.
     pub fn fill(&mut self, name: &str, more: u64, at: f64) -> Result<(), Fault> {
-        let line = self.lines.iter_mut().find(|line| line.of.order.name == name);
-        let Some(State::Went {
-            shares,
-            filled,
-            filled_worth,
-            ..
-        }) = line.map(|line| &mut line.state)
-        else {
+        let gone = |line: &&mut Line| line.of.order.name == name && line.went.is_some();
+        let Some(line) = self.lines.iter_mut().find(gone) else {
             return Err(Fault::Input(format!("{name} was filled but had no order out")));
         };
-        if more > *shares - *filled || !(at.is_finite() && at > 0.0) {
+        if more > line.of.order.shares - line.filled || !(at.is_finite() && at > 0.0) {
             return Err(Fault::Input(format!("a fill of {name} doesn't fit its order")));
         }
-        *filled += more;
-        *filled_worth += more as f64 * at;
+        line.filled += more;
+        line.paid += more as f64 * at;
         Ok(())
     }
 
     /// What buys may spend now. A sell counts once it is filled, a buy from the moment it goes.
     fn money(&self) -> f64 {
-        let change = |line: &Line| match (&line.state, line.of.order.side) {
-            (State::Waits, _) => 0.0,
-            (State::Went { filled_worth, .. }, Side::Sell) => *filled_worth,
-            (State::Went { .. }, Side::Buy) => -line.takes(),
-        };
-        self.lines.iter().fold(self.cash, |money, line| money + change(line))
+        let gone = self.lines.iter().filter(|line| line.went.is_some());
+        gone.fold(self.cash, |money, line| {
+            money + if line.sells() { line.paid } else { -line.takes() }
+        })
     }
 
-    /// What is left of the limit for the day, with room for the sells that still wait.
+    /// What is left of the limit for the day. A sell keeps its room from the start, a buy from the moment it goes.
     fn session_left(&self) -> f64 {
-        let taken = |line: &Line| match (&line.state, line.of.order.side) {
-            (State::Went { .. }, _) => line.takes(),
-            (State::Waits, Side::Sell) => line.of.order.shares as f64 * line.price(),
-            (State::Waits, Side::Buy) => 0.0,
-        };
-        self.max_session - self.lines.iter().map(taken).sum::<f64>()
+        let taken = self.lines.iter().filter(|line| line.sells() || line.went.is_some());
+        self.max_session - taken.map(Line::takes).sum::<f64>()
     }
 
     /// The buys that go in the minute whose sells were asked for last. Those may have been filled since.
     pub fn buys(&mut self) -> Result<Vec<Go>, Fault> {
         let asked = self.minute.take();
         let (at, prices) = asked.ok_or_else(|| Fault::Input("the sells of a minute come before its buys".into()))?;
-        let sell_waits = self
-            .lines
-            .iter()
-            .any(|line| line.waits() && line.of.order.side == Side::Sell);
+        let sell_waits = self.lines.iter().any(|line| line.sells() && line.went.is_none());
         let mut go = Vec::new();
         for i in 0..self.lines.len() {
             let line = &self.lines[i];
-            if !line.waits() || line.of.order.side != Side::Buy {
+            if line.sells() || line.went.is_some() {
                 continue;
             }
             let Some(reason) = self.reason(line, at, &prices) else {
