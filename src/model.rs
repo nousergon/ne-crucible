@@ -151,9 +151,14 @@ pub fn write_features(path: &Path, features: &Features, companies: &BTreeMap<Str
         std::fs::hard_link(&partial, path)?;
         Ok(())
     })();
-    let removed = std::fs::remove_file(&partial);
-    written?;
-    Ok(removed?)
+    match (written, std::fs::remove_file(&partial)) {
+        (Ok(()), removed) => Ok(removed?),
+        (Err(fault), Ok(())) => Err(fault),
+        (Err(fault), Err(left)) => Err(Fault::Input(format!(
+            "{fault}; and the partial file {} is left behind: {left}",
+            partial.display()
+        ))),
+    }
 }
 
 /// What the model scored for one day: each name's alpha, and the spread of its error where it gives one.

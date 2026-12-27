@@ -13,6 +13,8 @@ const FORCED: f64 = 1e-9;
 /// The budget always leaves a bit more than the trades that must happen.
 const ROOM: f64 = 1e-6;
 const HALVINGS: usize = 50;
+/// New names whose aims differ by less than this want the same weight.
+const TIE: f64 = 1e-9;
 
 /// All that is known of one name on the day. The last two of a book are the benchmark and cash.
 #[derive(Clone, Debug, Default)]
@@ -40,6 +42,7 @@ pub struct Book {
 }
 
 pub struct Day<'a> {
+    /// In ticker order, then the benchmark and cash.
     pub stocks: &'a [Stock],
     pub settings: &'a Settings,
     pub cost: Cost,
@@ -341,7 +344,47 @@ impl Day<'_> {
                 high = middle;
             }
         }
+        let best = self.best_forecast_first(aim, best);
         Ok((best, Some(budget)))
+    }
+
+    /// When the budget is short, new names that want the same weight would be bought in the order rounding noise
+    /// puts them in. What the step buys of them is handed out by the best forecast first instead, then by ticker,
+    /// each up to its aim or to what the step gave it, if more. The group buys no more than the step did, so the
+    /// budget still holds; a remainder too small to keep, or that no name of the group can take, stays in cash.
+    /// A name with no tie is left as the step set it.
+    fn best_forecast_first(&self, aim: &[f64], mut best: Step) -> Step {
+        let new = |i: usize| self.is_stock(i) && self.stocks[i].held <= 0.0 && aim[i] >= self.settings.min_position_pct;
+        let cash = self.cash();
+        let mut done = vec![false; self.stocks.len()];
+        for i in (0..self.stocks.len()).filter(|i| new(*i)) {
+            if done[i] {
+                continue;
+            }
+            let mut group: Vec<usize> = (0..self.stocks.len())
+                .filter(|j| new(*j) && (aim[*j] - aim[i]).abs() <= TIE)
+                .collect();
+            for &j in &group {
+                done[j] = true;
+            }
+            if group.len() < 2 {
+                continue;
+            }
+            let mut money: f64 = group.iter().map(|j| best.weights[*j]).sum();
+            // The stocks come in ticker order, and the sort keeps it among equal forecasts.
+            group.sort_by(|a, b| self.stocks[*b].alpha.total_cmp(&self.stocks[*a].alpha));
+            for j in group {
+                let mut weight = money.min(aim[j].max(best.weights[j])).max(0.0);
+                money -= weight;
+                if weight < self.settings.min_position_pct {
+                    best.dropped += weight;
+                    best.weights[cash] += std::mem::take(&mut weight);
+                }
+                best.weights[j] = weight;
+            }
+            best.weights[cash] += money.max(0.0);
+        }
+        best
     }
 
     fn step(&self, pace: f64, aim: &[f64], limits: &Limits, pace_cash: bool) -> Result<Step, Fault> {
