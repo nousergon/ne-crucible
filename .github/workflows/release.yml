@@ -33,8 +33,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.workflow_run.head_sha }}
           CI: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
-          # The newest attempt that packaged: a rerun of only a failed job builds no new candidate.
+          # The newest candidate of the green attempt or one before it: a rerun of only a failed job builds none, and a
+          # later attempt may have failed.
           gh run download "$CI" --repo "$GITHUB_REPOSITORY" --pattern "ne-crucible-release-candidate-*" --dir attempts
-          newest=$(ls attempts | sort -t- -k5 -n | tail -1)
+          newest=$(ls attempts | awk -F- -v a="$ATTEMPT" '$5 <= a + 0 { print $5 + 0, $0 }' | sort -n | tail -1 | cut -d' ' -f2)
+          [ -n "$newest" ] || { echo "no candidate at or before attempt $ATTEMPT" >&2; exit 1; }
           nousergon-release-channel publish "$GITHUB_REPOSITORY" "$SHA" "attempts/$newest"
