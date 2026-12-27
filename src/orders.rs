@@ -229,12 +229,12 @@ pub fn buy_again(of: &Again) -> Result<Vec<Order>, Refused> {
     limits(&[("money", of.money), ("band", of.band), ("max_order", of.max_order)])?;
     known("free", of.free)?;
     fit(&of.weights)?;
-    let below = |(name, weight)| {
+    let below = of.weights.iter().filter_map(|(name, weight)| {
         let price = price(&of.prices, name).filter(|_| !of.not.contains(name))?;
         let gap = weight * of.money - of.held.get(name).copied().unwrap_or(0) as f64 * price;
         (gap > of.band * of.money + ROUNDING).then_some((gap, name, price))
-    };
-    let mut gaps: Vec<(f64, &String, f64)> = of.weights.iter().filter_map(below).collect();
+    });
+    let mut gaps: Vec<(f64, &String, f64)> = below.collect();
     largest_first(&mut gaps, ROUNDING);
     let mut left = of.free;
     let mut orders = Vec::new();
