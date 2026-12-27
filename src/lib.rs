@@ -1,6 +1,7 @@
 //! Builds the day's stock portfolio from plain files: the book held, the model's alphas and the strategy's
 //! settings. The rule numbers in the comments are those of the rules list the engine is checked against.
 
+pub mod features;
 pub mod portfolio;
 pub mod recorded;
 pub mod risk;

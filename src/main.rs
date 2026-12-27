@@ -3,12 +3,14 @@
 
 use std::{error::Error, io, path::Path, process::ExitCode, time::Instant};
 
-use ne_crucible::{PRODUCT, portfolio::Day, recorded, risk::Risk};
+use ne_crucible::{PRODUCT, features, portfolio::Day, recorded, risk::Risk};
 use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare DAYS_FOLDER DAY...";
+const USAGE: &str = "usage: compare|features DAYS_FOLDER DAY...";
+/// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
+const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 
 /// Builds one recorded day and returns whether it came out the same.
 fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
@@ -39,17 +41,47 @@ fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
     Ok(same)
 }
 
+/// Builds one recorded day's features and returns whether every one matches the recorded value.
+fn compare_features(folder: &Path) -> Result<bool, Box<dyn Error>> {
+    let start = Instant::now();
+    let floor: f64 = std::env::var(LIQUIDITY_FLOOR)
+        .map_err(|_| format!("{LIQUIDITY_FLOOR} is not set"))?
+        .parse()
+        .map_err(|_| format!("{LIQUIDITY_FLOOR} is not a number"))?;
+    let day = recorded::read_features(folder)?;
+    let built = features::build(&day.bars, &day.day, &day.companies, floor)?;
+    let rows = recorded::compare_features(&built, &day.recorded);
+    let off: Vec<String> = rows
+        .iter()
+        .filter(|(_, largest, one_sided)| *largest > 1e-9 || *one_sided > 0)
+        .map(|(name, largest, one_sided)| format!("{name} {largest:.1e} ({one_sided} one-sided)"))
+        .collect();
+    let ms = start.elapsed().as_millis();
+    if off.is_empty() {
+        let inputs = recorded::replay_inputs().len();
+        info!(day = %folder.display(), features = rows.len(), inputs, ms, "same");
+    } else {
+        warn!(day = %folder.display(), features = rows.len(), ms, differences = off.join("; "), "different");
+    }
+    Ok(off.is_empty())
+}
+
 /// The program. It gets what it needs from its caller, so a test can call it.
 fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let [command, folder, days @ ..] = args else {
         return Err(USAGE.into());
     };
-    if command != "compare" || days.is_empty() {
+    let check = match command.as_str() {
+        "compare" => compare,
+        "features" => compare_features,
+        _ => return Err(USAGE.into()),
+    };
+    if days.is_empty() {
         return Err(USAGE.into());
     }
     let mut different = 0;
     for day in days {
-        match compare(&Path::new(folder).join(day)) {
+        match check(&Path::new(folder).join(day)) {
             Ok(true) => {}
             Ok(false) => different += 1,
             Err(fault) => {

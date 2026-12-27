@@ -16,6 +16,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
     Fault,
+    features::{Bar, COMPANY_COLUMNS, Company, Features, Funds, PILLARS},
     portfolio::Stock,
     settings::{self, Recipe, Settings},
 };
@@ -99,11 +100,14 @@ fn json<T: DeserializeOwned>(file: &Path) -> Result<T, Fault> {
     Ok(serde_json::from_slice(&fs::read(file)?)?)
 }
 
-/// Text columns, then number columns, row by row.
-fn table(file: &Path, texts: &[&str], number: &str) -> Result<Vec<(Vec<String>, f64)>, Fault> {
+/// Text columns and number columns, row by row. A missing text is empty, a missing number NaN.
+/// One table row: its text cells, then its number cells.
+type Cells = (Vec<String>, Vec<f64>);
+
+fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fault> {
     let wrong = |what: &str| Fault::Input(format!("{} has no usable {what}", file.display()));
     let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(file)?)?;
-    let wanted = texts.iter().chain([&number]).copied();
+    let wanted = texts.iter().chain(numbers).copied();
     let columns = ProjectionMask::columns(reader.parquet_schema(), wanted);
     let mut rows = Vec::new();
     for batch in reader.with_projection(columns).build()? {
@@ -115,17 +119,46 @@ fn table(file: &Path, texts: &[&str], number: &str) -> Result<Vec<(Vec<String>, 
             .iter()
             .map(|name| column(name, &DataType::Utf8))
             .collect::<Result<Vec<_>, _>>()?;
-        let numbers = column(number, &DataType::Float64)?;
-        let numbers = numbers.as_primitive::<Float64Type>();
-        for row in (0..batch.num_rows()).filter(|row| numbers.is_valid(*row) && !numbers.value(*row).is_nan()) {
+        let values = numbers
+            .iter()
+            .map(|name| column(name, &DataType::Float64))
+            .collect::<Result<Vec<_>, _>>()?;
+        for row in 0..batch.num_rows() {
             let words = words
                 .iter()
-                .map(|word| word.as_string::<i32>().value(row).to_owned())
+                .map(|word| {
+                    let word = word.as_string::<i32>();
+                    if word.is_valid(row) {
+                        word.value(row).to_owned()
+                    } else {
+                        String::new()
+                    }
+                })
                 .collect();
-            rows.push((words, numbers.value(row)));
+            let values = values
+                .iter()
+                .map(|value| {
+                    let value = value.as_primitive::<Float64Type>();
+                    if value.is_valid(row) {
+                        value.value(row)
+                    } else {
+                        f64::NAN
+                    }
+                })
+                .collect();
+            rows.push((words, values));
         }
     }
     Ok(rows)
+}
+
+/// Text columns and one number column, the rows that have the number.
+fn table(file: &Path, texts: &[&str], number: &str) -> Result<Vec<(Vec<String>, f64)>, Fault> {
+    let rows = rows(file, texts, &[number])?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(words, values)| Some((words, values.first().copied().filter(|v| !v.is_nan())?)))
+        .collect())
 }
 
 /// A name without a price on a day has a return of 0 there, and the whole change on its next day.
@@ -343,4 +376,162 @@ pub fn compare(record: &Record, built: &[f64]) -> Comparison {
         }
     }
     comparison
+}
+
+/// A recorded day's feature inputs: its price panel and its company inputs, the latter read back from the
+/// recorded features (they pass through unchanged), and the recorded features to compare with.
+pub struct FeatureDay {
+    pub day: String,
+    pub bars: Vec<Bar>,
+    pub companies: BTreeMap<String, Company>,
+    pub recorded: BTreeMap<String, BTreeMap<String, f64>>,
+}
+
+pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
+    let day = folder
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    // The features are built over the declared universe and its extras, never over the names that left it,
+    // whose history the panel also carries.
+    #[derive(Deserialize)]
+    struct Coverage {
+        departed_tickers: Vec<String>,
+    }
+    let coverage: Coverage = json(&folder.join("input_coverage.json"))?;
+    let departed: BTreeSet<String> = coverage.departed_tickers.into_iter().collect();
+    let mut bars = Vec::new();
+    for (words, values) in rows(
+        &folder.join("input_panel.parquet"),
+        &["trading_day", "ticker"],
+        &["high_raw", "low_raw", "close_raw", "volume_raw"],
+    )? {
+        let ([on, ticker], [high, low, close, volume]) = (
+            <[String; 2]>::try_from(words).map_err(|_| Fault::Input("two text columns".into()))?,
+            <[f64; 4]>::try_from(values).map_err(|_| Fault::Input("four number columns".into()))?,
+        );
+        if !departed.contains(&ticker) {
+            bars.push(Bar {
+                day: on,
+                ticker,
+                high,
+                low,
+                close,
+                volume,
+            });
+        }
+    }
+    let file = folder.join("input_features.parquet");
+    let names: Vec<&str> = recorded_columns();
+    let mut companies = BTreeMap::new();
+    let mut recorded = BTreeMap::new();
+    for (words, values) in rows(&file, &["ticker", "sector_raw"], &names)? {
+        let [ticker, sector] = <[String; 2]>::try_from(words).map_err(|_| Fault::Input("two text columns".into()))?;
+        let row: BTreeMap<String, f64> = names.iter().map(|n| (*n).to_owned()).zip(values).collect();
+        let pick = |n: &str| row.get(n).copied().unwrap_or(f64::NAN);
+        companies.insert(
+            ticker.clone(),
+            Company {
+                sector: (!sector.is_empty()).then_some(sector),
+                values: COMPANY_COLUMNS.iter().map(|n| ((*n).to_owned(), pick(n))).collect(),
+                // The recorded file carries the accumulation, not the fund counts behind it.
+                funds: Funds::Accumulation(pick(ACCUMULATION)),
+            },
+        );
+        recorded.insert(ticker, row);
+    }
+    Ok(FeatureDay {
+        day,
+        bars,
+        companies,
+        recorded,
+    })
+}
+
+/// Every number column of a recorded features file.
+fn recorded_columns() -> Vec<&'static str> {
+    let mut names: Vec<&str> = vec![
+        "close_raw",
+        "dollar_volume_20d_raw",
+        "return_1d_log_return",
+        "momentum_20d_log_return",
+        "return_60d_log_return",
+        "mom_12_1_log_return",
+        "volatility_20d_ratio",
+        "close_to_sma50_ratio",
+        "close_to_sma200_ratio",
+        "rsi_14_ratio",
+        "liquidity_pass_raw",
+        "tech_score_ratio",
+        "momentum_20d_zscore",
+        "return_60d_zscore",
+        "mom_12_1_zscore",
+        "market_return_1d_log_return",
+        "beta_60d_raw",
+        "residual_return_1d_log_return",
+        "residual_vol_20d_ratio",
+        "residual_momentum_252d_skip21d_ratio",
+        "residual_momentum_252d_skip21d_zscore",
+        "momentum_change_21d_log_return",
+        "momentum_change_21d_zscore",
+        "momentum_5d_log_return",
+        "atr_14_ratio",
+        "vol_ratio_10_60_ratio",
+        "dist_from_52w_high_ratio",
+        "dist_from_52w_low_ratio",
+        "sustainable_growth_rate_ratio",
+        "institutional_accumulation_raw",
+        "return_120d_log_return",
+    ];
+    names.extend(COMPANY_COLUMNS);
+    names.extend(PILLARS.iter().map(|(p, _)| *p));
+    names
+}
+
+/// How each feature built here compares with the recorded one: the largest difference, relative to the value
+/// where it is above 1, and the names where only one side has a value.
+/// The recorded accumulation column. A replay reads it as an input, because the records keep no fund counts.
+const ACCUMULATION: &str = "institutional_accumulation_raw";
+
+/// The columns a replay of recorded days reads as inputs. They come back unchanged, so they prove nothing and
+/// are not compared.
+pub fn replay_inputs() -> Vec<&'static str> {
+    COMPANY_COLUMNS.iter().copied().chain([ACCUMULATION]).collect()
+}
+
+pub fn compare_features(
+    built: &Features,
+    recorded: &BTreeMap<String, BTreeMap<String, f64>>,
+) -> Vec<(String, f64, usize)> {
+    let mut out = Vec::new();
+    if built.tickers.len() != recorded.len() {
+        out.push((
+            format!("{} names here, {} recorded", built.tickers.len(), recorded.len()),
+            f64::INFINITY,
+            0,
+        ));
+    }
+    let inputs = replay_inputs();
+    for name in recorded_columns().into_iter().filter(|name| !inputs.contains(name)) {
+        let Some(ours) = built.columns.get(name) else {
+            out.push((format!("{name} not built"), f64::INFINITY, 0));
+            continue;
+        };
+        let (mut largest, mut one_sided) = (0.0_f64, 0);
+        for (ticker, value) in built.tickers.iter().zip(ours) {
+            let theirs = recorded
+                .get(ticker)
+                .and_then(|row| row.get(name))
+                .copied()
+                .unwrap_or(f64::NAN);
+            match (value.is_nan(), theirs.is_nan()) {
+                (true, true) => {}
+                (false, false) => largest = largest.max((value - theirs).abs() / theirs.abs().max(1.0)),
+                _ => one_sided += 1,
+            }
+        }
+        out.push((name.to_owned(), largest, one_sided));
+    }
+    out
 }
