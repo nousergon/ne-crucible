@@ -58,8 +58,8 @@ impl Line {
         self.last.unwrap_or(self.of.sized)
     }
 
-    /// What the order takes of the money or of the limit for the day: what was paid for the shares that are filled, the
-    /// price when it went for the others, and never less than all shares at that price.
+    /// What the order takes of the money or of the limit for the day: what was paid for the shares that are filled, and
+    /// for the others the price when it went or the last one seen. Never less than all shares at the price when it went.
     fn takes(&self) -> f64 {
         match self.state {
             State::Waits => 0.0,
@@ -68,7 +68,7 @@ impl Line {
                 price,
                 filled,
                 filled_worth,
-            } => (shares as f64 * price).max(filled_worth + (shares - filled) as f64 * price),
+            } => (shares as f64 * price).max(filled_worth + (shares - filled) as f64 * price.max(self.price())),
         }
     }
 

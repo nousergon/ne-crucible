@@ -193,6 +193,13 @@ fn the_small_order_of_a_quiet_day_is_another() {
         "inside_band": {"AAA": 0.015}, "cash": 0.9, "cash_kept": 0.0, "largest": 0.5, "eligible": ["AAA"],
         "forecasts": {"AAA": 0.1}, "buy_multiplier": 1.0});
     assert_eq!(small_order(&inputs(&behind), &read(&behind)), Ok(Small::Nothing));
+    // Above 1 it would lift the most that one name may weigh.
+    let lifted = LeftOut {
+        buy_multiplier: 1.1,
+        ..read(&behind)
+    };
+    let refused = Err(Refused::NotUsable("buy_multiplier"));
+    assert_eq!(small_order(&inputs(&behind), &lifted), refused);
 }
 
 #[test]
@@ -327,6 +334,13 @@ fn half_a_fill_above_the_price_leaves_too_much_money() {
         let last: Vec<u64> = day.buys().unwrap().iter().map(|go| go.order.shares).collect();
         assert_eq!(last, [4]);
     }
+    // The other five get dearer too: 600 and 600 of 1500.
+    let mut day = new(1500.0, 9000.0, vec![buy("AAA", 10), buy("BBB", 10)]);
+    day.sells(time("14:00"), BTreeMap::from([("AAA".into(), 100.0)]));
+    day.buys().unwrap();
+    day.fill("AAA", 5, 120.0).unwrap();
+    day.sells(time("15:00"), BTreeMap::from([("AAA".into(), 120.0)]));
+    assert_eq!(day.buys().unwrap()[0].order.shares, 3);
     // A sell that waits keeps room for what it is worth now, not for what it was worth when its shares were counted.
     let mut sell = buy("AAA", 10);
     sell.order.side = Side::Sell;

@@ -74,8 +74,8 @@ impl Timing {
         Ok(Self { set, open, close })
     }
 
-    /// Whether every order goes now, whatever its price.
-    pub fn all_go(&self, at: Time) -> bool {
+    /// Whether every order goes now, whatever its price, if the market is open.
+    pub(crate) fn all_go(&self, at: Time) -> bool {
         at >= self.set.all_from
     }
 

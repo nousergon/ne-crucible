@@ -51,6 +51,9 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
         ("band_least", left.band_least),
     ])?;
     known("cash", left.cash)?;
+    if left.buy_multiplier > 1.0 {
+        return Err(Refused::NotUsable("buy_multiplier"));
+    }
     let mut steps: Vec<(&String, f64)> = left
         .put_off
         .iter()
