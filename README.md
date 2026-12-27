@@ -6,29 +6,40 @@ books Crucible made.
 
 ## Status
 
-The portfolio step only. Features, rankings and a daily read-only run come next. Nothing here sends an order.
+Builds every calculating step of a day: features from prices and company records, the universe cut, the session's
+alphas and eligibility, and the book. Each step is compared with the record of the day Crucible made. Nothing here
+sends an order.
 
 ## Use
 
 Needs [rustup](https://rustup.rs) and `make`. The first `cargo` command installs the Rust version named in
-`rust-toolchain.toml`.
+`rust-toolchain.toml`. Every step takes `DAYS_FOLDER DAY...`, prints one JSON line per day and a last line, done or
+failed, and exits 1 if a day differs or can't be read. The features and later steps need
+`NE_CRUCIBLE_LIQUIDITY_FLOOR_USD`, the dollar volume a liquid name must trade in a day.
 
-| Command | What it does |
+| Step | What it builds and compares |
 | --- | --- |
-| `cargo run --release -- compare DAYS_FOLDER DAY...` | Build each recorded day again and compare it with the recorded book. One JSON line per day; exit 1 if one differs |
-| `NE_CRUCIBLE_LIQUIDITY_FLOOR_USD=N cargo run --release -- features DAYS_FOLDER DAY...` | Build each recorded day's features from its prices and compare every computed column with the recorded one |
-| `make check` | Format, lint and tests. CI runs the same command |
+| `features` | The day's feature table from its prices, against the recorded features |
+| `members` | The universe cut from the features, against the recorded members, in order |
+| `session` | The session's alphas, eligibility and stance caps, against the recorded session inputs |
+| `compare` | The book from the recorded session inputs, against the recorded book |
+| `chain` | The book from prices through every step above, against the recorded book |
+| `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads |
 
-A recorded day is a folder of Crucible's files for one day: `input_session_inputs.json`, `input_hard_risk.json`,
-`input_s_params.yaml`, `input_s_arm.yaml`, `input_panel.parquet`, `input_features.parquet`, `input_coverage.json`
-(the names that left the universe) and `result_order_book.json`. Recorded days hold positions and signals, so they live with the operator, never here.
+`ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.
 
-The features replay reads the company inputs, and the institutional accumulation, from the recorded features file,
+A recorded day is a folder of Crucible's files for one day: `input_panel.parquet`, `input_features.parquet`,
+`input_coverage.json` (the names that left the universe), `input_universe_members.json`, `input_u_arm.yaml`,
+`input_predictions.json`, `input_session_inputs.json`, `input_hard_risk.json`, `input_s_params.yaml`,
+`input_s_arm.yaml` and `result_order_book.json`. Recorded days hold positions and signals, so they live with the
+operator, never here.
+
+The features step reads the company inputs, and the institutional accumulation, from the recorded features file,
 because the records keep no fund counts. Those columns are inputs there and are not compared; the fund-count rule
 is checked by a unit test instead.
 
-A day passes when every order is within one share of the recorded one, the same names trade, and every alpha rank is
-the same.
+A book passes when every order is within one share of the recorded one, the same names trade, and every alpha rank
+is the same.
 
 ## Release
 
