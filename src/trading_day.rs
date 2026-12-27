@@ -2,7 +2,7 @@
 //!
 //! Orders have no limit price, so all money is counted at the last price seen. An order can still be filled dearer; what
 //! that costs is taken from the buys that come after it. What an order takes of the cash and of the limit for the day is
-//! answered in one place, `Line::takes`, whether it waits, went or is filled.
+//! answered in one place, `TradingDay::takes`, whether it waits, went or is filled.
 
 use crate::{
     Fault,
@@ -30,9 +30,6 @@ pub struct Go {
 #[derive(Debug)]
 struct Line {
     of: Waiting,
-    high: Option<f64>,
-    low: Option<f64>,
-    last: Option<f64>,
     /// The price when it went. Until then it waits.
     went: Option<f64>,
     filled: u64,
@@ -41,29 +38,26 @@ struct Line {
 }
 
 impl Line {
-    fn price(&self) -> f64 {
-        self.last.unwrap_or(self.of.sized)
-    }
-
     fn sells(&self) -> bool {
         self.of.order.side == Side::Sell
     }
 
-    /// The money that all its shares are worth: what was paid for those that are filled, and for the others the last
-    /// price seen, or the one when it went if that was higher.
-    fn takes(&self) -> f64 {
-        let open = (self.of.order.shares - self.filled) as f64;
-        self.paid + open * self.price().max(self.went.unwrap_or(0.0))
-    }
-
-    fn goes(&mut self, shares: u64, reason: Reason) -> Go {
-        self.went = Some(self.price());
+    fn goes(&mut self, shares: u64, price: f64, reason: Reason) -> Go {
+        self.went = Some(price);
         self.of.order.shares = shares;
         Go {
             order: self.of.order.clone(),
             reason,
         }
     }
+}
+
+/// The prices of a name that the minutes brought.
+#[derive(Debug)]
+struct Quote {
+    last: f64,
+    high: f64,
+    low: f64,
 }
 
 #[derive(Debug)]
@@ -73,6 +67,8 @@ pub struct TradingDay {
     max_order: f64,
     max_session: f64,
     lines: Vec<Line>,
+    /// Of every name, also of one whose order is told later.
+    seen: ByName<Quote>,
     /// The minute whose sells were asked for and whose buys were not.
     minute: Option<(Time, ByName<f64>)>,
 }
@@ -98,6 +94,7 @@ impl TradingDay {
             max_order,
             max_session,
             lines: Vec::new(),
+            seen: ByName::new(),
             minute: None,
         };
         for order in orders {
@@ -125,13 +122,8 @@ impl TradingDay {
         if !(of.sized.is_finite() && of.sized > 0.0) {
             return Err(Fault::Input(format!("the order of {name} has no price")));
         }
-        // The minute that has begun may have a price for it already.
-        let last = self.minute.as_ref().and_then(|(_, prices)| price(prices, name));
         self.lines.push(Line {
             of,
-            high: last,
-            low: last,
-            last,
             went,
             filled: 0,
             paid: 0.0,
@@ -139,12 +131,26 @@ impl TradingDay {
         Ok(())
     }
 
+    /// The last price seen, or the one its shares were counted with.
+    fn price(&self, line: &Line) -> f64 {
+        let quote = self.seen.get(&line.of.order.name);
+        quote.map_or(line.of.sized, |quote| quote.last)
+    }
+
+    /// The money that all shares of an order are worth: what was paid for those that are filled, and for the others the
+    /// last price seen, or the one when it went if that was higher.
+    fn takes(&self, line: &Line) -> f64 {
+        let open = (line.of.order.shares - line.filled) as f64;
+        line.paid + open * self.price(line).max(line.went.unwrap_or(0.0))
+    }
+
     fn reason(&self, line: &Line, at: Time, prices: &ByName<f64>) -> Option<Reason> {
+        let quote = self.seen.get(&line.of.order.name);
         // Without a price in this minute an old one mustn't make the order go.
         let seen = Seen {
             last: price(prices, &line.of.order.name),
-            high: line.high,
-            low: line.low,
+            high: quote.map(|quote| quote.high),
+            low: quote.map(|quote| quote.low),
             support: line.of.support,
         };
         self.timing.reason(line.of.order.side, at, line.of.sized, &seen)
@@ -152,11 +158,12 @@ impl TradingDay {
 
     /// A new minute with its prices: the sells that go now, whole.
     pub fn sells(&mut self, at: Time, prices: ByName<f64>) -> Vec<Go> {
-        for line in &mut self.lines {
-            if let Some(price) = price(&prices, &line.of.order.name) {
-                line.high = Some(line.high.map_or(price, |high| high.max(price)));
-                line.low = Some(line.low.map_or(price, |low| low.min(price)));
-                line.last = Some(price);
+        for name in prices.keys() {
+            if let Some(last) = price(&prices, name) {
+                let old = self.seen.get(name);
+                let high = old.map_or(last, |old| old.high.max(last));
+                let low = old.map_or(last, |old| old.low.min(last));
+                self.seen.insert(name.clone(), Quote { last, high, low });
             }
         }
         let mut go = Vec::new();
@@ -166,8 +173,8 @@ impl TradingDay {
                 && line.sells()
                 && let Some(reason) = self.reason(line, at, &prices)
             {
-                let line = &mut self.lines[i];
-                go.push(line.goes(line.of.order.shares, reason));
+                let (shares, price) = (line.of.order.shares, self.price(line));
+                go.push(self.lines[i].goes(shares, price, reason));
             }
         }
         self.minute = Some((at, prices));
@@ -203,14 +210,14 @@ impl TradingDay {
     fn money(&self) -> f64 {
         let gone = self.lines.iter().filter(|line| line.went.is_some());
         gone.fold(self.cash, |money, line| {
-            money + if line.sells() { line.paid } else { -line.takes() }
+            money + if line.sells() { line.paid } else { -self.takes(line) }
         })
     }
 
     /// What is left of the limit for the day. A sell keeps its room from the start, a buy from the moment it goes.
     fn session_left(&self) -> f64 {
         let taken = self.lines.iter().filter(|line| line.sells() || line.went.is_some());
-        self.max_session - taken.map(Line::takes).sum::<f64>()
+        self.max_session - taken.map(|line| self.takes(line)).sum::<f64>()
     }
 
     /// The buys that go in the minute whose sells were asked for last. Those may have been filled since.
@@ -227,7 +234,7 @@ impl TradingDay {
             let Some(reason) = self.reason(line, at, &prices) else {
                 continue;
             };
-            let (shares, price, money) = (line.of.order.shares, line.price(), self.money());
+            let (shares, price, money) = (line.of.order.shares, self.price(line), self.money());
             let worth = shares as f64 * price;
             if worth > money + ROUNDING && sell_waits && !self.timing.all_go(at) {
                 continue;
@@ -235,7 +242,7 @@ impl TradingDay {
             let room = self.max_order.min(money).min(self.session_left());
             // A room below zero gives no shares.
             let shares = shares.min(((room + ROUNDING) / price).floor() as u64);
-            go.push(self.lines[i].goes(shares, reason));
+            go.push(self.lines[i].goes(shares, price, reason));
         }
         Ok(go)
     }

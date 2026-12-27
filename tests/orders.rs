@@ -410,6 +410,12 @@ fn an_order_that_did_not_wait_is_forgotten() {
     day.sells(time("15:00"), BTreeMap::from([("AAA".into(), 150.0)]));
     day.sent(order("AAA", Side::Buy, 6), 100.0).unwrap();
     assert_eq!(day.buys().unwrap()[0].order.shares, 1);
+    // Also when that minute is over and the next has no price for it.
+    let mut day = day_with_a_buy(1000.0, 9000.0);
+    day.sells(time("13:00"), BTreeMap::from([("AAA".into(), 150.0)]));
+    day.buys().unwrap();
+    day.sent(order("AAA", Side::Buy, 6), 100.0).unwrap();
+    assert_eq!(bought(&mut day), 1);
     assert!(
         day.sent(order("AAA", Side::Buy, 1), 100.0).is_err(),
         "a second order of a name"
