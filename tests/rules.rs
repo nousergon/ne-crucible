@@ -329,7 +329,7 @@ fn an_exit_or_a_small_remainder_that_the_days_volume_changes() {
 
 #[test]
 fn a_tie_between_new_names_left_to_rounding() {
-    // Brian, 2026-12-26: two new names want the same capped weight and the budget pays for one. The better
+    // The rebuild's tie rule: two new names want the same capped weight and the budget pays for one. The better
     // forecast is bought in full; with equal forecasts, the first by ticker. Without the rule the step splits the
     // money and buys 1.2% of each. The held names are at their cap, so the step buys 2.4% of the pair: 2% goes to
     // the first, and the 0.4% left is too small to keep and stays in cash.
@@ -349,4 +349,7 @@ fn a_tie_between_new_names_left_to_rounding() {
     assert!(equal[4] > 0.0 && equal[5] < 1e-9, "{equal:?}");
     let better = tie(0.051, 0.052);
     assert!(better[5] > 0.0 && better[4] < 1e-9, "{better:?}");
+    for book in [equal, better] {
+        assert!((book.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{book:?}");
+    }
 }

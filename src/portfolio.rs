@@ -344,15 +344,16 @@ impl Day<'_> {
                 high = middle;
             }
         }
-        let best = self.best_forecast_first(aim, limits, best);
+        let best = self.best_forecast_first(aim, best);
         Ok((best, Some(budget)))
     }
 
     /// When the budget is short, new names that want the same weight would be bought in the order rounding noise
     /// puts them in. What the step buys of them is handed out by the best forecast first instead, then by ticker,
-    /// each up to its aim (Brian, 2026-12-26). The group buys no more than the step did, so the budget still holds;
-    /// a remainder too small to keep stays in cash, excused like any position too small to keep.
-    fn best_forecast_first(&self, aim: &[f64], limits: &Limits, mut best: Step) -> Step {
+    /// each up to its aim or to what the step gave it, if more. The group buys no more than the step did, so the
+    /// budget still holds; a remainder too small to keep, or that no name of the group can take, stays in cash.
+    /// A name with no tie is left as the step set it.
+    fn best_forecast_first(&self, aim: &[f64], mut best: Step) -> Step {
         let new = |i: usize| self.is_stock(i) && self.stocks[i].held <= 0.0 && aim[i] >= self.settings.min_position_pct;
         let cash = self.cash();
         let mut done = vec![false; self.stocks.len()];
@@ -366,11 +367,14 @@ impl Day<'_> {
             for &j in &group {
                 done[j] = true;
             }
+            if group.len() < 2 {
+                continue;
+            }
             let mut money: f64 = group.iter().map(|j| best.weights[*j]).sum();
             // The stocks come in ticker order, and the sort keeps it among equal forecasts.
             group.sort_by(|a, b| self.stocks[*b].alpha.total_cmp(&self.stocks[*a].alpha));
             for j in group {
-                let mut weight = money.min(aim[j]).min(limits.most[j]).max(0.0);
+                let mut weight = money.min(aim[j].max(best.weights[j])).max(0.0);
                 money -= weight;
                 if weight < self.settings.min_position_pct {
                     best.dropped += weight;
@@ -378,6 +382,7 @@ impl Day<'_> {
                 }
                 best.weights[j] = weight;
             }
+            best.weights[cash] += money.max(0.0);
         }
         best
     }
