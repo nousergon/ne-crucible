@@ -13,9 +13,9 @@ sends an order.
 ## Use
 
 Needs [rustup](https://rustup.rs) and `make`. The first `cargo` command installs the Rust version named in
-`rust-toolchain.toml`. Every step takes `DAYS_FOLDER DAY...`, prints one JSON line per day and a last line, done or
-failed, and exits 1 if a day differs or can't be read. The features and later steps need
-`NE_CRUCIBLE_LIQUIDITY_FLOOR_USD`, the dollar volume a liquid name must trade in a day.
+`rust-toolchain.toml`. Each comparing step takes `DAYS_FOLDER DAY...`, prints one JSON line per day and a last
+line, done or failed, and exits 1 if a day differs or can't be read. `features`, `members`, `session`, `chain` and
+`write-features` need `NE_CRUCIBLE_LIQUIDITY_FLOOR_USD`, the dollar volume a liquid name must trade in a day.
 
 | Step | What it builds and compares |
 | --- | --- |
