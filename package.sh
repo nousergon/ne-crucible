@@ -6,6 +6,10 @@ set -eu
 kept=$(mktemp -d)
 cp Cargo.toml Cargo.lock "$kept/"
 trap 'cp "$kept/Cargo.toml" "$kept/Cargo.lock" . && rm -r "$kept"' EXIT
+# sh runs the EXIT trap on a signal only if the signal exits through it.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 nousergon-release-channel ensure-version-anchor
 version=$(python -m setuptools_scm)
 # Cargo writes 0.0.1.post2 as 0.0.1-post2.
