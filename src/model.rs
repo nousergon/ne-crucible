@@ -83,7 +83,15 @@ fn epoch_days(day: &str) -> Result<i32, Fault> {
         (Some(y), Some(m), Some(d), None) => (y?, m?, d?),
         _ => return Err(bad()),
     };
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days_in_month = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => 0,
+    };
+    if !(1900..=9999).contains(&y) || !(1..=days_in_month).contains(&d) {
         return Err(bad());
     }
     // Howard Hinnant's days_from_civil.
@@ -128,12 +136,24 @@ pub fn write_features(path: &Path, features: &Features, companies: &BTreeMap<Str
     }
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
         .map_err(|e| Fault::Input(format!("the features table can't be formed: {e}")))?;
-    let file = File::create_new(path)?;
-    let properties = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
-    let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties))?;
-    writer.write(&batch)?;
-    writer.close()?;
-    Ok(())
+    // Written beside the target first and linked in whole, so a failed write leaves nothing that blocks a retry,
+    // and a file already at the target is still never replaced.
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(format!(".partial-{}", std::process::id()));
+    let partial = std::path::PathBuf::from(partial);
+    // Only a partial file this call created is ever removed.
+    let file = File::create_new(&partial)?;
+    let written = (|| -> Result<(), Fault> {
+        let properties = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties))?;
+        writer.write(&batch)?;
+        writer.close()?;
+        std::fs::hard_link(&partial, path)?;
+        Ok(())
+    })();
+    let removed = std::fs::remove_file(&partial);
+    written?;
+    Ok(removed?)
 }
 
 /// What the model scored for one day: each name's alpha, and the spread of its error where it gives one.
@@ -185,6 +205,21 @@ pub fn read_scores(path: &Path, day: &str) -> Result<Scores, Fault> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_day_that_does_not_exist_written_as_another() {
+        // February 30 or a year far out of range would otherwise land on some other day, or overflow.
+        for day in [
+            "2026-02-30",
+            "2025-02-29",
+            "2026-04-31",
+            "99999999999999-01-01",
+            "2026-13-01",
+        ] {
+            assert!(epoch_days(day).is_err(), "{day}");
+        }
+        assert!(epoch_days("2024-02-29").is_ok());
+    }
 
     #[test]
     fn a_day_written_one_day_off() {

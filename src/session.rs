@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::features::{Bar, Features};
+use crate::{
+    features::{Bar, Features},
+    model::Scores,
+};
 
 /// The share of a full position each stance may hold. The order also breaks ties between stances. These and the
 /// classifier below are the defaults the public engine already publishes (nousergon/crucible, crucible/stance.py,
@@ -14,6 +17,8 @@ const STANCES: [(&str, f64); 4] = [("momentum", 1.0), ("value", 0.7), ("quality"
 pub struct Session {
     pub tickers: Vec<String>,
     pub alpha: Vec<f64>,
+    /// The spread of each alpha's error, where the model gives one.
+    pub spread: Option<Vec<f64>>,
     pub eligible: Vec<bool>,
     pub stance_cap: Vec<f64>,
 }
@@ -132,17 +137,12 @@ fn stance_caps(tickers: &[String], bars: &[Bar], features: &Features, day: &str)
 
 /// The session for `day`: every name the model scored, its alpha as scored, whether the cut kept it,
 /// and its stance cap.
-pub fn build(
-    alphas: &BTreeMap<String, f64>,
-    members: &[String],
-    bars: &[Bar],
-    features: &Features,
-    day: &str,
-) -> Session {
-    let tickers: Vec<String> = alphas.keys().cloned().collect();
+pub fn build(scores: &Scores, members: &[String], bars: &[Bar], features: &Features, day: &str) -> Session {
+    let tickers: Vec<String> = scores.alpha.keys().cloned().collect();
     let kept: BTreeSet<&String> = members.iter().collect();
     Session {
-        alpha: tickers.iter().map(|t| alphas[t]).collect(),
+        alpha: tickers.iter().map(|t| scores.alpha[t]).collect(),
+        spread: scores.spread.as_ref().map(|s| tickers.iter().map(|t| s[t]).collect()),
         eligible: tickers.iter().map(|t| kept.contains(t)).collect(),
         stance_cap: stance_caps(&tickers, bars, features, day),
         tickers,
