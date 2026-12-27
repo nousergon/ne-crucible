@@ -190,12 +190,18 @@ fn returns(file: &Path, day: &str, names: &[String]) -> Result<Vec<Vec<f64>>, Fa
 }
 
 pub fn read(folder: &Path) -> Result<Record, Fault> {
-    assemble(folder, json(&folder.join("input_session_inputs.json"))?)
+    assemble(folder, json(&folder.join("input_session_inputs.json"))?, None)
 }
 
-/// A recorded day with the session built here in place of the recorded one: the book's other inputs (the
-/// book held, prices, hard-risk decision, settings) are the recorded ones.
-pub fn read_built(folder: &Path, built: &crate::session::Session) -> Result<Record, Fault> {
+/// A recorded day with the session and the features built here in place of the recorded ones: the book's
+/// other inputs (the book held, prices, hard-risk decision, settings) are the recorded ones.
+pub fn read_built(folder: &Path, built: &crate::session::Session, features: &Features) -> Result<Record, Fault> {
+    let volume = features
+        .columns
+        .get(VOLUME)
+        .filter(|column| column.len() == features.tickers.len())
+        .ok_or_else(|| Fault::Input(format!("the built features have no {VOLUME} for every name")))?;
+    let volumes = features.tickers.iter().cloned().zip(volume.iter().copied()).collect();
     assemble(
         folder,
         Session {
@@ -205,10 +211,15 @@ pub fn read_built(folder: &Path, built: &crate::session::Session) -> Result<Reco
             eligibility: built.eligible.clone(),
             stance_caps: built.stance_cap.clone(),
         },
+        Some(volumes),
     )
 }
 
-fn assemble(folder: &Path, session: Session) -> Result<Record, Fault> {
+/// The feature that limits how much of a name may trade in a day.
+const VOLUME: &str = "dollar_volume_20d_raw";
+
+/// A recorded day around a session. The day's volumes are the recorded features' unless given.
+fn assemble(folder: &Path, session: Session, volumes: Option<BTreeMap<String, f64>>) -> Result<Record, Fault> {
     let names = session.tickers.len();
     let lengths = [
         session.alpha_hat.len(),
@@ -246,14 +257,16 @@ fn assemble(folder: &Path, session: Session) -> Result<Record, Fault> {
     let mut names: Vec<String> = own.into_iter().map(str::to_owned).collect();
     names.extend([recipe.benchmark.clone(), cash]);
 
-    let mut volumes = BTreeMap::new();
-    for (words, volume) in table(
-        &folder.join("input_features.parquet"),
-        &["ticker"],
-        "dollar_volume_20d_raw",
-    )? {
-        volumes.extend(words.into_iter().map(|ticker| (ticker, volume)));
-    }
+    let volumes = match volumes {
+        Some(volumes) => volumes,
+        None => {
+            let mut volumes = BTreeMap::new();
+            for (words, volume) in table(&folder.join("input_features.parquet"), &["ticker"], VOLUME)? {
+                volumes.extend(words.into_iter().map(|ticker| (ticker, volume)));
+            }
+            volumes
+        }
+    };
     let churn = &book.optimizer.solved.churn_controls;
     let mut ages: BTreeMap<&str, u32> = churn
         .protected

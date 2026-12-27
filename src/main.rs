@@ -16,7 +16,8 @@ const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 
 /// Builds one recorded day and returns whether it came out the same.
 fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
-    compare_book(folder, recorded::read(folder)?, Instant::now())
+    let start = Instant::now();
+    compare_book(folder, recorded::read(folder)?, start)
 }
 
 /// Builds one recorded day from its prices, company records and model scores through features, the cut and
@@ -34,7 +35,7 @@ fn compare_chain(folder: &Path) -> Result<bool, Box<dyn Error>> {
         // The engine sized every name in full before 2026-12-22.
         session.stance_cap.fill(1.0);
     }
-    compare_book(folder, recorded::read_built(folder, &session)?, start)
+    compare_book(folder, recorded::read_built(folder, &session, &built)?, start)
 }
 
 fn compare_book(folder: &Path, record: recorded::Record, start: Instant) -> Result<bool, Box<dyn Error>> {

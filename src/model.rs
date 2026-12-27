@@ -141,8 +141,9 @@ pub fn write_features(path: &Path, features: &Features, companies: &BTreeMap<Str
     let mut partial = path.as_os_str().to_owned();
     partial.push(format!(".partial-{}", std::process::id()));
     let partial = std::path::PathBuf::from(partial);
+    // Only a partial file this call created is ever removed.
+    let file = File::create_new(&partial)?;
     let written = (|| -> Result<(), Fault> {
-        let file = File::create_new(&partial)?;
         let properties = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
         let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties))?;
         writer.write(&batch)?;
@@ -150,8 +151,9 @@ pub fn write_features(path: &Path, features: &Features, companies: &BTreeMap<Str
         std::fs::hard_link(&partial, path)?;
         Ok(())
     })();
-    let _ = std::fs::remove_file(&partial);
-    written
+    let removed = std::fs::remove_file(&partial);
+    written?;
+    Ok(removed?)
 }
 
 /// What the model scored for one day: each name's alpha, and the spread of its error where it gives one.
