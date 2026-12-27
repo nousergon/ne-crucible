@@ -30,6 +30,12 @@ is checked by a unit test instead.
 A day passes when every order is within one share of the recorded one, the same names trade, and every alpha rank is
 the same.
 
+## Release
+
+Every commit on main that passes CI is a release: CI builds the program as a wheel with `./package.sh`, and
+`.github/workflows/release.yml` publishes exactly that as a GitHub release nobody can change, as ne-data does. A
+server installs it from the release's lock file; `ne-crucible --version` names it.
+
 ## Where each rule is tested
 
 `tests/rules.rs` has one small invented day per rule, named for the failure it prevents. The rule numbers (E10,
