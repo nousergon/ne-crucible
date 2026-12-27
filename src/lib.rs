@@ -3,13 +3,18 @@
 
 pub mod features;
 pub mod model;
+pub mod orders;
 pub mod portfolio;
 pub mod rankings;
 pub mod recorded;
 pub mod risk;
 pub mod session;
 pub mod settings;
+pub mod small_order;
 mod solve;
+pub mod stops;
+pub mod timing;
+pub mod trading_day;
 
 /// The program's name, in one place, because it may change.
 pub const PRODUCT: &str = env!("CARGO_PKG_NAME");
