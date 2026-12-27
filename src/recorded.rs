@@ -16,7 +16,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
     Fault,
-    features::{Bar, COMPANY_COLUMNS, Company, Features, PILLARS},
+    features::{Bar, COMPANY_COLUMNS, Company, Features, Funds, PILLARS},
     portfolio::Stock,
     settings::{self, Recipe, Settings},
 };
@@ -430,21 +430,13 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
         let [ticker, sector] = <[String; 2]>::try_from(words).map_err(|_| Fault::Input("two text columns".into()))?;
         let row: BTreeMap<String, f64> = names.iter().map(|n| (*n).to_owned()).zip(values).collect();
         let pick = |n: &str| row.get(n).copied().unwrap_or(f64::NAN);
-        let accumulation = pick("institutional_accumulation_raw");
-        // Fund counts that give the recorded accumulation back: a net of it with enough funds moving.
-        let (increasing, decreasing) = match accumulation {
-            a if a.is_nan() => (f64::NAN, f64::NAN),
-            0.0 => (0.0, 0.0),
-            a if a > 0.0 => (a + 3.0, 3.0),
-            a => (3.0, 3.0 - a),
-        };
         companies.insert(
             ticker.clone(),
             Company {
                 sector: (!sector.is_empty()).then_some(sector),
                 values: COMPANY_COLUMNS.iter().map(|n| ((*n).to_owned(), pick(n))).collect(),
-                funds_increasing: increasing,
-                funds_decreasing: decreasing,
+                // The recorded file carries the accumulation, not the fund counts behind it.
+                funds: Funds::Accumulation(pick(ACCUMULATION)),
             },
         );
         recorded.insert(ticker, row);
@@ -499,6 +491,15 @@ fn recorded_columns() -> Vec<&'static str> {
 
 /// How each feature built here compares with the recorded one: the largest difference, relative to the value
 /// where it is above 1, and the names where only one side has a value.
+/// The recorded accumulation column. A replay reads it as an input, because the records keep no fund counts.
+const ACCUMULATION: &str = "institutional_accumulation_raw";
+
+/// The columns a replay of recorded days reads as inputs. They come back unchanged, so they prove nothing and
+/// are not compared.
+pub fn replay_inputs() -> Vec<&'static str> {
+    COMPANY_COLUMNS.iter().copied().chain([ACCUMULATION]).collect()
+}
+
 pub fn compare_features(
     built: &Features,
     recorded: &BTreeMap<String, BTreeMap<String, f64>>,
@@ -511,7 +512,8 @@ pub fn compare_features(
             0,
         ));
     }
-    for name in recorded_columns() {
+    let inputs = replay_inputs();
+    for name in recorded_columns().into_iter().filter(|name| !inputs.contains(name)) {
         let Some(ours) = built.columns.get(name) else {
             out.push((format!("{name} not built"), f64::INFINITY, 0));
             continue;

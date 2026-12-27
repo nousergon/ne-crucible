@@ -16,11 +16,16 @@ Needs [rustup](https://rustup.rs) and `make`. The first `cargo` command installs
 | Command | What it does |
 | --- | --- |
 | `cargo run --release -- compare DAYS_FOLDER DAY...` | Build each recorded day again and compare it with the recorded book. One JSON line per day; exit 1 if one differs |
+| `NE_CRUCIBLE_LIQUIDITY_FLOOR_USD=N cargo run --release -- features DAYS_FOLDER DAY...` | Build each recorded day's features from its prices and compare every computed column with the recorded one |
 | `make check` | Format, lint and tests. CI runs the same command |
 
 A recorded day is a folder of Crucible's files for one day: `input_session_inputs.json`, `input_hard_risk.json`,
-`input_s_params.yaml`, `input_s_arm.yaml`, `input_panel.parquet`, `input_features.parquet` and
-`result_order_book.json`. Recorded days hold positions and signals, so they live with the operator, never here.
+`input_s_params.yaml`, `input_s_arm.yaml`, `input_panel.parquet`, `input_features.parquet`, `input_coverage.json`
+(the names that left the universe) and `result_order_book.json`. Recorded days hold positions and signals, so they live with the operator, never here.
+
+The features replay reads the company inputs, and the institutional accumulation, from the recorded features file,
+because the records keep no fund counts. Those columns are inputs there and are not compared; the fund-count rule
+is checked by a unit test instead.
 
 A day passes when every order is within one share of the recorded one, the same names trade, and every alpha rank is
 the same.

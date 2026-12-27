@@ -58,7 +58,8 @@ fn compare_features(folder: &Path) -> Result<bool, Box<dyn Error>> {
         .collect();
     let ms = start.elapsed().as_millis();
     if off.is_empty() {
-        info!(day = %folder.display(), features = rows.len(), ms, "same");
+        let inputs = recorded::replay_inputs().len();
+        info!(day = %folder.display(), features = rows.len(), inputs, ms, "same");
     } else {
         warn!(day = %folder.display(), features = rows.len(), ms, differences = off.join("; "), "different");
     }

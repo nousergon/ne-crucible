@@ -44,8 +44,43 @@ pub struct Company {
     pub sector: Option<String>,
     /// The other inputs read as they are, by their feature names (roe_ratio, payout_ratio, ...).
     pub values: BTreeMap<String, f64>,
-    pub funds_increasing: f64,
-    pub funds_decreasing: f64,
+    pub funds: Funds,
+}
+
+/// What is known of the funds that hold a name.
+#[derive(Clone, Copy, Debug)]
+pub enum Funds {
+    /// How many funds raised and cut their holding last quarter. A count that isn't known is NaN.
+    Counts { increasing: f64, decreasing: f64 },
+    /// The accumulation itself, already netted, as a recorded features file carries it. It is then an input,
+    /// and nothing about it is checked.
+    Accumulation(f64),
+}
+
+impl Default for Funds {
+    fn default() -> Self {
+        Funds::Counts {
+            increasing: NAN,
+            decreasing: NAN,
+        }
+    }
+}
+
+/// The accumulation: the net of funds raising and cutting a holding, or 0 when too few funds moved to mean anything.
+fn accumulation(funds: Funds) -> f64 {
+    let Funds::Counts { increasing, decreasing } = funds else {
+        let Funds::Accumulation(given) = funds else { return NAN };
+        return given;
+    };
+    let known = |x: f64| if x.is_nan() { 0.0 } else { x };
+    let net = increasing - decreasing;
+    if net.is_nan() {
+        NAN
+    } else if known(increasing) + known(decreasing) >= MOVING_FUNDS {
+        net
+    } else {
+        0.0
+    }
 }
 
 /// The day's features: one row per name traded that day, sorted by ticker; one column per feature.
@@ -530,19 +565,7 @@ pub fn build(
     columns.insert("sustainable_growth_rate_ratio", sgr);
     let accumulation = traded
         .iter()
-        .map(|t| {
-            let Some(c) = company(t) else { return NAN };
-            let net = c.funds_increasing - c.funds_decreasing;
-            let known = |x: f64| if x.is_nan() { 0.0 } else { x };
-            let moving = known(c.funds_increasing) + known(c.funds_decreasing);
-            if net.is_nan() {
-                NAN
-            } else if moving >= MOVING_FUNDS {
-                net
-            } else {
-                0.0
-            }
-        })
+        .map(|t| company(t).map_or(NAN, |c| accumulation(c.funds)))
         .collect();
     columns.insert("institutional_accumulation_raw", accumulation);
 
@@ -591,6 +614,16 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fund_move_too_small_to_count() {
+        // Fewer than three funds moving is noise and counts as no accumulation; from three on, the net counts.
+        let counts = |increasing, decreasing| accumulation(Funds::Counts { increasing, decreasing });
+        assert_eq!(counts(2.0, 0.0), 0.0);
+        assert_eq!(counts(3.0, 0.0), 3.0);
+        assert_eq!(counts(1.0, 4.0), -3.0);
+        assert!(counts(NAN, NAN).is_nan());
+    }
 
     #[test]
     fn a_gap_in_the_rsi_average_that_counts_as_a_value() {
