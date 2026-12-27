@@ -78,7 +78,9 @@ pub struct TradingDay {
 }
 
 impl TradingDay {
-    /// `cash` may be below 0: then nothing is bought until sells have paid for it. `orders` in the order of the plan, without those that go at once, which `sent` adds.
+    /// `cash` is what there was before today's first order, also when an earlier run sent some: what those cost or
+    /// brought is told by `sent` and `fill`. It may be below 0: then nothing is bought until sells have paid for it.
+    /// `orders` in the order of the plan, without those that go at once, which `sent` adds.
     pub fn new(
         timing: Timing,
         cash: f64,
@@ -104,8 +106,8 @@ impl TradingDay {
         Ok(day)
     }
 
-    /// An order that is at the broker already, because it didn't wait or an earlier run sent it. `shares` are those that
-    /// were still open when `cash` was read.
+    /// An order that is at the broker already, because it didn't wait or an earlier run sent it. All its shares, and
+    /// then each of its fills of today with `fill`, so that the limit for the day knows them too.
     pub fn sent(&mut self, order: Order, price: f64) -> Result<(), Fault> {
         let order = Waiting {
             order,
@@ -123,11 +125,13 @@ impl TradingDay {
         if !(of.sized.is_finite() && of.sized > 0.0) {
             return Err(Fault::Input(format!("the order of {name} has no price")));
         }
+        // The minute that has begun may have a price for it already.
+        let last = self.minute.as_ref().and_then(|(_, prices)| price(prices, name));
         self.lines.push(Line {
             of,
-            high: None,
-            low: None,
-            last: None,
+            high: last,
+            low: last,
+            last,
             went,
             filled: 0,
             paid: 0.0,
@@ -187,7 +191,7 @@ impl TradingDay {
         Ok(())
     }
 
-    /// The broker refused the order or ended it early. What isn't filled needs no money and no room any more.
+    /// The broker refused the order or ended it early, and all its fills are told. What isn't filled needs no money and no room any more.
     pub fn ended(&mut self, name: &str) -> Result<(), Fault> {
         let line = self.gone(name)?;
         line.of.order.shares = line.filled;
