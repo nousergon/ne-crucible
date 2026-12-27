@@ -42,6 +42,7 @@ pub struct Book {
 }
 
 pub struct Day<'a> {
+    /// In ticker order, then the benchmark and cash.
     pub stocks: &'a [Stock],
     pub settings: &'a Settings,
     pub cost: Cost,
@@ -322,7 +323,7 @@ impl Day<'_> {
         let held = self.held();
         let first = !(0..held.len()).any(|i| self.is_stock(i) && held[i] > 0.0);
         let pace = if first { 1.0 } else { self.settings.aim_adjustment_rate };
-        let step = |pace: f64| self.step(pace, aim, limits, !first, &[]);
+        let step = |pace: f64| self.step(pace, aim, limits, !first);
         let traded = |step: &Step| turnover(&step.weights, &held) - step.dropped;
         let Some(budget) = budget else {
             return Ok((step(pace)?, None));
@@ -343,69 +344,45 @@ impl Day<'_> {
                 high = middle;
             }
         }
-        let best = self.best_forecast_first(low, aim, limits, !first, best, &traded, budget)?;
+        let best = self.best_forecast_first(aim, limits, best);
         Ok((best, Some(budget)))
     }
 
     /// When the budget is short, new names that want the same weight would be bought in the order rounding noise
-    /// puts them in. They are bought by the best forecast first instead, then by ticker, each while the budget
-    /// lasts (Brian, 2026-12-26).
-    #[allow(clippy::too_many_arguments)]
-    fn best_forecast_first(
-        &self,
-        pace: f64,
-        aim: &[f64],
-        limits: &Limits,
-        pace_cash: bool,
-        best: Step,
-        traded: &impl Fn(&Step) -> f64,
-        budget: f64,
-    ) -> Result<Step, Fault> {
+    /// puts them in. What the step buys of them is handed out by the best forecast first instead, then by ticker,
+    /// each up to its aim (Brian, 2026-12-26). The group buys no more than the step did, so the budget still holds;
+    /// a remainder too small to keep stays in cash, excused like any position too small to keep.
+    fn best_forecast_first(&self, aim: &[f64], limits: &Limits, mut best: Step) -> Step {
         let new = |i: usize| self.is_stock(i) && self.stocks[i].held <= 0.0 && aim[i] >= self.settings.min_position_pct;
-        let mut settle: Vec<Option<bool>> = vec![None; self.stocks.len()];
-        let mut ties: Vec<usize> = Vec::new();
+        let cash = self.cash();
+        let mut done = vec![false; self.stocks.len()];
         for i in (0..self.stocks.len()).filter(|i| new(*i)) {
-            let same = |j: usize| j != i && new(j) && (aim[j] - aim[i]).abs() <= TIE;
-            let bought = |j: usize| best.weights[j] > 0.0;
-            let group: Vec<usize> = (0..self.stocks.len()).filter(|j| *j == i || same(*j)).collect();
-            if group.len() > 1 && group.iter().any(|j| !bought(*j)) {
-                ties.push(i);
+            if done[i] {
+                continue;
+            }
+            let mut group: Vec<usize> = (0..self.stocks.len())
+                .filter(|j| new(*j) && (aim[*j] - aim[i]).abs() <= TIE)
+                .collect();
+            for &j in &group {
+                done[j] = true;
+            }
+            let mut money: f64 = group.iter().map(|j| best.weights[*j]).sum();
+            // The stocks come in ticker order, and the sort keeps it among equal forecasts.
+            group.sort_by(|a, b| self.stocks[*b].alpha.total_cmp(&self.stocks[*a].alpha));
+            for j in group {
+                let mut weight = money.min(aim[j]).min(limits.most[j]).max(0.0);
+                money -= weight;
+                if weight < self.settings.min_position_pct {
+                    best.dropped += weight;
+                    best.weights[cash] += std::mem::take(&mut weight);
+                }
+                best.weights[j] = weight;
             }
         }
-        if ties.is_empty() {
-            return Ok(best);
-        }
-        for &i in &ties {
-            settle[i] = Some(false);
-        }
-        ties.sort_by(|a, b| self.stocks[*b].alpha.total_cmp(&self.stocks[*a].alpha).then(a.cmp(b)));
-        let mut chosen = self.step(pace, aim, limits, pace_cash, &settle)?;
-        if traded(&chosen) > budget {
-            // Leaving the tied names out moves the rest more than the budget allows; the step stands.
-            return Ok(best);
-        }
-        for i in ties {
-            settle[i] = Some(true);
-            let tried = self.step(pace, aim, limits, pace_cash, &settle)?;
-            if traded(&tried) <= budget {
-                chosen = tried;
-            } else {
-                settle[i] = Some(false);
-            }
-        }
-        Ok(chosen)
+        best
     }
 
-    /// `settle` names new names whose fate is decided outside the pace: `true` keeps one at the smallest
-    /// position at least, `false` leaves it out.
-    fn step(
-        &self,
-        pace: f64,
-        aim: &[f64],
-        limits: &Limits,
-        pace_cash: bool,
-        settle: &[Option<bool>],
-    ) -> Result<Step, Fault> {
+    fn step(&self, pace: f64, aim: &[f64], limits: &Limits, pace_cash: bool) -> Result<Step, Fault> {
         let cash = self.cash();
         let names = 0..self.stocks.len();
         let mut weights = Vec::new();
@@ -424,19 +401,12 @@ impl Day<'_> {
             if i == cash && !pace_cash {
                 weight = aim[i];
             }
-            match settle.get(i).copied().flatten() {
-                Some(true) => weight = weight.max(self.settings.min_position_pct),
-                // Left out like a position too small to keep: its weight is excused from the budget the same way.
-                Some(false) => dropped += std::mem::take(&mut weight),
-                None => {}
-            }
             let small = i != cash && limits.least[i] <= 0.0 && weight > 0.0 && weight < self.settings.min_position_pct;
             if small {
                 dropped += std::mem::take(&mut weight);
             }
             weights.push(weight);
-            let left_out = settle.get(i).copied().flatten() == Some(false);
-            moves.push(i != cash && !must && !negative && !small && !left_out);
+            moves.push(i != cash && !must && !negative && !small);
         }
         let rest = 1.0 - sum(weights.iter().copied());
         if rest > 0.0 {
