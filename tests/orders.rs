@@ -366,6 +366,74 @@ fn half_a_fill_above_the_price_leaves_too_much_money() {
     assert!(TradingDay::new(timing(&set), 1.0, 1.0, 1.0, vec![buy("AAA", 1), buy("AAA", 1)]).is_err());
 }
 
+/// Money for ten shares at 100, and a buy of ten that waits.
+fn day_with_a_buy(cash: f64, max_session: f64) -> TradingDay {
+    let set = json!({"open": "09:30", "close": "16:00", "near_price_from": "14:00", "all_from": "15:00",
+        "from_high": 0.1, "above_support": 0.1, "from_low": 0.1, "near_price": 0.1});
+    let buy = Waiting {
+        order: order("BBB", Side::Buy, 10),
+        sized: 100.0,
+        support: None,
+    };
+    TradingDay::new(timing(&set), cash, 9000.0, max_session, vec![buy]).unwrap()
+}
+
+fn order(name: &str, side: Side, shares: u64) -> Order {
+    Order {
+        name: name.into(),
+        side,
+        shares,
+    }
+}
+
+fn bought(day: &mut TradingDay) -> u64 {
+    day.sells(time("15:00"), BTreeMap::new());
+    day.buys().unwrap()[0].order.shares
+}
+
+#[test]
+fn an_order_that_did_not_wait_is_forgotten() {
+    // A stop sold ten shares. What it brings counts once it is filled, and its room is gone from the start.
+    let mut day = day_with_a_buy(200.0, 1700.0);
+    day.sent(order("AAA", Side::Sell, 10), 100.0).unwrap();
+    day.fill("AAA", 3, 90.0).unwrap();
+    assert_eq!(bought(&mut day), 4, "200 and three times 90");
+    let mut day = day_with_a_buy(9000.0, 1700.0);
+    day.sent(order("AAA", Side::Sell, 10), 100.0).unwrap();
+    assert_eq!(bought(&mut day), 7);
+    // A buy of an earlier run keeps its money.
+    let mut day = day_with_a_buy(1000.0, 9000.0);
+    day.sent(order("AAA", Side::Buy, 6), 100.0).unwrap();
+    assert_eq!(bought(&mut day), 4);
+    assert!(
+        day.sent(order("AAA", Side::Buy, 1), 100.0).is_err(),
+        "a second order of a name"
+    );
+    assert!(day.sent(order("CCC", Side::Buy, 1), 0.0).is_err(), "no price");
+}
+
+#[test]
+fn a_refused_order_keeps_its_money() {
+    let mut day = day_with_a_buy(1000.0, 1000.0);
+    day.sent(order("AAA", Side::Buy, 9), 100.0).unwrap();
+    day.fill("AAA", 2, 100.0).unwrap();
+    day.ended("AAA").unwrap();
+    assert!(day.ended("BBB").is_err(), "it never went");
+    assert_eq!(bought(&mut day), 8);
+}
+
+#[test]
+fn a_fill_that_does_not_fit_is_believed() {
+    let mut day = day_with_a_buy(1000.0, 1000.0);
+    day.sent(order("AAA", Side::Buy, 9), 100.0).unwrap();
+    day.fill("AAA", 5, 100.0).unwrap();
+    assert!(day.fill("AAA", 5, 100.0).is_err(), "only four are open");
+    for price in [0.0, f64::NAN, f64::INFINITY] {
+        assert!(day.fill("AAA", 1, price).is_err(), "{price}");
+    }
+    assert!(day.fill("AAA", 4, 100.0).is_ok());
+}
+
 #[test]
 fn the_stops_at_the_broker_are_others() {
     run(include_str!("orders/stops.json"), 12, |case| {

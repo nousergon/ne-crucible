@@ -4,8 +4,6 @@
 //! that costs is taken from the buys that come after it. What an order takes of the cash and of the limit for the day is
 //! answered in one place, `Line::takes`, whether it waits, went or is filled.
 
-use std::collections::BTreeSet;
-
 use crate::{
     Fault,
     orders::{ByName, Order, ROUNDING, Side, price},
@@ -80,7 +78,7 @@ pub struct TradingDay {
 }
 
 impl TradingDay {
-    /// `cash` may be below 0: then nothing is bought until sells have paid for it. `orders` in the order of the plan, without those that go at once.
+    /// `cash` may be below 0: then nothing is bought until sells have paid for it. `orders` in the order of the plan, without those that go at once, which `sent` adds.
     pub fn new(
         timing: Timing,
         cash: f64,
@@ -92,32 +90,49 @@ impl TradingDay {
         if !cash.is_finite() || !limits.iter().all(|limit| limit.is_finite() && *limit >= 0.0) {
             return Err(Fault::Input("the cash or a limit for orders isn't usable".into()));
         }
-        let mut names = BTreeSet::new();
-        for Waiting { order, sized, .. } in &orders {
-            if !names.insert(&order.name) {
-                return Err(Fault::Input(format!("{} has two orders", order.name)));
-            }
-            if !(sized.is_finite() && *sized > 0.0) {
-                return Err(Fault::Input(format!("the order of {} has no price", order.name)));
-            }
-        }
-        let line = |of| Line {
-            of,
-            high: None,
-            low: None,
-            last: None,
-            went: None,
-            filled: 0,
-            paid: 0.0,
-        };
-        Ok(Self {
+        let mut day = Self {
             timing,
             cash,
             max_order,
             max_session,
-            lines: orders.into_iter().map(line).collect(),
+            lines: Vec::new(),
             minute: None,
-        })
+        };
+        for order in orders {
+            day.add(order, None)?;
+        }
+        Ok(day)
+    }
+
+    /// An order that is at the broker already, because it didn't wait or an earlier run sent it. `shares` are those that
+    /// were still open when `cash` was read.
+    pub fn sent(&mut self, order: Order, price: f64) -> Result<(), Fault> {
+        let order = Waiting {
+            order,
+            sized: price,
+            support: None,
+        };
+        self.add(order, Some(price))
+    }
+
+    fn add(&mut self, of: Waiting, went: Option<f64>) -> Result<(), Fault> {
+        let name = &of.order.name;
+        if self.lines.iter().any(|line| line.of.order.name == *name) {
+            return Err(Fault::Input(format!("{name} has two orders")));
+        }
+        if !(of.sized.is_finite() && of.sized > 0.0) {
+            return Err(Fault::Input(format!("the order of {name} has no price")));
+        }
+        self.lines.push(Line {
+            of,
+            high: None,
+            low: None,
+            last: None,
+            went,
+            filled: 0,
+            paid: 0.0,
+        });
+        Ok(())
     }
 
     fn reason(&self, line: &Line, at: Time, prices: &ByName<f64>) -> Option<Reason> {
@@ -155,17 +170,27 @@ impl TradingDay {
         go
     }
 
+    fn gone(&mut self, name: &str) -> Result<&mut Line, Fault> {
+        let gone = |line: &&mut Line| line.of.order.name == name && line.went.is_some();
+        let line = self.lines.iter_mut().find(gone);
+        line.ok_or_else(|| Fault::Input(format!("the broker names an order of {name}, but none went")))
+    }
+
     /// The broker filled so many shares more of an order that went.
     pub fn fill(&mut self, name: &str, more: u64, at: f64) -> Result<(), Fault> {
-        let gone = |line: &&mut Line| line.of.order.name == name && line.went.is_some();
-        let Some(line) = self.lines.iter_mut().find(gone) else {
-            return Err(Fault::Input(format!("{name} was filled but had no order out")));
-        };
+        let line = self.gone(name)?;
         if more > line.of.order.shares - line.filled || !(at.is_finite() && at > 0.0) {
             return Err(Fault::Input(format!("a fill of {name} doesn't fit its order")));
         }
         line.filled += more;
         line.paid += more as f64 * at;
+        Ok(())
+    }
+
+    /// The broker refused the order or ended it early. What isn't filled needs no money and no room any more.
+    pub fn ended(&mut self, name: &str) -> Result<(), Fault> {
+        let line = self.gone(name)?;
+        line.of.order.shares = line.filled;
         Ok(())
     }
 
