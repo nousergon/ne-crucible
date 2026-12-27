@@ -3,7 +3,7 @@
 use crate::Fault;
 
 /// The exchange's full-day closures from 2025 to 2032. A date outside those years is refused, never guessed.
-const HOLIDAYS: [&str; 81] = [
+const HOLIDAYS: [&str; 80] = [
     "2025-01-01",
     "2025-01-09",
     "2025-01-20",
@@ -84,7 +84,6 @@ const HOLIDAYS: [&str; 81] = [
     "2032-09-06",
     "2032-11-25",
     "2032-12-24",
-    "2032-12-31",
 ];
 const FIRST_YEAR: i64 = 2025;
 const LAST_YEAR: i64 = 2032;
@@ -173,6 +172,7 @@ mod tests {
         let day = |text| Date::parse(text).unwrap().is_trading_day().unwrap();
         assert!(day("2026-12-24") && day("2026-12-28"));
         assert!(!day("2026-12-25") && !day("2026-12-26") && !day("2026-12-27"));
+        assert!(day("2032-12-31"));
         assert!(Date::parse("2033-01-03").unwrap().is_trading_day().is_err());
     }
 }

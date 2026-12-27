@@ -170,7 +170,15 @@ pub fn decide(
             .filter(|(name, _)| !new_exits.contains_key(*name))
             .map(|(name, loss)| (alpha.get(name).copied().unwrap_or(0.0), loss.unwrap_or(0.0), name))
             .collect();
-        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(b.2)));
+        // Equal values tie, as -0.0 and 0.0 do in the engine; total_cmp alone would order them.
+        let order = |x: f64, y: f64| {
+            if x == y {
+                std::cmp::Ordering::Equal
+            } else {
+                x.total_cmp(&y)
+            }
+        };
+        candidates.sort_by(|a, b| order(a.0, b.0).then(order(a.1, b.1)).then(a.2.cmp(b.2)));
         for (_, _, name) in candidates.into_iter().take(remaining) {
             new_exits.insert(name.clone(), DRAWDOWN.to_string());
         }
