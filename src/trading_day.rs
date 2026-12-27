@@ -191,7 +191,8 @@ impl TradingDay {
         Ok(())
     }
 
-    /// The broker refused the order or ended it early, and all its fills are told. What isn't filled needs no money and no room any more.
+    /// The broker refused the order or ended it early, and all its fills are told. What isn't filled needs no money and
+    /// no room any more.
     pub fn ended(&mut self, name: &str) -> Result<(), Fault> {
         let line = self.gone(name)?;
         line.of.order.shares = line.filled;
