@@ -6,8 +6,11 @@ use serde::Deserialize;
 
 pub type ByName<T> = BTreeMap<String, T>;
 
-/// Keeps a weight that stands for whole shares from losing one to the computer's rounding.
-const ROUNDING: f64 = 1e-6;
+/// Decimal prices and shares of them have no exact form in the computer. What misses a limit, a whole share or a cent
+/// by less than this has reached it.
+pub(crate) const ROUNDING: f64 = 1e-6;
+/// The same for a share of a price, which is far smaller than a price.
+const SHARE_ROUNDING: f64 = 1e-9;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +84,11 @@ pub fn price(of: &ByName<f64>, name: &str) -> Option<f64> {
     of.get(name).copied().filter(|price| price.is_finite() && *price > 0.0)
 }
 
+/// Whether a share of a price is as large as the limit for it.
+pub(crate) fn reaches(share: f64, limit: f64) -> bool {
+    share >= limit - SHARE_ROUNDING
+}
+
 /// Limits and settings: missing numbers and those below 0 would lift a limit in silence.
 pub(crate) fn limits(numbers: &[(&'static str, f64)]) -> Result<(), Refused> {
     let bad = |(_, n): &&(&'static str, f64)| !n.is_finite() || *n < 0.0;
@@ -119,70 +127,65 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
         return Err(Refused::OverALimit("all weights together".into()));
     }
 
-    let mut orders = Vec::new();
+    let fell = |name: &String| {
+        let close = price(&of.closes, name)?;
+        let live = price(of.live.as_ref().unwrap_or(&of.prices), name)?;
+        Some((close - live) / close)
+    };
+    let holdings = of.held.keys().filter(|name| held(name) > 0);
+    let (gapped, others): (Vec<&String>, Vec<&String>) =
+        holdings.partition(|name| fell(name).is_some_and(|fell| reaches(fell, of.gap)));
+    let whole = |name: &String| Order {
+        name: name.clone(),
+        side: Side::Sell,
+        shares: held(name),
+    };
+    let forced = others.into_iter().filter(|name| of.forced.contains(*name));
+    let mut orders: Vec<Order> = gapped.iter().copied().chain(forced).map(whole).collect();
+    let at_once = orders.len();
+
+    let mut buys = Vec::new();
     let mut session = 0.0;
     let names: BTreeSet<&String> = of.weights.keys().chain(of.held.keys()).collect();
     for name in names {
         let (weight, held) = (of.weights.get(name).copied().unwrap_or(0.0), held(name));
-        if weight == 0.0 && held == 0 {
+        if (weight == 0.0 && held == 0) || gapped.contains(&name) {
             continue;
         }
         let price = price(&of.prices, name).ok_or_else(|| Refused::NoPrice(name.clone()))?;
         let wanted = (weight * of.money / price + ROUNDING).floor() as u64;
         let step = wanted.abs_diff(held);
         let stays = held > 0 && wanted > 0 && !of.unbanded.contains(name);
-        if stays && step as f64 * price < of.band * of.money {
+        if stays && step as f64 * price < of.band * of.money - ROUNDING {
             continue;
         }
-        let shares = if step as f64 * price > of.max_order {
-            (of.max_order / price).floor() as u64
-        } else {
-            step
-        };
-        if shares == 0 {
+        let most = ((of.max_order + ROUNDING) / price).floor() as u64;
+        let (shares, buy) = (step.min(most), wanted > held);
+        let forced = of.forced.contains(name);
+        if shares > 0 && buy && forced {
+            return Err(Refused::BuysAForcedName(name.clone()));
+        }
+        // Only what will go counts against the limit for the day. A forced name is on the list already.
+        if shares == 0 || forced || (buy && of.no_buys) {
             continue;
         }
         session += shares as f64 * price;
-        let side = if wanted > held { Side::Buy } else { Side::Sell };
-        orders.push(Order {
+        let (side, list) = if buy {
+            (Side::Buy, &mut buys)
+        } else {
+            (Side::Sell, &mut orders)
+        };
+        list.push(Order {
             name: name.clone(),
             side,
             shares,
         });
     }
-    if session > of.max_session {
+    if session > of.max_session + ROUNDING {
         return Err(Refused::OverALimit("all orders together".into()));
     }
-
-    let whole = |name: &String| Order {
-        name: name.clone(),
-        side: Side::Sell,
-        shares: held(name),
-    };
-    let fell = |name: &String| {
-        let close = price(&of.closes, name)?;
-        let live = price(of.live.as_ref().unwrap_or(&of.prices), name)?;
-        Some((close - live) / close)
-    };
-    let holdings = || of.held.keys().filter(|name| held(name) > 0);
-    let gapped: BTreeSet<&String> = holdings()
-        .filter(|name| fell(name).is_some_and(|fell| fell >= of.gap))
-        .collect();
-    let forced: BTreeSet<&String> = holdings()
-        .filter(|name| of.forced.contains(*name) && !gapped.contains(name))
-        .collect();
-    orders.retain(|order| !gapped.contains(&order.name) && !(order.side == Side::Sell && forced.contains(&order.name)));
-    if let Some(order) = orders.iter().find(|order| of.forced.contains(&order.name)) {
-        return Err(Refused::BuysAForcedName(order.name.clone()));
-    }
-    let (sells, buys): (Vec<Order>, Vec<Order>) = orders.into_iter().partition(|order| order.side == Side::Sell);
-    let at_once = gapped.len() + forced.len();
-    let first = gapped.into_iter().chain(forced).map(whole);
-    let buys = buys.into_iter().filter(|_| !of.no_buys);
-    Ok(Plan {
-        orders: first.chain(sells).chain(buys).collect(),
-        at_once,
-    })
+    orders.append(&mut buys);
+    Ok(Plan { orders, at_once })
 }
 
 /// What to buy with the money that came free when the gap stop sold a name during the day.
@@ -208,7 +211,7 @@ pub fn buy_again(of: &Again) -> Result<Vec<Order>, Refused> {
     let below = |(name, weight): (&String, &f64)| {
         let price = price(&of.prices, name).filter(|_| !of.not.contains(name))?;
         let gap = weight * of.money - of.held.get(name).copied().unwrap_or(0) as f64 * price;
-        (gap > of.band * of.money).then(|| (gap, name.clone(), price))
+        (gap > of.band * of.money + ROUNDING).then(|| (gap, name.clone(), price))
     };
     let mut below: Vec<(f64, String, f64)> = of.weights.iter().filter_map(below).collect();
     // The names come in their order, and the sort keeps it among equal gaps.
@@ -216,7 +219,7 @@ pub fn buy_again(of: &Again) -> Result<Vec<Order>, Refused> {
     let mut left = of.free;
     let mut orders = Vec::new();
     for (gap, name, price) in below {
-        let shares = (gap.min(left).min(of.max_order) / price).floor() as u64;
+        let shares = ((gap.min(left).min(of.max_order) + ROUNDING) / price).floor() as u64;
         if shares > 0 {
             left -= shares as f64 * price;
             orders.push(Order {

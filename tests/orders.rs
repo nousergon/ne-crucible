@@ -106,11 +106,80 @@ fn a_price_or_a_holding_of_zero_counts_as_one() {
 }
 
 #[test]
+fn a_buy_that_will_not_go_holds_back_a_sell() {
+    let of = |more: Value| {
+        let mut whole = json!({"money": 1000.0, "band": 0.02, "max_order": 500.0, "max_session": 300.0, "gap": 0.2,
+            "weights": {"AAA": 0.0, "BBB": 0.4}, "held": {"AAA": 30}, "prices": {"AAA": 10.0, "BBB": 10.0}});
+        for (key, value) in more.as_object().unwrap() {
+            whole[key] = value.clone();
+        }
+        plan(&inputs(&whole)).map(|plan| plan.orders.iter().map(row).collect::<Value>())
+    };
+    assert!(matches!(of(json!({})), Err(Refused::OverALimit(_))));
+    assert_eq!(of(json!({"no_buys": true})), Ok(json!([["AAA", "sell", 30]])));
+    // Nor does a stop count against the limit, and it needs no other price than its own.
+    let gone = json!({"weights": {"BBB": 0.3}, "ours": ["AAA"], "closes": {"AAA": 20.0}, "live": {"AAA": 9.0},
+        "prices": {"BBB": 10.0}});
+    assert_eq!(of(gone), Ok(json!([["AAA", "sell", 30], ["BBB", "buy", 30]])));
+}
+
+/// Each of these lies exactly on a limit in decimals and just beside it in the computer.
+#[test]
+fn a_limit_that_is_met_exactly_counts_as_missed() {
+    let of = inputs(
+        &json!({"money": 10050.0, "band": 0.02, "max_order": 1005.0, "max_session": 1005.0, "gap": 0.2,
+        "weights": {"AAA": 0.1, "BBB": 0.0}, "held": {"BBB": 10}, "prices": {"AAA": 10.05, "BBB": 8.08},
+        "closes": {"BBB": 10.10}}),
+    );
+    let orders: Vec<Value> = plan(&of).unwrap().orders.iter().map(row).collect();
+    assert_eq!(orders, [json!(["BBB", "sell", 10]), json!(["AAA", "buy", 100])]);
+
+    let set = json!({"open": "09:30", "close": "16:00", "near_price_from": "14:00", "all_from": "15:00",
+        "from_high": 0.03, "above_support": 0.02, "from_low": 0.03, "near_price": 0.015});
+    let reason = |side, at, sized, last, high, low, support| {
+        let seen = Seen {
+            last: Some(last),
+            high,
+            low,
+            support,
+        };
+        json!(timing(&set).reason(side, time(at), sized, &seen))
+    };
+    assert_eq!(
+        reason(Side::Buy, "10:00", 12.0, 11.64, Some(12.0), None, None),
+        "fell from high"
+    );
+    assert_eq!(
+        reason(Side::Buy, "10:00", 1.0, 1.122, None, None, Some(1.1)),
+        "near support"
+    );
+    assert_eq!(
+        reason(Side::Sell, "10:00", 1.1, 1.133, None, Some(1.1), None),
+        "rose from low"
+    );
+    assert_eq!(reason(Side::Buy, "14:00", 1.2, 1.218, None, None, None), "near price");
+    assert_eq!(reason(Side::Sell, "14:00", 1.4, 1.379, None, None, None), "near price");
+
+    let held = json!({"day": "2026-03-06", "below": 0.2, "held": {"AAA": 1}, "prices": {"AAA": 10.35},
+        "other_sells": {}, "stops": []});
+    assert_eq!(stops(&read(&held)).unwrap().place[0].price, 8.28);
+}
+
+#[test]
+fn a_stop_is_placed_at_the_price_or_at_nothing() {
+    for below in [0.0, 1.0, f64::NAN] {
+        let of = json!({"day": "", "below": 0.5, "held": {}, "prices": {}, "other_sells": {}, "stops": []});
+        let of = Holdings { below, ..read(&of) };
+        assert!(stops(&of).is_err(), "{below}");
+    }
+}
+
+#[test]
 fn the_small_order_of_a_quiet_day_is_another() {
     run(include_str!("orders/sign_of_life.json"), 14, |case| {
-        let mut left = case.clone();
-        if left.get("buy_multiplier").is_none() {
-            left["buy_multiplier"] = json!(1.0);
+        let mut left = json!({"buy_multiplier": 1.0, "least": 1000.0});
+        for (key, value) in case.as_object().unwrap() {
+            left[key] = value.clone();
         }
         match small_order(&inputs(case), &read::<LeftOut>(&left)).unwrap() {
             Small::NotNeeded => json!("not needed"),
@@ -118,6 +187,12 @@ fn the_small_order_of_a_quiet_day_is_another() {
             Small::Taken(plan) => row(&plan.orders[0]),
         }
     });
+    // The holding is a step below its weight, so its order would close that gap too and be larger than allowed.
+    let behind = json!({"money": 100000.0, "band": 0.02, "max_order": 30000.0, "max_session": 90000.0, "gap": 0.2,
+        "weights": {"AAA": 0.1}, "held": {"AAA": 90}, "prices": {"AAA": 100.0}, "put_off": {}, "least": 1000.0,
+        "inside_band": {"AAA": 0.015}, "cash": 0.9, "cash_kept": 0.0, "largest": 0.5, "eligible": ["AAA"],
+        "forecasts": {"AAA": 0.1}, "buy_multiplier": 1.0});
+    assert_eq!(small_order(&inputs(&behind), &read(&behind)), Ok(Small::Nothing));
 }
 
 #[test]
@@ -224,6 +299,37 @@ fn a_day_of_orders_takes_another_course() {
         }
         json!(minutes)
     });
+}
+
+#[test]
+fn half_a_fill_above_the_price_leaves_too_much_money() {
+    let set = json!({"open": "09:30", "close": "16:00", "near_price_from": "14:00", "all_from": "15:00",
+        "from_high": 0.1, "above_support": 0.1, "from_low": 0.1, "near_price": 0.1});
+    let buy = |name: &str, shares| Waiting {
+        order: Order {
+            name: name.into(),
+            side: Side::Buy,
+            shares,
+        },
+        sized: 100.0,
+        support: None,
+    };
+    let new = |cash, max_session, orders| TradingDay::new(timing(&set), cash, 9000.0, max_session, orders).unwrap();
+    for (cash, session) in [(1500.0, 9000.0), (9000.0, 1500.0)] {
+        let mut day = new(cash, session, vec![buy("AAA", 10), buy("BBB", 10)]);
+        assert!(day.buys().is_err(), "the sells of the minute weren't asked for");
+        day.sells(time("14:00"), BTreeMap::from([("AAA".into(), 100.0)]));
+        assert_eq!(day.buys().unwrap().len(), 1);
+        assert!(day.fill("BBB", 1, 100.0).is_err() && day.fill("AAA", 11, 100.0).is_err());
+        day.fill("AAA", 5, 120.0).unwrap();
+        // Five shares cost 600, and five more may cost 500: 400 of the 1500 are left.
+        day.sells(time("15:00"), BTreeMap::new());
+        let last: Vec<u64> = day.buys().unwrap().iter().map(|go| go.order.shares).collect();
+        assert_eq!(last, [4]);
+    }
+    assert!(TradingDay::new(timing(&set), f64::NAN, 1.0, 1.0, vec![]).is_err());
+    assert!(TradingDay::new(timing(&set), 1.0, f64::NAN, 1.0, vec![]).is_err());
+    assert!(TradingDay::new(timing(&set), 1.0, 1.0, 1.0, vec![buy("AAA", 1), buy("AAA", 1)]).is_err());
 }
 
 #[test]

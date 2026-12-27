@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Fault, orders::Side};
+use crate::{
+    Fault,
+    orders::{Side, reaches},
+};
 
 /// Seconds since midnight in New York.
 pub type Time = u32;
@@ -73,7 +76,7 @@ impl Timing {
 
     /// Whether every order goes now, whatever its price.
     pub fn all_go(&self, at: Time) -> bool {
-        at >= self.set.all_from && at < self.close
+        at >= self.set.all_from
     }
 
     /// Why the order goes now, or nothing if it waits. `sized` is the price at which its shares were counted.
@@ -87,19 +90,20 @@ impl Timing {
         if let Some(last) = last {
             match side {
                 Side::Buy => {
-                    if high.is_some_and(|high| (high - last) / high >= set.from_high) {
+                    if high.is_some_and(|high| reaches((high - last) / high, set.from_high)) {
                         return Some(Reason::FellFromHigh);
                     }
                     let near = |support: f64| {
                         low.is_none_or(|low| low >= support)
-                            && (0.0..=set.above_support).contains(&((last - support) / support))
+                            && last >= support
+                            && reaches(-(last - support) / support, -set.above_support)
                     };
                     if support.is_some_and(near) {
                         return Some(Reason::NearSupport);
                     }
                 }
                 Side::Sell => {
-                    if low.is_some_and(|low| (last - low) / low >= set.from_low) {
+                    if low.is_some_and(|low| reaches((last - low) / low, set.from_low)) {
                         return Some(Reason::RoseFromLow);
                     }
                 }
@@ -110,8 +114,8 @@ impl Timing {
         }
         let moved = (last? - known(Some(sized))?) / sized;
         let near = match side {
-            Side::Buy => moved <= set.near_price,
-            Side::Sell => moved >= -set.near_price,
+            Side::Buy => reaches(-moved, -set.near_price),
+            Side::Sell => reaches(moved, -set.near_price),
         };
         (at >= set.near_price_from && near).then_some(Reason::NearPrice)
     }

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     Fault,
-    orders::{ByName, Order, Side, price},
+    orders::{ByName, Order, ROUNDING, Side, price},
     timing::{Reason, Seen, Time, Timing},
 };
 
@@ -28,10 +28,10 @@ pub struct Go {
 #[derive(Debug)]
 enum State {
     Waits,
-    /// Its shares, what they were worth when it went, and what has been filled.
+    /// Its shares, the price when it went, and what has been filled.
     Went {
         shares: u64,
-        worth: f64,
+        price: f64,
         filled: u64,
         filled_worth: f64,
     },
@@ -55,10 +55,24 @@ impl Line {
         self.last.unwrap_or(self.of.sized)
     }
 
+    /// What the order takes of the money or of the limit for the day: what was paid for the shares that are filled, the
+    /// price when it went for the others, and never less than all shares at that price.
+    fn takes(&self) -> f64 {
+        match self.state {
+            State::Waits => 0.0,
+            State::Went {
+                shares,
+                price,
+                filled,
+                filled_worth,
+            } => (shares as f64 * price).max(filled_worth + (shares - filled) as f64 * price),
+        }
+    }
+
     fn goes(&mut self, shares: u64, reason: Reason) -> Go {
         self.state = State::Went {
             shares,
-            worth: shares as f64 * self.price(),
+            price: self.price(),
             filled: 0,
             filled_worth: 0.0,
         };
@@ -85,7 +99,7 @@ pub struct TradingDay {
 }
 
 impl TradingDay {
-    /// `orders` in the order of the plan, without those that go at once.
+    /// `cash` may be below 0: then nothing is bought until sells have paid for it. `orders` in the order of the plan, without those that go at once.
     pub fn new(
         timing: Timing,
         cash: f64,
@@ -183,12 +197,7 @@ impl TradingDay {
         let change = |line: &Line| match (&line.state, line.of.order.side) {
             (State::Waits, _) => 0.0,
             (State::Went { filled_worth, .. }, Side::Sell) => *filled_worth,
-            (
-                State::Went {
-                    worth, filled_worth, ..
-                },
-                Side::Buy,
-            ) => -worth.max(*filled_worth),
+            (State::Went { .. }, Side::Buy) => -line.takes(),
         };
         self.lines.iter().fold(self.cash, |money, line| money + change(line))
     }
@@ -196,7 +205,7 @@ impl TradingDay {
     /// What is left of the limit for the day, with room for the sells that still wait.
     fn session_left(&self) -> f64 {
         let taken = |line: &Line| match (&line.state, line.of.order.side) {
-            (State::Went { worth, .. }, _) => *worth,
+            (State::Went { .. }, _) => line.takes(),
             (State::Waits, Side::Sell) => line.of.order.shares as f64 * line.of.sized,
             (State::Waits, Side::Buy) => 0.0,
         };
@@ -222,16 +231,12 @@ impl TradingDay {
             };
             let (shares, price, money) = (line.of.order.shares, line.price(), self.money());
             let worth = shares as f64 * price;
-            if worth > money && sell_waits && !self.timing.all_go(at) {
+            if worth > money + ROUNDING && sell_waits && !self.timing.all_go(at) {
                 continue;
             }
             let room = self.max_order.min(money).min(self.session_left());
             // A room below zero gives no shares.
-            let shares = if worth > room {
-                (room / price).floor() as u64
-            } else {
-                shares
-            };
+            let shares = shares.min(((room + ROUNDING) / price).floor() as u64);
             go.push(self.lines[i].goes(shares, reason));
         }
         Ok(go)

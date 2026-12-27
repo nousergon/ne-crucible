@@ -6,11 +6,9 @@ use serde::Deserialize;
 
 use crate::orders::{ByName, Inputs, Plan, Refused, Side, known, limits, plan};
 
-/// A smaller order costs more in fees than it is worth.
-const LEAST: f64 = 1_000.0;
 const DUST: f64 = 1e-6;
 
-/// What the portfolio left out, and what a buy must respect. All but the forecasts and the multiplier are weights.
+/// What the portfolio left out, and what a buy must respect. All but the last three are weights.
 #[derive(Clone, Debug, Deserialize)]
 pub struct LeftOut {
     /// New names it wanted but put off, with the weight it wants for them.
@@ -26,6 +24,8 @@ pub struct LeftOut {
     pub forecasts: ByName<f64>,
     /// 1, or less after a fall.
     pub buy_multiplier: f64,
+    /// An order for less money than this costs more in fees than it is worth.
+    pub least: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +47,7 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
         ("cash_kept", left.cash_kept),
         ("largest", left.largest),
         ("buy_multiplier", left.buy_multiplier),
+        ("least", left.least),
     ])?;
     known("cash", left.cash)?;
     let mut steps: Vec<(&String, f64)> = left
@@ -59,7 +60,7 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
     for (name, step) in steps {
         known("a step", step)?;
         let weight = of.weights.get(name).copied().unwrap_or(0.0);
-        let size = step.abs().min(of.band.max(LEAST / of.money));
+        let size = step.abs().min(of.band.max(left.least / of.money));
         let (side, size) = if step < 0.0 {
             (Side::Sell, size.min(weight))
         } else if left.eligible.contains(name)
