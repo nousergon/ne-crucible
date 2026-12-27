@@ -108,7 +108,13 @@ fn compare_session(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let (scores, recorded, stances) = recorded::read_session(folder)?;
     let ours = session::build(&scores, &members, &day.bars, &built, &day.day);
     let mut off = Vec::new();
-    if ours.tickers != recorded.tickers {
+    let names = recorded.tickers.len();
+    let aligned = [recorded.alpha.len(), recorded.eligible.len(), recorded.stance_cap.len()]
+        .iter()
+        .all(|length| *length == names);
+    if !aligned {
+        off.push("the recorded session's lists differ in length".to_string());
+    } else if ours.tickers != recorded.tickers {
         off.push("tickers".to_string());
     } else {
         let mut pairs = vec![("alpha", &ours.alpha, &recorded.alpha)];

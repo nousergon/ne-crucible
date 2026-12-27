@@ -65,11 +65,10 @@ pub fn cut(yaml: &str) -> Result<Cut, Fault> {
 /// blend averages the pillars a name has, by weight. A name with no pillar is left out, never put last.
 /// A pillar without spread among the liquid names is refused, because dropping it would make another cut.
 pub fn members(features: &Features, cut: &Cut) -> Result<Vec<String>, Fault> {
-    let column = |name: &str| {
-        features
-            .columns
-            .get(name)
-            .ok_or_else(|| Fault::Input(format!("the features have no {name}")))
+    let column = |name: &str| match features.columns.get(name) {
+        Some(column) if column.len() == features.tickers.len() => Ok(column),
+        Some(_) => Err(Fault::Input(format!("{name} doesn't have one value per name"))),
+        None => Err(Fault::Input(format!("the features have no {name}"))),
     };
     let liquid: Vec<usize> = column("liquidity_pass_raw")?
         .iter()

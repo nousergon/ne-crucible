@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::features::{Bar, Features};
 
-/// The share of a full position each stance may hold. The order also breaks ties between stances.
+/// The share of a full position each stance may hold. The order also breaks ties between stances. These and the
+/// classifier below are the defaults the public engine already publishes (nousergon/crucible, crucible/stance.py,
+/// from the public nousergon/crucible-predictor model/stance_classifier.py); nothing here is private.
 const STANCES: [(&str, f64); 4] = [("momentum", 1.0), ("value", 0.7), ("quality", 0.8), ("catalyst", 0.6)];
 
 /// What the portfolio is handed for one day, one entry per name the model scored, in ticker order.
