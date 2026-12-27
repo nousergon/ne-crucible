@@ -577,3 +577,90 @@ pub fn read_session(folder: &Path) -> Result<(crate::model::Scores, crate::sessi
     };
     Ok((scores, session, stances))
 }
+
+/// A recorded hard-risk decision. Its broker facts (each name's loss from cost, the account's value) are inputs;
+/// the rest is what the rules decided.
+#[derive(Deserialize)]
+struct RiskRecord {
+    trading_day: String,
+    loss_from_cost: BTreeMap<String, f64>,
+    nav_usd: f64,
+    peak_nav_usd: f64,
+    forced: BTreeMap<String, String>,
+    new_exits: BTreeMap<String, String>,
+    lockouts: BTreeMap<String, crate::hard_risk::Lockout>,
+    drawdown: Option<crate::hard_risk::Rung>,
+    buy_multiplier: f64,
+    circuit_breaker: bool,
+    carried_from: Option<String>,
+}
+
+/// Decides a recorded day's hard risk again and returns what differs from the recorded decision, empty when
+/// nothing does. The names held are those the recorded losses list: with the loss floor on, a held name without
+/// a usable price stops the session, so a recorded session priced every one.
+pub fn compare_hard_risk(folder: &Path) -> Result<Vec<String>, Fault> {
+    let recorded: RiskRecord = json(&folder.join("input_hard_risk.json"))?;
+    let previous = folder.join("input_previous_hard_risk.json");
+    let carried = if previous.exists() {
+        let previous: RiskRecord = json(&previous)?;
+        if previous.trading_day >= recorded.trading_day {
+            return Err(Fault::Input(
+                "the previous hard-risk record is not from an earlier session".into(),
+            ));
+        }
+        crate::hard_risk::Carried {
+            peak_nav_usd: Some(previous.peak_nav_usd),
+            lockouts: previous.lockouts,
+            from: Some(previous.trading_day),
+        }
+    } else {
+        crate::hard_risk::Carried::default()
+    };
+    let limits = crate::hard_risk::limits(&fs::read_to_string(folder.join("input_s_params.yaml"))?)?;
+    let session: Session = json(&folder.join("input_session_inputs.json"))?;
+    if session.tickers.len() != session.alpha_hat.len() {
+        return Err(Fault::Input("the session's tickers and alphas differ in length".into()));
+    }
+    let alpha = session.tickers.into_iter().zip(session.alpha_hat).collect();
+    let losses = recorded
+        .loss_from_cost
+        .iter()
+        .map(|(name, loss)| (name.clone(), Some(*loss)))
+        .collect();
+    let ours = crate::hard_risk::decide(
+        &limits,
+        &losses,
+        recorded.nav_usd,
+        &carried,
+        &recorded.trading_day,
+        &alpha,
+    )?;
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0);
+    let rungs_near = match (&ours.drawdown, &recorded.drawdown) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            near(a.nav_usd, b.nav_usd)
+                && near(a.peak_nav_usd, b.peak_nav_usd)
+                && near(a.drawdown, b.drawdown)
+                && a.multiplier == b.multiplier
+                && a.circuit_breaker == b.circuit_breaker
+                && a.forced_exit_count == b.forced_exit_count
+        }
+        _ => false,
+    };
+    let checks = [
+        (ours.forced == recorded.forced, "forced"),
+        (ours.new_exits == recorded.new_exits, "new exits"),
+        (ours.lockouts == recorded.lockouts, "lockouts"),
+        (near(ours.peak_nav_usd, recorded.peak_nav_usd), "peak value"),
+        (rungs_near, "drawdown rung"),
+        (ours.buy_multiplier == recorded.buy_multiplier, "buy multiplier"),
+        (ours.circuit_breaker == recorded.circuit_breaker, "circuit breaker"),
+        (carried.from == recorded.carried_from, "carried from"),
+    ];
+    Ok(checks
+        .iter()
+        .filter(|(same, _)| !same)
+        .map(|(_, name)| name.to_string())
+        .collect())
+}

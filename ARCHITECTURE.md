@@ -12,6 +12,8 @@ One row per module. A new module adds its row.
 | `src/model.rs` | The two files shared with the Python model: the features it reads and the scores it writes back |
 | `src/features.rs` | The day's feature table, built from prices and company records exactly as Crucible builds it |
 | `src/solve.rs` | The one call to the optimizer: the best weights inside the limits |
+| `src/hard_risk.rs` | The hard-risk rules: loss floor, drawdown ladder and re-entry lockout, from the broker's facts |
+| `src/calendar.rs` | NYSE trading days, from a fixed table of holidays |
 | `src/risk.rs` | How the names' returns move together (Ledoit-Wolf shrunk covariance) |
 | `src/settings.rs` | Reading the strategy's settings and cost model; refusing a value that isn't built |
 | `src/orders.rs` | From weights to whole shares: what to sell and buy, in which order, and when to refuse |
