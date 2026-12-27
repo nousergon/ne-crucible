@@ -241,6 +241,11 @@ fn start(args: &[String]) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // A server checks the release it installs with this.
+    if args == ["--version"] {
+        println!("{PRODUCT} {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     tracing::subscriber::with_default(json_log(io::stdout), || start(&args))
 }
 
