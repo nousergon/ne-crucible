@@ -94,8 +94,8 @@ impl Timing {
                         return Some(Reason::FellFromHigh);
                     }
                     let near = |support: f64| {
-                        low.is_none_or(|low| low >= support)
-                            && last >= support
+                        low.is_none_or(|low| reaches(low / support, 1.0))
+                            && reaches(last / support, 1.0)
                             && reaches(-(last - support) / support, -set.above_support)
                     };
                     if support.is_some_and(near) {

@@ -1,9 +1,6 @@
 //! Turns the day's weights into whole shares to sell and buy. It only decides; sending is another part.
 
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
@@ -14,6 +11,8 @@ pub type ByName<T> = BTreeMap<String, T>;
 pub(crate) const ROUNDING: f64 = 1e-6;
 /// The same for a share of a price, which is far smaller than a price.
 pub(crate) const SHARE_ROUNDING: f64 = 1e-9;
+/// A stop nearer to the price than this is a mistake: it would sell on any day.
+pub(crate) const NEAREST_STOP: f64 = 1e-3;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -92,10 +91,13 @@ pub(crate) fn reaches(share: f64, limit: f64) -> bool {
     share >= limit - SHARE_ROUNDING
 }
 
-/// The larger one first. Two that differ only by rounding are equal, so that names in their order stay so.
-pub(crate) fn larger_first(a: f64, b: f64, rounding: f64) -> Ordering {
-    let whole = |n: f64| (n / rounding).round();
-    whole(b).total_cmp(&whole(a))
+/// Sizes with their name and one more number, the largest size first. Sizes that differ only by rounding are equal, and
+/// go by name.
+pub(crate) fn largest_first(sizes: &mut [(f64, &String, f64)], rounding: f64) {
+    sizes.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for equal in sizes.chunk_by_mut(|a, b| a.0 - b.0 <= rounding) {
+        equal.sort_by_key(|(_, name, _)| *name);
+    }
 }
 
 /// Limits and settings: missing numbers and those below 0 would lift a limit in silence.
@@ -131,9 +133,12 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
         ("max_session", of.max_session),
         ("gap", of.gap),
     ])?;
-    // No money would sell everything, and no gap would sell all that didn't rise.
-    if let Some((what, _)) = [("money", of.money), ("gap", of.gap)].iter().find(|(_, n)| *n == 0.0) {
-        return Err(Refused::NotUsable(what));
+    // No money would sell everything.
+    if of.money == 0.0 {
+        return Err(Refused::NotUsable("money"));
+    }
+    if of.gap < NEAREST_STOP {
+        return Err(Refused::NotUsable("gap"));
     }
     let held = |name: &str| of.held.get(name).copied().unwrap_or(0);
     let known = |name: &String| of.weights.contains_key(name) || of.ours.contains(name);
@@ -224,22 +229,21 @@ pub fn buy_again(of: &Again) -> Result<Vec<Order>, Refused> {
     limits(&[("money", of.money), ("band", of.band), ("max_order", of.max_order)])?;
     known("free", of.free)?;
     fit(&of.weights)?;
-    let below = |(name, weight): (&String, &f64)| {
+    let below = |(name, weight)| {
         let price = price(&of.prices, name).filter(|_| !of.not.contains(name))?;
         let gap = weight * of.money - of.held.get(name).copied().unwrap_or(0) as f64 * price;
-        (gap > of.band * of.money + ROUNDING).then(|| (gap, name.clone(), price))
+        (gap > of.band * of.money + ROUNDING).then_some((gap, name, price))
     };
-    let mut below: Vec<(f64, String, f64)> = of.weights.iter().filter_map(below).collect();
-    // The names come in their order, and the sort keeps it among equal gaps.
-    below.sort_by(|a, b| larger_first(a.0, b.0, ROUNDING));
+    let mut gaps: Vec<(f64, &String, f64)> = of.weights.iter().filter_map(below).collect();
+    largest_first(&mut gaps, ROUNDING);
     let mut left = of.free;
     let mut orders = Vec::new();
-    for (gap, name, price) in below {
+    for (gap, name, price) in gaps {
         let shares = ((gap.min(left).min(of.max_order) + ROUNDING) / price).floor() as u64;
         if shares > 0 {
             left -= shares as f64 * price;
             orders.push(Order {
-                name,
+                name: name.clone(),
                 side: Side::Buy,
                 shares,
             });

@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use crate::{
     Fault,
-    orders::{ByName, ROUNDING, price},
+    orders::{ByName, NEAREST_STOP, ROUNDING, price},
 };
 
 /// A stop that is open at the broker.
@@ -48,8 +48,8 @@ pub struct Changes {
 
 /// One stop for each holding, of today and for the shares that nothing else sells.
 pub fn stops(of: &Holdings) -> Result<Changes, Fault> {
-    if !(of.below > 0.0 && of.below < 1.0) {
-        return Err(Fault::Input("a stop must be under the price and above 0".into()));
+    if !(NEAREST_STOP..1.0).contains(&of.below) {
+        return Err(Fault::Input("a stop must be well under the price and above 0".into()));
     }
     let mut open: BTreeMap<&String, Vec<&Stop>> = BTreeMap::new();
     for stop in &of.stops {

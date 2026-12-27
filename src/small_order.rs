@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::Deserialize;
 
-use crate::orders::{ByName, Inputs, Plan, Refused, SHARE_ROUNDING, Side, known, larger_first, limits, plan};
+use crate::orders::{ByName, Inputs, Plan, Refused, SHARE_ROUNDING, Side, known, largest_first, limits, plan};
 
 const DUST: f64 = 1e-6;
 
@@ -54,14 +54,10 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
     if left.buy_multiplier > 1.0 {
         return Err(Refused::NotUsable("buy_multiplier"));
     }
-    let mut steps: Vec<(&String, f64)> = left
-        .put_off
-        .iter()
-        .chain(&left.inside_band)
-        .map(|(n, s)| (n, *s))
-        .collect();
-    steps.sort_by(|a, b| larger_first(a.1.abs(), b.1.abs(), SHARE_ROUNDING).then(a.0.cmp(b.0)));
-    for (name, step) in steps {
+    let steps = left.put_off.iter().chain(&left.inside_band);
+    let mut steps: Vec<(f64, &String, f64)> = steps.map(|(name, step)| (step.abs(), name, *step)).collect();
+    largest_first(&mut steps, SHARE_ROUNDING);
+    for (_, name, step) in steps {
         known("a step", step)?;
         let weight = of.weights.get(name).copied().unwrap_or(0.0);
         let size = step.abs().min(of.band.max(left.band_least / of.money));

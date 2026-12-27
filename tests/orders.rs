@@ -83,6 +83,8 @@ fn money_or_a_limit_that_is_no_number_sells_or_buys_everything() {
         refuses("money", Inputs { money: n, ..of() });
         refuses("gap", Inputs { gap: n, ..of() });
     }
+    // So near a stop would sell what hasn't fallen at all.
+    refuses("gap", Inputs { gap: 1e-9, ..of() });
     assert!(plan(&Inputs { band: 0.0, ..of() }).is_ok());
     let mut bad = good;
     bad.weights.insert("AAA".into(), f64::NAN);
@@ -167,7 +169,7 @@ fn a_limit_that_is_met_exactly_counts_as_missed() {
 
 #[test]
 fn a_stop_is_placed_at_the_price_or_at_nothing() {
-    for below in [0.0, 1.0, f64::NAN] {
+    for below in [0.0, 1e-9, 1.0, f64::NAN] {
         let of = json!({"day": "", "below": 0.5, "held": {}, "prices": {}, "other_sells": {}, "stops": []});
         let of = Holdings { below, ..read(&of) };
         assert!(stops(&of).is_err(), "{below}");
