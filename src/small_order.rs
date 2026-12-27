@@ -24,8 +24,9 @@ pub struct LeftOut {
     pub forecasts: ByName<f64>,
     /// 1, or less after a fall.
     pub buy_multiplier: f64,
-    /// An order for less money than this costs more in fees than it is worth.
-    pub least: f64,
+    /// The band counts as at least this much money, because small orders cost more in fees than they are worth. A step
+    /// or a room that is smaller still is taken as it is.
+    pub band_least: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,7 +48,7 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
         ("cash_kept", left.cash_kept),
         ("largest", left.largest),
         ("buy_multiplier", left.buy_multiplier),
-        ("least", left.least),
+        ("band_least", left.band_least),
     ])?;
     known("cash", left.cash)?;
     let mut steps: Vec<(&String, f64)> = left
@@ -60,7 +61,7 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
     for (name, step) in steps {
         known("a step", step)?;
         let weight = of.weights.get(name).copied().unwrap_or(0.0);
-        let size = step.abs().min(of.band.max(left.least / of.money));
+        let size = step.abs().min(of.band.max(left.band_least / of.money));
         let (side, size) = if step < 0.0 {
             (Side::Sell, size.min(weight))
         } else if left.eligible.contains(name)

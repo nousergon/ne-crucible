@@ -103,6 +103,17 @@ pub(crate) fn known(what: &'static str, amount: f64) -> Result<(), Refused> {
     amount.is_finite().then_some(()).ok_or(Refused::NotUsable(what))
 }
 
+/// Each weight is usable, and together they are at most the whole book.
+fn fit(weights: &ByName<f64>) -> Result<(), Refused> {
+    if let Some((name, _)) = weights.iter().find(|(_, weight)| weight.is_nan() || **weight < 0.0) {
+        return Err(Refused::OverALimit(format!("the weight of {name}")));
+    }
+    if weights.values().sum::<f64>() > 1.0 + ROUNDING {
+        return Err(Refused::OverALimit("all weights together".into()));
+    }
+    Ok(())
+}
+
 pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     limits(&[
         ("money", of.money),
@@ -120,12 +131,7 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     if let Some(name) = of.held.keys().find(|name| held(name) > 0 && !known(name)) {
         return Err(Refused::UnknownHolding(name.clone()));
     }
-    if let Some((name, _)) = of.weights.iter().find(|(_, weight)| weight.is_nan() || **weight < 0.0) {
-        return Err(Refused::OverALimit(format!("the weight of {name}")));
-    }
-    if of.weights.values().sum::<f64>() > 1.0 + ROUNDING {
-        return Err(Refused::OverALimit("all weights together".into()));
-    }
+    fit(&of.weights)?;
 
     let fell = |name: &String| {
         let close = price(&of.closes, name)?;
@@ -208,6 +214,7 @@ pub struct Again {
 pub fn buy_again(of: &Again) -> Result<Vec<Order>, Refused> {
     limits(&[("money", of.money), ("band", of.band), ("max_order", of.max_order)])?;
     known("free", of.free)?;
+    fit(&of.weights)?;
     let below = |(name, weight): (&String, &f64)| {
         let price = price(&of.prices, name).filter(|_| !of.not.contains(name))?;
         let gap = weight * of.money - of.held.get(name).copied().unwrap_or(0) as f64 * price;

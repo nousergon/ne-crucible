@@ -177,7 +177,7 @@ fn a_stop_is_placed_at_the_price_or_at_nothing() {
 #[test]
 fn the_small_order_of_a_quiet_day_is_another() {
     run(include_str!("orders/sign_of_life.json"), 14, |case| {
-        let mut left = json!({"buy_multiplier": 1.0, "least": 1000.0});
+        let mut left = json!({"buy_multiplier": 1.0, "band_least": 1000.0});
         for (key, value) in case.as_object().unwrap() {
             left[key] = value.clone();
         }
@@ -189,7 +189,7 @@ fn the_small_order_of_a_quiet_day_is_another() {
     });
     // The holding is a step below its weight, so its order would close that gap too and be larger than allowed.
     let behind = json!({"money": 100000.0, "band": 0.02, "max_order": 30000.0, "max_session": 90000.0, "gap": 0.2,
-        "weights": {"AAA": 0.1}, "held": {"AAA": 90}, "prices": {"AAA": 100.0}, "put_off": {}, "least": 1000.0,
+        "weights": {"AAA": 0.1}, "held": {"AAA": 90}, "prices": {"AAA": 100.0}, "put_off": {}, "band_least": 1000.0,
         "inside_band": {"AAA": 0.015}, "cash": 0.9, "cash_kept": 0.0, "largest": 0.5, "eligible": ["AAA"],
         "forecasts": {"AAA": 0.1}, "buy_multiplier": 1.0});
     assert_eq!(small_order(&inputs(&behind), &read(&behind)), Ok(Small::Nothing));
@@ -327,6 +327,14 @@ fn half_a_fill_above_the_price_leaves_too_much_money() {
         let last: Vec<u64> = day.buys().unwrap().iter().map(|go| go.order.shares).collect();
         assert_eq!(last, [4]);
     }
+    // A sell that waits keeps room for what it is worth now, not for what it was worth when its shares were counted.
+    let mut sell = buy("AAA", 10);
+    sell.order.side = Side::Sell;
+    let mut day = new(9000.0, 2000.0, vec![sell, buy("BBB", 10)]);
+    day.sells(time("10:00"), BTreeMap::from([("AAA".into(), 120.0)]));
+    day.buys().unwrap();
+    day.sells(time("14:00"), BTreeMap::from([("BBB".into(), 100.0)]));
+    assert_eq!(day.buys().unwrap()[0].order.shares, 8);
     assert!(TradingDay::new(timing(&set), f64::NAN, 1.0, 1.0, vec![]).is_err());
     assert!(TradingDay::new(timing(&set), 1.0, f64::NAN, 1.0, vec![]).is_err());
     assert!(TradingDay::new(timing(&set), 1.0, 1.0, 1.0, vec![buy("AAA", 1), buy("AAA", 1)]).is_err());

@@ -1,4 +1,7 @@
-//! The orders of one day. Each minute it says which go now, so that buys never spend money that isn't there.
+//! The orders of one day. Each minute it says which go now, so that buys don't spend money that isn't there.
+//!
+//! Orders have no limit price, so all money is counted at the last price seen. An order can still be filled dearer; what
+//! that costs is taken from the buys that come after it.
 
 use std::collections::BTreeSet;
 
@@ -206,7 +209,7 @@ impl TradingDay {
     fn session_left(&self) -> f64 {
         let taken = |line: &Line| match (&line.state, line.of.order.side) {
             (State::Went { .. }, _) => line.takes(),
-            (State::Waits, Side::Sell) => line.of.order.shares as f64 * line.of.sized,
+            (State::Waits, Side::Sell) => line.of.order.shares as f64 * line.price(),
             (State::Waits, Side::Buy) => 0.0,
         };
         self.max_session - self.lines.iter().map(taken).sum::<f64>()
