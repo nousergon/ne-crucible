@@ -2,6 +2,7 @@
 //! settings. The rule numbers in the comments are those of the rules list the engine is checked against.
 
 pub mod features;
+pub mod model;
 pub mod portfolio;
 pub mod rankings;
 pub mod recorded;

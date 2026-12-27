@@ -1,15 +1,15 @@
-//! `ne-crucible compare|features|members|session DAYS_FOLDER DAY...`: builds each recorded day's book, features,
+//! `ne-crucible compare|features|members|session DAYS_FOLDER DAY...` or `write-features DAY_FOLDER OUT_FILE`: builds each recorded day's book, features,
 //! universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
 //! line per day and exits with 1 if a day differs or can't be read.
 
 use std::{error::Error, io, path::Path, process::ExitCode, time::Instant};
 
-use ne_crucible::{PRODUCT, features, portfolio::Day, rankings, recorded, risk::Risk, session};
+use ne_crucible::{PRODUCT, features, model, portfolio::Day, rankings, recorded, risk::Risk, session};
 use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session DAYS_FOLDER DAY...";
+const USAGE: &str = "usage: compare|features|members|session DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 
@@ -146,8 +146,22 @@ fn compare_session(folder: &Path) -> Result<bool, Box<dyn Error>> {
     Ok(off.is_empty())
 }
 
+/// Builds one recorded day's features and writes them where the model reads them.
+fn write_features(folder: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
+    let day = recorded::read_features(folder)?;
+    let built = features::build(&day.bars, &day.day, &day.companies, liquidity_floor()?)?;
+    model::write_features(out, &built, &day.companies)?;
+    info!(day = %day.day, file = %out.display(), names = built.tickers.len(), "features written");
+    Ok(())
+}
+
 /// The program. It gets what it needs from its caller, so a test can call it.
 fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
+    if let [command, folder, out] = args
+        && command == "write-features"
+    {
+        return write_features(Path::new(folder), Path::new(out));
+    }
     let [command, folder, days @ ..] = args else {
         return Err(USAGE.into());
     };
