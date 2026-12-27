@@ -535,3 +535,41 @@ pub fn compare_features(
     }
     out
 }
+
+/// A recorded day's universe cut: the recipe it ran and the names it kept, best first.
+pub fn read_members(folder: &Path) -> Result<(crate::rankings::Cut, Vec<String>), Fault> {
+    #[derive(Deserialize)]
+    struct Members {
+        members: Vec<String>,
+    }
+    let cut = crate::rankings::cut(&fs::read_to_string(folder.join("input_u_arm.yaml"))?)?;
+    let members: Members = json(&folder.join("input_universe_members.json"))?;
+    Ok((cut, members.members))
+}
+
+/// A recorded day's model scores, the session the engine built from them, and whether that engine sized
+/// names by stance (before 2026-12-22 every cap was 1).
+pub fn read_session(folder: &Path) -> Result<(BTreeMap<String, f64>, crate::session::Session, bool), Fault> {
+    #[derive(Deserialize)]
+    struct Scores {
+        predicted_alpha: BTreeMap<String, f64>,
+    }
+    #[derive(Deserialize)]
+    struct Recorded {
+        tickers: Vec<String>,
+        alpha_hat: Vec<f64>,
+        eligibility: Vec<bool>,
+        stance_caps: Vec<f64>,
+        stance_caps_source: String,
+    }
+    let scores: Scores = json(&folder.join("input_predictions.json"))?;
+    let r: Recorded = json(&folder.join("input_session_inputs.json"))?;
+    let stances = !r.stance_caps_source.starts_with("uniform");
+    let session = crate::session::Session {
+        tickers: r.tickers,
+        alpha: r.alpha_hat,
+        eligible: r.eligibility,
+        stance_cap: r.stance_caps,
+    };
+    Ok((scores.predicted_alpha, session, stances))
+}

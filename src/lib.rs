@@ -3,8 +3,10 @@
 
 pub mod features;
 pub mod portfolio;
+pub mod rankings;
 pub mod recorded;
 pub mod risk;
+pub mod session;
 pub mod settings;
 mod solve;
 

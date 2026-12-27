@@ -1,14 +1,15 @@
-//! `ne-crucible compare DAYS_FOLDER DAY...`: builds each recorded day again and compares it with the book the
-//! engine this replaces made. Logs one JSON line per day and exits with 1 if a day differs or can't be read.
+//! `ne-crucible compare|features|members|session DAYS_FOLDER DAY...`: builds each recorded day's book, features,
+//! universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
+//! line per day and exits with 1 if a day differs or can't be read.
 
 use std::{error::Error, io, path::Path, process::ExitCode, time::Instant};
 
-use ne_crucible::{PRODUCT, features, portfolio::Day, recorded, risk::Risk};
+use ne_crucible::{PRODUCT, features, portfolio::Day, rankings, recorded, risk::Risk, session};
 use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features DAYS_FOLDER DAY...";
+const USAGE: &str = "usage: compare|features|members|session DAYS_FOLDER DAY...";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 
@@ -41,13 +42,18 @@ fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
     Ok(same)
 }
 
+/// The liquidity floor, from the operator's configuration.
+fn liquidity_floor() -> Result<f64, Box<dyn Error>> {
+    Ok(std::env::var(LIQUIDITY_FLOOR)
+        .map_err(|_| format!("{LIQUIDITY_FLOOR} is not set"))?
+        .parse()
+        .map_err(|_| format!("{LIQUIDITY_FLOOR} is not a number"))?)
+}
+
 /// Builds one recorded day's features and returns whether every one matches the recorded value.
 fn compare_features(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
-    let floor: f64 = std::env::var(LIQUIDITY_FLOOR)
-        .map_err(|_| format!("{LIQUIDITY_FLOOR} is not set"))?
-        .parse()
-        .map_err(|_| format!("{LIQUIDITY_FLOOR} is not a number"))?;
+    let floor = liquidity_floor()?;
     let day = recorded::read_features(folder)?;
     let built = features::build(&day.bars, &day.day, &day.companies, floor)?;
     let rows = recorded::compare_features(&built, &day.recorded);
@@ -66,6 +72,80 @@ fn compare_features(folder: &Path) -> Result<bool, Box<dyn Error>> {
     Ok(off.is_empty())
 }
 
+/// Builds one recorded day's features, then its universe cut, and returns whether the cut kept the recorded
+/// names in the recorded order.
+fn compare_members(folder: &Path) -> Result<bool, Box<dyn Error>> {
+    let start = Instant::now();
+    let floor = liquidity_floor()?;
+    let day = recorded::read_features(folder)?;
+    let built = features::build(&day.bars, &day.day, &day.companies, floor)?;
+    let (cut, recorded) = recorded::read_members(folder)?;
+    let members = rankings::members(&built, &cut)?;
+    let ms = start.elapsed().as_millis();
+    let same = members == recorded;
+    if same {
+        info!(day = %folder.display(), members = members.len(), ms, "same");
+    } else {
+        let first = members
+            .iter()
+            .zip(&recorded)
+            .position(|(a, b)| a != b)
+            .unwrap_or(members.len().min(recorded.len()));
+        warn!(day = %folder.display(), members = members.len(), recorded = recorded.len(), first_difference = first, ms, "different");
+    }
+    Ok(same)
+}
+
+/// Builds one recorded day's features, cut and session from its prices, company records and model scores,
+/// and returns whether the session matches the one the engine built.
+fn compare_session(folder: &Path) -> Result<bool, Box<dyn Error>> {
+    let start = Instant::now();
+    let floor = liquidity_floor()?;
+    let day = recorded::read_features(folder)?;
+    let built = features::build(&day.bars, &day.day, &day.companies, floor)?;
+    let (cut, _) = recorded::read_members(folder)?;
+    let members = rankings::members(&built, &cut)?;
+    let (scores, recorded, stances) = recorded::read_session(folder)?;
+    let ours = session::build(&scores, &members, &day.bars, &built, &day.day);
+    let mut off = Vec::new();
+    let names = recorded.tickers.len();
+    let aligned = [recorded.alpha.len(), recorded.eligible.len(), recorded.stance_cap.len()]
+        .iter()
+        .all(|length| *length == names);
+    if !aligned {
+        off.push("the recorded session's lists differ in length".to_string());
+    } else if ours.tickers != recorded.tickers {
+        off.push("tickers".to_string());
+    } else {
+        let mut pairs = vec![("alpha", &ours.alpha, &recorded.alpha)];
+        if stances {
+            pairs.push(("stance_cap", &ours.stance_cap, &recorded.stance_cap));
+        }
+        for (name, a, b) in pairs {
+            let n = a.iter().zip(b).filter(|(x, y)| (*x - *y).abs() > 1e-12).count();
+            if n > 0 {
+                off.push(format!("{name} on {n} names"));
+            }
+        }
+        let n = ours
+            .eligible
+            .iter()
+            .zip(&recorded.eligible)
+            .filter(|(x, y)| x != y)
+            .count();
+        if n > 0 {
+            off.push(format!("eligible on {n} names"));
+        }
+    }
+    let ms = start.elapsed().as_millis();
+    if off.is_empty() {
+        info!(day = %folder.display(), names = ours.tickers.len(), stances, ms, "same");
+    } else {
+        warn!(day = %folder.display(), names = ours.tickers.len(), stances, ms, differences = off.join("; "), "different");
+    }
+    Ok(off.is_empty())
+}
+
 /// The program. It gets what it needs from its caller, so a test can call it.
 fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let [command, folder, days @ ..] = args else {
@@ -74,6 +154,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let check = match command.as_str() {
         "compare" => compare,
         "features" => compare_features,
+        "members" => compare_members,
+        "session" => compare_session,
         _ => return Err(USAGE.into()),
     };
     if days.is_empty() {
