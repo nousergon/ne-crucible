@@ -1,6 +1,9 @@
 //! Turns the day's weights into whole shares to sell and buy. It only decides; sending is another part.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use serde::Deserialize;
 
@@ -10,7 +13,7 @@ pub type ByName<T> = BTreeMap<String, T>;
 /// by less than this has reached it.
 pub(crate) const ROUNDING: f64 = 1e-6;
 /// The same for a share of a price, which is far smaller than a price.
-const SHARE_ROUNDING: f64 = 1e-9;
+pub(crate) const SHARE_ROUNDING: f64 = 1e-9;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -87,6 +90,12 @@ pub fn price(of: &ByName<f64>, name: &str) -> Option<f64> {
 /// Whether a share of a price is as large as the limit for it.
 pub(crate) fn reaches(share: f64, limit: f64) -> bool {
     share >= limit - SHARE_ROUNDING
+}
+
+/// The larger one first. Two that differ only by rounding are equal, so that names in their order stay so.
+pub(crate) fn larger_first(a: f64, b: f64, rounding: f64) -> Ordering {
+    let whole = |n: f64| (n / rounding).round();
+    whole(b).total_cmp(&whole(a))
 }
 
 /// Limits and settings: missing numbers and those below 0 would lift a limit in silence.
@@ -222,7 +231,7 @@ pub fn buy_again(of: &Again) -> Result<Vec<Order>, Refused> {
     };
     let mut below: Vec<(f64, String, f64)> = of.weights.iter().filter_map(below).collect();
     // The names come in their order, and the sort keeps it among equal gaps.
-    below.sort_by(|a, b| b.0.total_cmp(&a.0));
+    below.sort_by(|a, b| larger_first(a.0, b.0, ROUNDING));
     let mut left = of.free;
     let mut orders = Vec::new();
     for (gap, name, price) in below {

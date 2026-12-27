@@ -193,6 +193,16 @@ fn the_small_order_of_a_quiet_day_is_another() {
         "inside_band": {"AAA": 0.015}, "cash": 0.9, "cash_kept": 0.0, "largest": 0.5, "eligible": ["AAA"],
         "forecasts": {"AAA": 0.1}, "buy_multiplier": 1.0});
     assert_eq!(small_order(&inputs(&behind), &read(&behind)), Ok(Small::Nothing));
+    // The computer finds a bit less for the first of two equal steps.
+    let mut equal = behind.clone();
+    equal["held"] = json!({"AAA": 100, "BBB": 100});
+    equal["weights"] = json!({"AAA": 0.1, "BBB": 0.1});
+    equal["prices"] = json!({"AAA": 100.0, "BBB": 100.0});
+    equal["inside_band"] = json!({"AAA": -0.015, "BBB": -(0.315 - 0.3)});
+    let Ok(Small::Taken(plan)) = small_order(&inputs(&equal), &read(&equal)) else {
+        panic!("no order");
+    };
+    assert_eq!(plan.orders[0].name, "AAA");
     // Above 1 it would lift the most that one name may weigh.
     let lifted = LeftOut {
         buy_multiplier: 1.1,

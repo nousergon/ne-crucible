@@ -52,11 +52,10 @@ impl Line {
     }
 
     /// The money that all its shares are worth: what was paid for those that are filled, and for the others the last
-    /// price seen, or the one when it went if that was higher. A cheaper fill gives nothing back.
+    /// price seen, or the one when it went if that was higher.
     fn takes(&self) -> f64 {
-        let (shares, went) = (self.of.order.shares, self.went.unwrap_or(0.0));
-        let open = (shares - self.filled) as f64 * self.price().max(went);
-        (self.paid + open).max(shares as f64 * went)
+        let open = (self.of.order.shares - self.filled) as f64;
+        self.paid + open * self.price().max(self.went.unwrap_or(0.0))
     }
 
     fn goes(&mut self, shares: u64, reason: Reason) -> Go {

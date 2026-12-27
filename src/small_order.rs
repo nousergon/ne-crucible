@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::Deserialize;
 
-use crate::orders::{ByName, Inputs, Plan, Refused, Side, known, limits, plan};
+use crate::orders::{ByName, Inputs, Plan, Refused, SHARE_ROUNDING, Side, known, larger_first, limits, plan};
 
 const DUST: f64 = 1e-6;
 
@@ -60,7 +60,7 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
         .chain(&left.inside_band)
         .map(|(n, s)| (n, *s))
         .collect();
-    steps.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()).then(a.0.cmp(b.0)));
+    steps.sort_by(|a, b| larger_first(a.1.abs(), b.1.abs(), SHARE_ROUNDING).then(a.0.cmp(b.0)));
     for (name, step) in steps {
         known("a step", step)?;
         let weight = of.weights.get(name).copied().unwrap_or(0.0);
