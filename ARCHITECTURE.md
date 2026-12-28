@@ -22,5 +22,6 @@ One row per module. A new module adds its row.
 | `src/trading_day.rs` | The orders of a day, minute by minute, and the money that buys may spend |
 | `src/broker/mod.rs` | What a trading day needs of a broker, and the key that tells our orders apart |
 | `src/broker/pretend.rs` | A broker that is only pretended, for tests and for days on which nothing may be sent |
+| `src/broker/protect.rs` | Taking the stops off a holding before it is sold, and putting back what is left |
 | `src/stops.rs` | Which stops at the broker to cancel and to place |
 | `src/recorded.rs` | Reading a recorded day of Crucible, and comparing a book built here with its recorded one |
