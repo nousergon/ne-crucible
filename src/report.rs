@@ -1,6 +1,6 @@
 //! Sums up the result lines runs wrote: how many days each step matched, and each day that differed or was not built.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 use serde_json::Value;
 
@@ -27,13 +27,16 @@ impl Report {
             let Ok(value) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            let Some(step) = value.get("step").and_then(Value::as_str) else {
-                continue;
+            let fault = value.get("fault").and_then(Value::as_str);
+            let step = match value.get("step").and_then(Value::as_str) {
+                Some(step) => step,
+                None if fault.is_some() && value["message"] == "not built" => "unknown",
+                None => continue,
             };
             let Some(day) = value.get("day").and_then(Value::as_str) else {
                 continue;
             };
-            let outcome = if let Some(fault) = value.get("fault").and_then(Value::as_str) {
+            let outcome = if let Some(fault) = fault {
                 Result::NotBuilt(fault.to_string())
             } else if let Some(same) = value.get("same").and_then(Value::as_bool) {
                 if same {
@@ -49,6 +52,7 @@ impl Report {
             } else {
                 continue;
             };
+            let day = crate::day_name(Path::new(day));
             results.insert((day.to_string(), step.to_string()), outcome);
         }
         Self { results }
@@ -108,6 +112,26 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_unbuilt_day_without_a_step_still_fails_the_report() {
+        let report = Report::from_lines([r#"{"day":"2026-01-02","fault":"missing input","message":"not built"}"#]);
+        assert_eq!(
+            report.render(),
+            "unknown: 1 days, 0 same, 0 different, 1 not built\n2026-01-02 unknown: missing input\n"
+        );
+        assert!(report.failed());
+    }
+
+    #[test]
+    fn a_successful_retry_replaces_a_fault_logged_with_the_day_path() {
+        let report = Report::from_lines([
+            r#"{"step":"chain","day":"./2026-01-02","fault":"missing input","message":"not built"}"#,
+            r#"{"step":"chain","day":"2026-01-02","same":true,"differences":"","message":"same"}"#,
+        ]);
+        assert_eq!(report.render(), "chain: 1 days, 1 same, 0 different, 0 not built\n");
+        assert!(!report.failed());
+    }
 
     #[test]
     fn a_step_sums_its_days_and_names_the_differing_ones() {

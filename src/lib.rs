@@ -22,6 +22,11 @@ pub mod trading_day;
 /// The program's name, in one place, because it may change.
 pub const PRODUCT: &str = env!("CARGO_PKG_NAME");
 
+/// The day as it appears in result lines and reports.
+pub fn day_name(folder: &std::path::Path) -> &str {
+    folder.file_name().and_then(|name| name.to_str()).unwrap_or_default()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Fault {
     #[error("{0}")]

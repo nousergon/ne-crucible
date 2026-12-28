@@ -1,12 +1,14 @@
 //! `ne-crucible compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY...`, `write-features DAY_FOLDER OUT_FILE`
 //! or `report FILE...`: builds each recorded day's book, features, universe cut or session again and compares it with
-//! what the engine this replaces recorded, or sums up the result lines of runs. Logs one JSON line per day and exits
+//! what the engine this replaces recorded, or sums up the result lines of runs. A comparison logs one JSON line per day and exits
 //! with 0 if every day is the same, 1 if at least one day differs and every day was built, or 2 if at least one day
-//! was not built or the arguments are wrong.
+//! was not built or the arguments are wrong. A report exits 1 for both differences and unbuilt days.
 
 use std::{error::Error, io, path::Path, process::ExitCode, time::Instant};
 
-use ne_crucible::{PRODUCT, features, model, portfolio::Day, rankings, recorded, report::Report, risk::Risk, session};
+use ne_crucible::{
+    PRODUCT, day_name, features, model, portfolio::Day, rankings, recorded, report::Report, risk::Risk, session,
+};
 use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
@@ -101,7 +103,7 @@ enum Extra {
 
 /// Writes the one result line of a step, so every step logs the same fields.
 fn result(step: &str, folder: &Path, same: bool, differences: &str, ms: u128, extra: Extra) {
-    let day = folder.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let day = day_name(folder);
     // tracing writes a u128 as a JSON string.
     let ms = u64::try_from(ms).unwrap_or(u64::MAX);
     macro_rules! emit {
@@ -336,11 +338,12 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
     let mut different = 0;
     let mut not_built = 0;
     for day in days {
-        match check(&Path::new(folder).join(day)) {
+        let folder = Path::new(folder).join(day);
+        match check(&folder) {
             Ok(true) => {}
             Ok(false) => different += 1,
             Err(fault) => {
-                error!(step, day, %fault, "not built");
+                error!(step, day = day_name(&folder), %fault, "not built");
                 not_built += 1;
             }
         }
@@ -485,10 +488,15 @@ mod tests {
         let args = [
             "compare".to_string(),
             folder.to_str().unwrap().to_string(),
-            "2026-01-02".to_string(),
+            "./2026-01-02".to_string(),
         ];
-        let outcome = run(&args);
+        let (reader, writer) = io::pipe().unwrap();
+        let outcome = tracing::subscriber::with_default(json_log(Arc::new(writer)), || run(&args));
         std::fs::remove_dir(&folder).unwrap();
+        let line = io::read_to_string(reader).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(result["step"], "compare");
+        assert_eq!(result["day"], "2026-01-02");
         assert_eq!(
             outcome.unwrap(),
             Outcome::NotBuilt {

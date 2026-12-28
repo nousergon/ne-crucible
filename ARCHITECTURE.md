@@ -22,4 +22,4 @@ One row per module. A new module adds its row.
 | `src/trading_day.rs` | The orders of a day, minute by minute, and the money that buys may spend |
 | `src/stops.rs` | Which stops at the broker to cancel and to place |
 | `src/recorded.rs` | Reading a recorded day of Crucible, and comparing a book built here with its recorded one |
-| `src/report.rs` | Summing up the result lines of runs into a plain-text report of each step and its differing days |
+| `src/report.rs` | Summing up the result lines of runs into a plain-text report of each step and its differing or unbuilt days |

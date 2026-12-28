@@ -37,8 +37,9 @@ the day is the same) and `ms`. A day that was not built has `step`, `day`, `faul
 | `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads |
 
 `ne-crucible report FILE...` reads the JSON lines the runs wrote and prints, as plain text, one line per step with
-its days, same, different and not built counts, then one line per differing or unbuilt day. It exits 0 when nothing
-differs or failed, else 1.
+its days, same, different and not built counts, then one line per differing or unbuilt day, sorted by day then step. The last
+line for each day and step wins, reading files in argument order. Older unbuilt days without a step appear under
+`unknown`. The report exits 0 when all results match and 1 when any day differs or was not built.
 
 `ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.
 
