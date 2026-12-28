@@ -57,6 +57,11 @@ impl Pretend {
         self.filled(i, shares, at)
     }
 
+    /// The next trading day: what ended is no longer among the orders, and what is open stays.
+    pub fn next_day(&mut self) {
+        self.orders.retain(|of| of.open);
+    }
+
     fn last(&self, name: &str) -> Result<f64, Fault> {
         let last = self.prices.get(name).copied();
         last.ok_or_else(|| Fault::Input(format!("{name} has no price")))
@@ -71,7 +76,9 @@ impl Pretend {
         let held = self.held.get(&of.order.name).copied().unwrap_or(0);
         let paid = shares as f64 * at;
         let left = match of.order.side {
-            Side::Buy => held + shares,
+            Side::Buy => held
+                .checked_add(shares)
+                .ok_or_else(|| wrong("is more than can be held"))?,
             // This would sell short.
             Side::Sell => held
                 .checked_sub(shares)
@@ -236,6 +243,9 @@ mod tests {
         let state = |known: &Known| (known.filled, known.average, known.open);
         let states: Vec<_> = broker.orders()?.iter().map(state).collect();
         assert_eq!(states, [(10, 44.0, false), (15, 21.0, true), (0, 0.0, false)]);
+        broker.next_day();
+        let states: Vec<_> = broker.orders()?.iter().map(state).collect();
+        assert_eq!(states, [(15, 21.0, true)], "what ended yesterday is still there");
         Ok(())
     }
 
@@ -269,6 +279,10 @@ mod tests {
         assert!(
             broker.place(&ticket("NEW", Kind::Sell, 1, None)).is_err(),
             "nothing held"
+        );
+        assert!(
+            broker.place(&ticket("OLD", Kind::Buy, u64::MAX, None)).is_err(),
+            "too many"
         );
         assert_eq!(broker.held()?, [("OLD".to_owned(), 10)].into());
         assert_eq!(broker.orders()?, []);
