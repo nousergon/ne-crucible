@@ -1,6 +1,7 @@
 //! `ne-crucible compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY...` or `write-features DAY_FOLDER OUT_FILE`: builds each recorded day's book, features,
 //! universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
-//! line per day and exits with 1 if a day differs or can't be read.
+//! line per day and exits with 0 if every day is the same, 1 if at least one day differs and every day was built,
+//! or 2 if at least one day was not built or the arguments are wrong.
 
 use std::{error::Error, io, path::Path, process::ExitCode, time::Instant};
 
@@ -13,6 +14,11 @@ const USAGE: &str =
     "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
+/// The commit this build came from, set at build time.
+const CODE_SHA: &str = match option_env!("NE_CRUCIBLE_SHA") {
+    Some(sha) => sha,
+    None => "unknown",
+};
 
 /// Builds one recorded day and returns whether it came out the same.
 fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
@@ -112,14 +118,47 @@ fn compare_members(folder: &Path) -> Result<bool, Box<dyn Error>> {
     if same {
         info!(day = %folder.display(), members = members.len(), ms, "same");
     } else {
-        let first = members
-            .iter()
-            .zip(&recorded)
-            .position(|(a, b)| a != b)
-            .unwrap_or(members.len().min(recorded.len()));
-        warn!(day = %folder.display(), members = members.len(), recorded = recorded.len(), first_difference = first, ms, "different");
+        let differences = member_differences(&members, &recorded);
+        warn!(day = %folder.display(), members = members.len(), recorded = recorded.len(), ms, differences, "different");
     }
     Ok(same)
+}
+
+/// Describes how our members differ from the recorded ones: names only in one list, and where the common
+/// names first appear in another order.
+fn member_differences(ours: &[String], recorded: &[String]) -> String {
+    let ours_names: std::collections::BTreeSet<&String> = ours.iter().collect();
+    let recorded_names: std::collections::BTreeSet<&String> = recorded.iter().collect();
+    let mut parts = Vec::new();
+    let only_here: Vec<&str> = ours_names
+        .difference(&recorded_names)
+        .map(|name| name.as_str())
+        .collect();
+    if !only_here.is_empty() {
+        parts.push(format!("only here: {}", only_here.join(", ")));
+    }
+    let only_recorded: Vec<&str> = recorded_names
+        .difference(&ours_names)
+        .map(|name| name.as_str())
+        .collect();
+    if !only_recorded.is_empty() {
+        parts.push(format!("only recorded: {}", only_recorded.join(", ")));
+    }
+    let ours_common: Vec<(usize, &String)> = ours
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| recorded_names.contains(*name))
+        .collect();
+    let recorded_common: Vec<&String> = recorded.iter().filter(|name| ours_names.contains(*name)).collect();
+    let position = ours_common
+        .into_iter()
+        .zip(recorded_common)
+        .find(|((_, a), b)| a != b)
+        .map(|((index, _), _)| index + 1);
+    if let Some(position) = position {
+        parts.push(format!("order differs from position {position}"));
+    }
+    parts.join("; ")
 }
 
 /// Builds one recorded day's features, cut and session from its prices, company records and model scores,
@@ -183,12 +222,28 @@ fn write_features(folder: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Which of the three outcomes a run had.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Same,
+    Different {
+        days: usize,
+        different: usize,
+    },
+    NotBuilt {
+        days: usize,
+        different: usize,
+        not_built: usize,
+    },
+}
+
 /// The program. It gets what it needs from its caller, so a test can call it.
-fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
+fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
     if let [command, folder, out] = args
         && command == "write-features"
     {
-        return write_features(Path::new(folder), Path::new(out));
+        write_features(Path::new(folder), Path::new(out))?;
+        return Ok(Outcome::Same);
     }
     let [command, folder, days @ ..] = args else {
         return Err(USAGE.into());
@@ -206,19 +261,30 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         return Err(USAGE.into());
     }
     let mut different = 0;
+    let mut not_built = 0;
     for day in days {
         match check(&Path::new(folder).join(day)) {
             Ok(true) => {}
             Ok(false) => different += 1,
             Err(fault) => {
                 error!(day, %fault, "not built");
-                different += 1;
+                not_built += 1;
             }
         }
     }
-    match different {
-        0 => Ok(()),
-        n => Err(format!("{n} of {} days differ or were not built", days.len()).into()),
+    if not_built > 0 {
+        Ok(Outcome::NotBuilt {
+            days: days.len(),
+            different,
+            not_built,
+        })
+    } else if different > 0 {
+        Ok(Outcome::Different {
+            days: days.len(),
+            different,
+        })
+    } else {
+        Ok(Outcome::Same)
     }
 }
 
@@ -248,15 +314,27 @@ fn json_log(writer: impl for<'a> MakeWriter<'a> + Send + Sync + 'static) -> impl
 }
 
 fn start(args: &[String]) -> ExitCode {
-    let _run = info_span!("run", program = PRODUCT, id = %Uuid::new_v4()).entered();
+    let _run = info_span!("run", program = PRODUCT, id = %Uuid::new_v4(), code_sha = CODE_SHA).entered();
     match run(args) {
-        Ok(()) => {
+        Ok(Outcome::Same) => {
             info!("done");
             ExitCode::SUCCESS
         }
+        Ok(Outcome::Different { days, different }) => {
+            error!(error = %format!("{different} of {days} days differ, 0 not built"), "failed");
+            ExitCode::from(1)
+        }
+        Ok(Outcome::NotBuilt {
+            days,
+            different,
+            not_built,
+        }) => {
+            error!(error = %format!("{different} of {days} days differ, {not_built} not built"), "failed");
+            ExitCode::from(2)
+        }
         Err(error) => {
             error!(%error, "failed");
-            ExitCode::FAILURE
+            ExitCode::from(2)
         }
     }
 }
@@ -278,17 +356,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn member_differences_names_the_names_and_order() {
+        let ours: Vec<String> = ["AAA", "BBB", "CCC"].map(String::from).to_vec();
+        let recorded: Vec<String> = ["BBB", "AAA", "DDD"].map(String::from).to_vec();
+        assert_eq!(
+            member_differences(&ours, &recorded),
+            "only here: CCC; only recorded: DDD; order differs from position 1"
+        );
+        assert_eq!(member_differences(&ours, &ours), "");
+        let missing: Vec<String> = ["BBB", "CCC"].map(String::from).to_vec();
+        assert_eq!(member_differences(&ours, &missing), "only here: AAA");
+    }
+
+    #[test]
     fn a_failure_that_cannot_be_traced_to_its_run() {
         let (reader, writer) = io::pipe().unwrap();
         let code = tracing::subscriber::with_default(json_log(Arc::new(writer)), || start(&["nonsense".into()]));
 
-        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(code, ExitCode::from(2));
         let lines = io::read_to_string(reader).unwrap();
         let failed = lines.lines().last().unwrap();
         assert!(failed.contains(r#""message":"failed""#), "{failed}");
         assert!(
-            failed.contains(r#""spans":[{"id":""#) && failed.contains(r#""program":"ne-crucible""#),
+            failed.contains(r#""spans":[{"code_sha":"unknown","id":""#)
+                && failed.contains(r#""program":"ne-crucible""#),
             "{failed}"
+        );
+    }
+
+    #[test]
+    fn a_day_that_was_not_built_returns_not_built() {
+        let folder = std::env::temp_dir().join(format!("ne-crucible-{}", Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let args = [
+            "compare".to_string(),
+            folder.to_str().unwrap().to_string(),
+            "2026-01-02".to_string(),
+        ];
+        let outcome = run(&args);
+        std::fs::remove_dir(&folder).unwrap();
+        assert_eq!(
+            outcome.unwrap(),
+            Outcome::NotBuilt {
+                days: 1,
+                different: 0,
+                not_built: 1,
+            }
         );
     }
 }

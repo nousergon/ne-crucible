@@ -13,9 +13,12 @@ sends an order.
 ## Use
 
 Needs [rustup](https://rustup.rs) and `make`. The first `cargo` command installs the Rust version named in
-`rust-toolchain.toml`. Each comparing step takes `DAYS_FOLDER DAY...`, prints one JSON line per day and a last
-line, done or failed, and exits 1 if a day differs or can't be read. `features`, `members`, `session`, `chain` and
-`write-features` need `NE_CRUCIBLE_LIQUIDITY_FLOOR_USD`, the dollar volume a liquid name must trade in a day.
+`rust-toolchain.toml`. Build with `NE_CRUCIBLE_SHA=$(git rev-parse HEAD) cargo build --release` so every log line
+names the commit that wrote it. Each comparing step takes `DAYS_FOLDER DAY...`, prints one JSON line per day and a last
+line, done or failed, and exits 0 if every day is the same, 1 if at least one day differs and every day was built,
+or 2 if at least one day was not built or for a usage error. The failed line says how many days differ and how
+many were not built. `features`, `members`, `session`, `chain` and `write-features` need
+`NE_CRUCIBLE_LIQUIDITY_FLOOR_USD`, the dollar volume a liquid name must trade in a day.
 
 | Step | What it builds and compares |
 | --- | --- |
