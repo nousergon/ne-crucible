@@ -124,10 +124,8 @@ mod tests {
         day: &str,
         name: &str,
         kind: Kind,
-        side: Side,
         stop: Option<f64>,
-        ordered: u64,
-        filled: u64,
+        shares: (u64, u64),
         average: f64,
         open: bool,
     ) -> Known {
@@ -140,11 +138,14 @@ mod tests {
             .text(),
             order: Order {
                 name: name.into(),
-                side,
-                shares: ordered,
+                side: match kind {
+                    Kind::Buy => Side::Buy,
+                    Kind::Sell | Kind::Stop(_) => Side::Sell,
+                },
+                shares: shares.0,
             },
             stop,
-            filled,
+            filled: shares.1,
             average,
             open,
         }
@@ -154,14 +155,14 @@ mod tests {
     fn what_a_day_of_orders_became_and_what_waiting_cost() -> Result<(), Fault> {
         let day = "2026-03-06";
         let known = [
-            known(day, "AAA", Kind::Buy, Side::Buy, None, 10, 10, 9.0, false),
-            known(day, "BBB", Kind::Sell, Side::Sell, None, 5, 5, 22.0, false),
-            known(day, "CCC", Kind::Stop(1), Side::Sell, Some(18.0), 4, 4, 17.5, false),
-            known(day, "DDD", Kind::Buy, Side::Buy, None, 10, 0, 0.0, true),
-            known("2026-03-07", "EEE", Kind::Buy, Side::Buy, None, 3, 3, 5.0, false),
+            known(day, "AAA", Kind::Buy, None, (10, 10), 9.0, false),
+            known(day, "BBB", Kind::Sell, None, (5, 5), 22.0, false),
+            known(day, "CCC", Kind::Stop(1), Some(18.0), (4, 4), 17.5, false),
+            known(day, "DDD", Kind::Buy, None, (10, 0), 0.0, true),
+            known("2026-03-07", "EEE", Kind::Buy, None, (3, 3), 5.0, false),
             Known {
                 key: "someone-else/2026-03-06/FFF/buy".into(),
-                ..known(day, "FFF", Kind::Buy, Side::Buy, None, 1, 1, 5.0, false)
+                ..known(day, "FFF", Kind::Buy, None, (1, 1), 5.0, false)
             },
         ];
         let sized: ByName<f64> = [
@@ -199,7 +200,7 @@ mod tests {
     #[test]
     fn a_partial_fill_counts_in_part_and_without_a_price_has_no_cost() -> Result<(), Fault> {
         let day = "2026-03-06";
-        let known = [known(day, "AAA", Kind::Buy, Side::Buy, None, 10, 4, 11.0, true)];
+        let known = [known(day, "AAA", Kind::Buy, None, (10, 4), 11.0, true)];
         let rows = rows(day, &known, &ByName::new())?;
         assert_eq!(rows[0].cost, None);
         let total = total(&rows);
