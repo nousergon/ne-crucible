@@ -14,6 +14,11 @@ const USAGE: &str =
     "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
+/// The commit this build came from, set at build time.
+const CODE_SHA: &str = match option_env!("NE_CRUCIBLE_SHA") {
+    Some(sha) => sha,
+    None => "unknown",
+};
 
 /// Builds one recorded day and returns whether it came out the same.
 fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
@@ -269,7 +274,7 @@ fn json_log(writer: impl for<'a> MakeWriter<'a> + Send + Sync + 'static) -> impl
 }
 
 fn start(args: &[String]) -> ExitCode {
-    let _run = info_span!("run", program = PRODUCT, id = %Uuid::new_v4()).entered();
+    let _run = info_span!("run", program = PRODUCT, id = %Uuid::new_v4(), code_sha = CODE_SHA).entered();
     match run(args) {
         Ok(Outcome::Same) => {
             info!("done");
@@ -320,7 +325,8 @@ mod tests {
         let failed = lines.lines().last().unwrap();
         assert!(failed.contains(r#""message":"failed""#), "{failed}");
         assert!(
-            failed.contains(r#""spans":[{"id":""#) && failed.contains(r#""program":"ne-crucible""#),
+            failed.contains(r#""spans":[{"code_sha":"unknown","id":""#)
+                && failed.contains(r#""program":"ne-crucible""#),
             "{failed}"
         );
     }
