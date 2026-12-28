@@ -552,7 +552,7 @@ pub fn read_members(folder: &Path) -> Result<(crate::rankings::Cut, Vec<String>)
     Ok((cut, members.members))
 }
 
-/// The chain uses the model's scores from the features built here when available.
+/// Reads the chain's scores and their source, using recorded scores only if the built file is absent.
 pub fn read_chain_scores(folder: &Path, day: &str) -> Result<(crate::model::Scores, &'static str), Fault> {
     let built = folder.join("built_predictions.json");
     let (path, source) = if built.try_exists()? {

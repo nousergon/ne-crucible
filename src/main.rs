@@ -502,19 +502,22 @@ mod tests {
                     inputs: 4,
                 },
             );
-            result(
-                "compare",
-                Path::new("/days/2026-01-02"),
-                true,
-                "",
-                5,
-                Extra::Book {
-                    fallback: false,
-                    orders: 0,
-                    shares_off: 0,
-                    weight_off: 0.0,
-                },
-            );
+            for (step, scores) in [("compare", None), ("chain", Some("built"))] {
+                result(
+                    step,
+                    Path::new("/days/2026-01-02"),
+                    true,
+                    "",
+                    5,
+                    Extra::Book {
+                        scores,
+                        fallback: false,
+                        orders: 0,
+                        shares_off: 0,
+                        weight_off: 0.0,
+                    },
+                );
+            }
         });
         let lines = io::read_to_string(reader).unwrap();
         let mut lines = lines.lines();
@@ -528,8 +531,11 @@ mod tests {
         );
         assert!(features.contains(r#""ms":12,"#), "{features}");
         let compare = lines.next().unwrap();
+        assert!(!compare.contains(r#""scores""#), "{compare}");
         assert!(compare.contains(r#""ms":5,"#), "{compare}");
         assert!(compare.contains(r#""same":true"#), "{compare}");
         assert!(compare.contains(r#""differences":"""#), "{compare}");
+        let chain = lines.next().unwrap();
+        assert!(chain.contains(r#""scores":"built""#), "{chain}");
     }
 }
