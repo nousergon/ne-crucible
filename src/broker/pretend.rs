@@ -37,6 +37,7 @@ impl Pretend {
 
     /// A new price. Stops that it reaches are filled at it, as at a real broker, where a stop promises no price.
     pub fn price(&mut self, name: &str, at: f64) -> Result<(), Fault> {
+        usable(name, at)?;
         self.prices.insert(name.to_owned(), at);
         for i in 0..self.orders.len() {
             let of = &self.orders[i];
@@ -67,22 +68,21 @@ impl Pretend {
         if shares > of.order.shares - of.filled {
             return Err(wrong("more is filled than ordered"));
         }
-        let held = self.held.entry(of.order.name.clone()).or_default();
+        let held = self.held.get(&of.order.name).copied().unwrap_or(0);
         let paid = shares as f64 * at;
-        match of.order.side {
-            Side::Buy => {
-                *held += shares;
-                self.cash -= paid;
-            }
-            Side::Sell => {
-                // This would sell short.
-                *held = held
-                    .checked_sub(shares)
-                    .ok_or_else(|| wrong("sells more than is held"))?;
-                self.cash += paid;
-            }
-        }
-        if *held == 0 {
+        let left = match of.order.side {
+            Side::Buy => held + shares,
+            // This would sell short.
+            Side::Sell => held
+                .checked_sub(shares)
+                .ok_or_else(|| wrong("sells more than is held"))?,
+        };
+        self.cash += match of.order.side {
+            Side::Buy => -paid,
+            Side::Sell => paid,
+        };
+        self.held.insert(of.order.name.clone(), left);
+        if left == 0 {
             self.held.remove(&of.order.name);
         }
         if shares > 0 {
@@ -100,6 +100,13 @@ impl Pretend {
         }
         Ok(())
     }
+}
+
+fn usable(name: &str, at: f64) -> Result<(), Fault> {
+    if at.is_finite() && at > 0.0 {
+        return Ok(());
+    }
+    Err(Fault::Input(format!("{name} can't cost {at}")))
 }
 
 impl Broker for Pretend {
@@ -143,6 +150,9 @@ impl Broker for Pretend {
             return Err(Fault::Input(format!("{key} is no order")));
         }
         let name = ticket.key.name.clone();
+        if let Some(stop) = ticket.stop {
+            usable(&name, stop)?;
+        }
         let refused = self.refused.contains(&name);
         self.orders.push(Known {
             key,
@@ -156,11 +166,22 @@ impl Broker for Pretend {
             average: 0.0,
             open: !refused,
         });
-        if refused || ticket.stop.is_some() || self.slow.contains(&name) {
-            return Ok(());
+        let at = match ticket.stop {
+            _ if refused => return Ok(()),
+            // A stop that the price has reached already doesn't wait for the next price.
+            Some(stop) => match self.prices.get(&name) {
+                Some(at) if *at <= stop => Ok(*at),
+                _ => return Ok(()),
+            },
+            None if self.slow.contains(&name) => return Ok(()),
+            None => self.last(&name),
+        };
+        let done = at.and_then(|at| self.filled(self.orders.len() - 1, ticket.shares, at));
+        if done.is_err() {
+            // After a mistake it is as if the order had never come.
+            self.orders.pop();
         }
-        let at = self.last(&name)?;
-        self.filled(self.orders.len() - 1, ticket.shares, at)
+        done
     }
 
     fn cancel(&mut self, key: &Key) -> Result<(), Fault> {
@@ -231,6 +252,36 @@ mod tests {
         );
         broker.place(&ticket("OLD", Kind::Stop(2), 7, Some(45.0)))?;
         assert!(broker.price("OLD", 44.0).is_err(), "sold short");
+        for at in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(broker.price("OLD", at).is_err(), "a price of {at}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_order_that_failed_is_still_there() -> Result<(), Fault> {
+        let mut broker = Pretend::new("PAPER", 0.0, [("OLD".to_owned(), 10)].into());
+        let sell = ticket("OLD", Kind::Sell, 10, None);
+        assert!(broker.place(&sell).is_err(), "there is no price yet");
+        broker.price("OLD", 50.0)?;
+        assert!(broker.place(&ticket("NEW", Kind::Buy, 1, None)).is_err(), "no price");
+        broker.price("NEW", 5.0)?;
+        assert!(
+            broker.place(&ticket("NEW", Kind::Sell, 1, None)).is_err(),
+            "nothing held"
+        );
+        assert_eq!(broker.held()?, [("OLD".to_owned(), 10)].into());
+        assert_eq!(broker.orders()?, []);
+        broker.place(&sell)
+    }
+
+    #[test]
+    fn a_stop_that_the_price_has_passed_waits_for_the_next_price() -> Result<(), Fault> {
+        let mut broker = Pretend::new("PAPER", 0.0, [("OLD".to_owned(), 10)].into());
+        broker.price("OLD", 44.0)?;
+        broker.place(&ticket("OLD", Kind::Stop(1), 10, Some(45.0)))?;
+        assert_eq!(broker.held()?, [].into());
+        assert_eq!(broker.account()?.cash, 440.0);
         Ok(())
     }
 }

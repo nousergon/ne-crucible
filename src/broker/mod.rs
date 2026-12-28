@@ -62,13 +62,13 @@ impl Key {
 
     /// `None` for an order of somebody else.
     pub fn read(text: &str) -> Option<Self> {
-        let mut parts = text.strip_prefix(OURS)?.strip_prefix('/')?.split('/');
-        let (day, name) = (parts.next()?, parts.next()?);
-        let kind = match (parts.next()?, parts.next()) {
-            ("buy", None) => Kind::Buy,
-            ("sell", None) => Kind::Sell,
-            ("stop", Some(number)) => Kind::Stop(number.parse().ok()?),
-            _ => return None,
+        let (day, rest) = text.strip_prefix(OURS)?.strip_prefix('/')?.split_once('/')?;
+        // From the end, because a name may have a slash of its own.
+        let (rest, last) = rest.rsplit_once('/')?;
+        let (name, kind) = match last {
+            "buy" => (rest, Kind::Buy),
+            "sell" => (rest, Kind::Sell),
+            number => (rest.strip_suffix("/stop")?, Kind::Stop(number.parse().ok()?)),
         };
         let key = Self {
             day: day.to_owned(),
@@ -131,13 +131,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_order_of_somebody_else_is_taken_for_ours() {
-        let ours = Key {
-            day: "2026-03-06".into(),
-            name: "BRK.B".into(),
-            kind: Kind::Stop(2),
-        };
-        assert_eq!(Key::read(&ours.text()), Some(ours));
+    fn an_order_of_ours_is_taken_for_somebody_elses_or_the_other_way_round() {
+        for name in ["ABC", "BRK/B", "A/stop/2"] {
+            for kind in [Kind::Buy, Kind::Sell, Kind::Stop(2)] {
+                let (day, name) = ("2026-03-06".into(), name.into());
+                let ours = Key { day, name, kind };
+                assert_eq!(Key::read(&ours.text()), Some(ours));
+            }
+        }
         for theirs in [
             "",
             "2026-03-06/ABC/buy",
