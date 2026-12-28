@@ -23,7 +23,7 @@ const CODE_SHA: &str = match option_env!("NE_CRUCIBLE_SHA") {
 /// Builds one recorded day and returns whether it came out the same.
 fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
-    compare_book(folder, recorded::read(folder)?, start)
+    compare_book("compare", folder, recorded::read(folder)?, start)
 }
 
 /// Builds one recorded day from its prices, company records and model scores through features, the cut and
@@ -41,10 +41,10 @@ fn compare_chain(folder: &Path) -> Result<bool, Box<dyn Error>> {
         // The engine sized every name in full before 2026-12-22.
         session.stance_cap.fill(1.0);
     }
-    compare_book(folder, recorded::read_built(folder, &session, &built)?, start)
+    compare_book("chain", folder, recorded::read_built(folder, &session, &built)?, start)
 }
 
-fn compare_book(folder: &Path, record: recorded::Record, start: Instant) -> Result<bool, Box<dyn Error>> {
+fn compare_book(step: &str, folder: &Path, record: recorded::Record, start: Instant) -> Result<bool, Box<dyn Error>> {
     let day = Day {
         stocks: &record.stocks,
         settings: &record.settings,
@@ -55,19 +55,73 @@ fn compare_book(folder: &Path, record: recorded::Record, start: Instant) -> Resu
     let book = day.build(&Risk::new(&record.returns)?)?;
     let comparison = recorded::compare(&record, &book.weights);
     let same = comparison.same();
-    let fields = (
-        comparison.orders,
-        comparison.most_shares_off,
-        comparison.largest_weight_difference,
-    );
     let differences = comparison.differences.join("; ");
     let ms = start.elapsed().as_millis();
-    if same {
-        info!(day = %folder.display(), fallback = book.fallback, orders = fields.0, shares_off = fields.1, weight_off = fields.2, ms, "same");
-    } else {
-        warn!(day = %folder.display(), fallback = book.fallback, orders = fields.0, shares_off = fields.1, weight_off = fields.2, ms, differences, "different");
-    }
+    result(
+        step,
+        folder,
+        same,
+        &differences,
+        ms,
+        Extra::Book {
+            fallback: book.fallback,
+            orders: comparison.orders,
+            shares_off: comparison.most_shares_off,
+            weight_off: comparison.largest_weight_difference,
+        },
+    );
     Ok(same)
+}
+
+/// What a step adds to its result line beyond the fields every step shares.
+enum Extra {
+    Book {
+        fallback: bool,
+        orders: usize,
+        shares_off: i64,
+        weight_off: f64,
+    },
+    Features {
+        features: usize,
+        inputs: usize,
+    },
+    Members {
+        members: usize,
+        recorded: usize,
+    },
+    Session {
+        names: usize,
+        stances: bool,
+    },
+    HardRisk,
+}
+
+/// Writes the one result line of a step, so every step logs the same fields.
+fn result(step: &str, folder: &Path, same: bool, differences: &str, ms: u128, extra: Extra) {
+    let day = folder.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    // tracing writes a u128 as a JSON string.
+    let ms = u64::try_from(ms).unwrap_or(u64::MAX);
+    macro_rules! emit {
+        ($($extra:tt)*) => {
+            if same {
+                info!(step, day, same, differences, ms, $($extra)* "same");
+            } else {
+                warn!(step, day, same, differences, ms, $($extra)* "different");
+            }
+        };
+    }
+    match extra {
+        Extra::Book {
+            fallback,
+            orders,
+            shares_off,
+            weight_off,
+        } => emit!(fallback, orders, shares_off, weight_off,),
+        Extra::Features { features, inputs } => emit!(features, inputs,),
+        Extra::Members { members, recorded } => emit!(members, recorded,),
+        Extra::Session { names, stances } => emit!(names, stances,),
+        Extra::HardRisk => emit!(),
+    }
 }
 
 /// The liquidity floor, from the operator's configuration.
@@ -91,13 +145,21 @@ fn compare_features(folder: &Path) -> Result<bool, Box<dyn Error>> {
         .map(|(name, largest, one_sided)| format!("{name} {largest:.1e} ({one_sided} one-sided)"))
         .collect();
     let ms = start.elapsed().as_millis();
-    if off.is_empty() {
-        let inputs = recorded::replay_inputs().len();
-        info!(day = %folder.display(), features = rows.len(), inputs, ms, "same");
-    } else {
-        warn!(day = %folder.display(), features = rows.len(), ms, differences = off.join("; "), "different");
-    }
-    Ok(off.is_empty())
+    let same = off.is_empty();
+    let differences = off.join("; ");
+    let inputs = recorded::replay_inputs().len();
+    result(
+        "features",
+        folder,
+        same,
+        &differences,
+        ms,
+        Extra::Features {
+            features: rows.len(),
+            inputs,
+        },
+    );
+    Ok(same)
 }
 
 /// Builds one recorded day's features, then its universe cut, and returns whether the cut kept the recorded
@@ -111,12 +173,18 @@ fn compare_members(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let members = rankings::members(&built, &cut)?;
     let ms = start.elapsed().as_millis();
     let same = members == recorded;
-    if same {
-        info!(day = %folder.display(), members = members.len(), ms, "same");
-    } else {
-        let differences = member_differences(&members, &recorded);
-        warn!(day = %folder.display(), members = members.len(), recorded = recorded.len(), ms, differences, "different");
-    }
+    let differences = member_differences(&members, &recorded);
+    result(
+        "members",
+        folder,
+        same,
+        &differences,
+        ms,
+        Extra::Members {
+            members: members.len(),
+            recorded: recorded.len(),
+        },
+    );
     Ok(same)
 }
 
@@ -199,12 +267,20 @@ fn compare_session(folder: &Path) -> Result<bool, Box<dyn Error>> {
         }
     }
     let ms = start.elapsed().as_millis();
-    if off.is_empty() {
-        info!(day = %folder.display(), names = ours.tickers.len(), stances, ms, "same");
-    } else {
-        warn!(day = %folder.display(), names = ours.tickers.len(), stances, ms, differences = off.join("; "), "different");
-    }
-    Ok(off.is_empty())
+    let same = off.is_empty();
+    let differences = off.join("; ");
+    result(
+        "session",
+        folder,
+        same,
+        &differences,
+        ms,
+        Extra::Session {
+            names: ours.tickers.len(),
+            stances,
+        },
+    );
+    Ok(same)
 }
 
 /// Builds one recorded day's features and writes them where the model reads them.
@@ -288,12 +364,10 @@ fn compare_hard_risk(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
     let off = recorded::compare_hard_risk(folder)?;
     let ms = start.elapsed().as_millis();
-    if off.is_empty() {
-        info!(day = %folder.display(), ms, "same");
-    } else {
-        warn!(day = %folder.display(), ms, differences = off.join("; "), "different");
-    }
-    Ok(off.is_empty())
+    let same = off.is_empty();
+    let differences = off.join("; ");
+    result("hard-risk", folder, same, &differences, ms, Extra::HardRisk);
+    Ok(same)
 }
 
 /// One JSON line per event, each with the run it belongs to.
@@ -396,5 +470,51 @@ mod tests {
                 not_built: 1,
             }
         );
+    }
+
+    #[test]
+    fn a_result_line_whose_fields_differ_between_steps() {
+        let (reader, writer) = io::pipe().unwrap();
+        tracing::subscriber::with_default(json_log(Arc::new(writer)), || {
+            result(
+                "features",
+                Path::new("/days/2026-01-02"),
+                false,
+                "rsi_14 2.0e-3 (0 one-sided)",
+                12,
+                Extra::Features {
+                    features: 10,
+                    inputs: 4,
+                },
+            );
+            result(
+                "compare",
+                Path::new("/days/2026-01-02"),
+                true,
+                "",
+                5,
+                Extra::Book {
+                    fallback: false,
+                    orders: 0,
+                    shares_off: 0,
+                    weight_off: 0.0,
+                },
+            );
+        });
+        let lines = io::read_to_string(reader).unwrap();
+        let mut lines = lines.lines();
+        let features = lines.next().unwrap();
+        assert!(features.contains(r#""step":"features""#), "{features}");
+        assert!(features.contains(r#""day":"2026-01-02""#), "{features}");
+        assert!(features.contains(r#""same":false"#), "{features}");
+        assert!(
+            features.contains(r#""differences":"rsi_14 2.0e-3 (0 one-sided)""#),
+            "{features}"
+        );
+        assert!(features.contains(r#""ms":12,"#), "{features}");
+        let compare = lines.next().unwrap();
+        assert!(compare.contains(r#""ms":5,"#), "{compare}");
+        assert!(compare.contains(r#""same":true"#), "{compare}");
+        assert!(compare.contains(r#""differences":"""#), "{compare}");
     }
 }
