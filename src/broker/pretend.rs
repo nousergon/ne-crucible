@@ -23,6 +23,8 @@ pub struct Pretend {
     /// While it is set, nothing answers.
     pub down: bool,
     orders: Vec<Known>,
+    /// The keys of all orders that ever came.
+    came: BTreeSet<String>,
 }
 
 impl Pretend {
@@ -150,7 +152,7 @@ impl Broker for Pretend {
         self.up()?;
         let key = ticket.key.text();
         // A real broker would take it. Here it shows the mistake.
-        if self.orders.iter().any(|known| known.key == key) {
+        if self.came.contains(&key) {
             return Err(Fault::Input(format!("{key} went twice")));
         }
         if matches!(ticket.key.kind, Kind::Stop(_)) != ticket.stop.is_some() || ticket.shares == 0 {
@@ -161,8 +163,9 @@ impl Broker for Pretend {
             usable(&name, stop)?;
         }
         let refused = self.refused.contains(&name);
+        self.came.insert(key.clone());
         self.orders.push(Known {
-            key,
+            key: key.clone(),
             order: Order {
                 name: name.clone(),
                 side: ticket.side(),
@@ -187,6 +190,7 @@ impl Broker for Pretend {
         if done.is_err() {
             // After a mistake it is as if the order had never come.
             self.orders.pop();
+            self.came.remove(&key);
         }
         done
     }
@@ -256,6 +260,8 @@ mod tests {
         let sell = ticket("OLD", Kind::Sell, 4, None);
         broker.place(&sell)?;
         assert!(broker.place(&sell).is_err(), "the same order went twice");
+        broker.next_day();
+        assert!(broker.place(&sell).is_err(), "the same order went twice, a day later");
         assert!(
             broker.place(&ticket("OLD", Kind::Stop(1), 6, None)).is_err(),
             "a stop without a price"
