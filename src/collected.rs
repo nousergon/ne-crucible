@@ -40,20 +40,26 @@ fn inside(store: &Path, path: &str) -> Result<PathBuf, Fault> {
 pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
     let folder = store.join("panel").join("published");
     let mut records = Vec::new();
-    for entry in fs::read_dir(&folder)? {
-        let path = entry?.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-            continue;
+    match fs::read_dir(&folder) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry?.path();
+                if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(number) = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|stem| stem.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                let record: Record = serde_json::from_slice(&fs::read(&path)?)?;
+                records.push((number, record));
+            }
         }
-        let Some(number) = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .and_then(|stem| stem.parse::<u64>().ok())
-        else {
-            continue;
-        };
-        let record: Record = serde_json::from_slice(&fs::read(&path)?)?;
-        records.push((number, record));
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     records.sort_by_key(|(number, _)| *number);
     let newest_day = records
@@ -196,6 +202,20 @@ mod tests {
         let error = newest(&store, "2025-01-01").unwrap_err().to_string();
         assert!(error.contains("2025-01-01"), "{error}");
         assert!(error.contains("2025-01-03"), "{error}");
+        fs::remove_dir_all(&store).unwrap();
+    }
+
+    #[test]
+    fn a_store_without_published_records_is_a_fault_not_an_io_error() {
+        let store = std::env::temp_dir().join(format!(
+            "ne-crucible-{}-no-published-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&store).unwrap();
+        let error = newest(&store, "2025-01-02").unwrap_err().to_string();
+        assert!(error.contains("2025-01-02"), "{error}");
+        assert!(error.contains("none"), "{error}");
         fs::remove_dir_all(&store).unwrap();
     }
 
