@@ -134,12 +134,19 @@ fn member_differences(ours: &[String], recorded: &[String]) -> String {
     if !only_recorded.is_empty() {
         parts.push(format!("only recorded: {}", only_recorded.join(", ")));
     }
-    let position = ours
+    let ours_common: Vec<(usize, &String)> = ours
         .iter()
-        .zip(recorded)
-        .position(|(a, b)| a != b && ours_names.contains(b) && recorded_names.contains(a));
-    if let Some(index) = position {
-        parts.push(format!("order differs from position {}", index + 1));
+        .enumerate()
+        .filter(|(_, name)| recorded_names.contains(*name))
+        .collect();
+    let recorded_common: Vec<&String> = recorded.iter().filter(|name| ours_names.contains(*name)).collect();
+    let position = ours_common
+        .into_iter()
+        .zip(recorded_common)
+        .find(|((_, a), b)| a != b)
+        .map(|((index, _), _)| index + 1);
+    if let Some(position) = position {
+        parts.push(format!("order differs from position {position}"));
     }
     parts.join("; ")
 }
@@ -305,6 +312,8 @@ mod tests {
             "only here: CCC; only recorded: DDD; order differs from position 1"
         );
         assert_eq!(member_differences(&ours, &ours), "");
+        let missing: Vec<String> = ["BBB", "CCC"].map(String::from).to_vec();
+        assert_eq!(member_differences(&ours, &missing), "only here: AAA");
     }
 
     #[test]
