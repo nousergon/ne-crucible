@@ -108,14 +108,40 @@ fn compare_members(folder: &Path) -> Result<bool, Box<dyn Error>> {
     if same {
         info!(day = %folder.display(), members = members.len(), ms, "same");
     } else {
-        let first = members
-            .iter()
-            .zip(&recorded)
-            .position(|(a, b)| a != b)
-            .unwrap_or(members.len().min(recorded.len()));
-        warn!(day = %folder.display(), members = members.len(), recorded = recorded.len(), first_difference = first, ms, "different");
+        let differences = member_differences(&members, &recorded);
+        warn!(day = %folder.display(), members = members.len(), recorded = recorded.len(), ms, differences, "different");
     }
     Ok(same)
+}
+
+/// Describes how our members differ from the recorded ones: names only in one list, and where the common
+/// names first appear in another order.
+fn member_differences(ours: &[String], recorded: &[String]) -> String {
+    let ours_names: std::collections::BTreeSet<&String> = ours.iter().collect();
+    let recorded_names: std::collections::BTreeSet<&String> = recorded.iter().collect();
+    let mut parts = Vec::new();
+    let only_here: Vec<&str> = ours_names
+        .difference(&recorded_names)
+        .map(|name| name.as_str())
+        .collect();
+    if !only_here.is_empty() {
+        parts.push(format!("only here: {}", only_here.join(", ")));
+    }
+    let only_recorded: Vec<&str> = recorded_names
+        .difference(&ours_names)
+        .map(|name| name.as_str())
+        .collect();
+    if !only_recorded.is_empty() {
+        parts.push(format!("only recorded: {}", only_recorded.join(", ")));
+    }
+    let position = ours
+        .iter()
+        .zip(recorded)
+        .position(|(a, b)| a != b && ours_names.contains(b) && recorded_names.contains(a));
+    if let Some(index) = position {
+        parts.push(format!("order differs from position {}", index + 1));
+    }
+    parts.join("; ")
 }
 
 /// Builds one recorded day's features, cut and session from its prices, company records and model scores,
@@ -269,6 +295,17 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn member_differences_names_the_names_and_order() {
+        let ours: Vec<String> = ["AAA", "BBB", "CCC"].map(String::from).to_vec();
+        let recorded: Vec<String> = ["BBB", "AAA", "DDD"].map(String::from).to_vec();
+        assert_eq!(
+            member_differences(&ours, &recorded),
+            "only here: CCC; only recorded: DDD; order differs from position 1"
+        );
+        assert_eq!(member_differences(&ours, &ours), "");
+    }
 
     #[test]
     fn a_failure_that_cannot_be_traced_to_its_run() {
