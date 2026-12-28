@@ -552,20 +552,34 @@ pub fn read_members(folder: &Path) -> Result<(crate::rankings::Cut, Vec<String>)
     Ok((cut, members.members))
 }
 
+/// A recorded day's session inputs, including where its stance caps came from.
+#[derive(Deserialize)]
+struct SessionRecord {
+    tickers: Vec<String>,
+    alpha_hat: Vec<f64>,
+    alpha_uncertainty: Option<Vec<f64>>,
+    eligibility: Vec<bool>,
+    stance_caps: Vec<f64>,
+    stance_caps_source: String,
+    trading_day: String,
+}
+
+/// A day's model scores and where they came from: the built ones when the day folder has them, else the
+/// recorded ones.
+pub fn read_scores(folder: &Path, day: &str) -> Result<(crate::model::Scores, &'static str), Fault> {
+    let built = folder.join("built_predictions.json");
+    let (file, source) = if built.exists() {
+        (built, "built")
+    } else {
+        (folder.join("input_predictions.json"), "recorded")
+    };
+    Ok((crate::model::read_scores(&file, day)?, source))
+}
+
 /// A recorded day's model scores, the session the engine built from them, and whether that engine sized
 /// names by stance (before 2026-12-22 every cap was 1).
 pub fn read_session(folder: &Path) -> Result<(crate::model::Scores, crate::session::Session, bool), Fault> {
-    #[derive(Deserialize)]
-    struct Recorded {
-        tickers: Vec<String>,
-        alpha_hat: Vec<f64>,
-        alpha_uncertainty: Option<Vec<f64>>,
-        eligibility: Vec<bool>,
-        stance_caps: Vec<f64>,
-        stance_caps_source: String,
-        trading_day: String,
-    }
-    let r: Recorded = json(&folder.join("input_session_inputs.json"))?;
+    let r: SessionRecord = json(&folder.join("input_session_inputs.json"))?;
     let scores = crate::model::read_scores(&folder.join("input_predictions.json"), &r.trading_day)?;
     let stances = !r.stance_caps_source.starts_with("uniform");
     let session = crate::session::Session {
@@ -576,6 +590,15 @@ pub fn read_session(folder: &Path) -> Result<(crate::model::Scores, crate::sessi
         stance_cap: r.stance_caps,
     };
     Ok((scores, session, stances))
+}
+
+/// The model scores and stance flag the chain uses: the day's built scores when present, else the recorded
+/// ones.
+pub fn read_chain(folder: &Path) -> Result<(crate::model::Scores, bool, &'static str), Fault> {
+    let r: SessionRecord = json(&folder.join("input_session_inputs.json"))?;
+    let (scores, source) = read_scores(folder, &r.trading_day)?;
+    let stances = !r.stance_caps_source.starts_with("uniform");
+    Ok((scores, stances, source))
 }
 
 /// A recorded hard-risk decision. Its broker facts (each name's loss from cost, the account's value) are inputs;
@@ -663,4 +686,37 @@ pub fn compare_hard_risk(folder: &Path) -> Result<Vec<String>, Fault> {
         .filter(|(same, _)| !same)
         .map(|(_, name)| name.to_string())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn predictions(path: &Path, day: &str, alpha: f64) {
+        let text = format!(
+            r#"{{"schema_version":"arm_predictions.v1","trading_day":"{day}","predicted_alpha":{{"AAA":{alpha},"BBB":{}}}}}"#,
+            alpha - 0.01
+        );
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn a_built_prediction_is_preferred_to_the_recorded_one() {
+        let folder = std::env::temp_dir().join(format!("ne-crucible-scores-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&folder).unwrap();
+        let day = "2026-01-02";
+        predictions(&folder.join("input_predictions.json"), day, 0.1);
+        predictions(&folder.join("built_predictions.json"), day, 0.2);
+
+        let (scores, source) = read_scores(&folder, day).unwrap();
+        assert_eq!(source, "built");
+        assert_eq!(scores.alpha["AAA"], 0.2);
+
+        fs::remove_file(folder.join("built_predictions.json")).unwrap();
+        let (scores, source) = read_scores(&folder, day).unwrap();
+        assert_eq!(source, "recorded");
+        assert_eq!(scores.alpha["AAA"], 0.1);
+
+        fs::remove_dir_all(folder).unwrap();
+    }
 }

@@ -17,7 +17,7 @@ const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// Builds one recorded day and returns whether it came out the same.
 fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
-    compare_book(folder, recorded::read(folder)?, start)
+    compare_book(folder, recorded::read(folder)?, start, "recorded")
 }
 
 /// Builds one recorded day from its prices, company records and model scores through features, the cut and
@@ -29,16 +29,16 @@ fn compare_chain(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let built = features::build(&day.bars, &day.day, &day.companies, liquidity_floor()?)?;
     let (cut, _) = recorded::read_members(folder)?;
     let members = rankings::members(&built, &cut)?;
-    let (scores, _, stances) = recorded::read_session(folder)?;
+    let (scores, stances, source) = recorded::read_chain(folder)?;
     let mut session = session::build(&scores, &members, &day.bars, &built, &day.day);
     if !stances {
         // The engine sized every name in full before 2026-12-22.
         session.stance_cap.fill(1.0);
     }
-    compare_book(folder, recorded::read_built(folder, &session, &built)?, start)
+    compare_book(folder, recorded::read_built(folder, &session, &built)?, start, source)
 }
 
-fn compare_book(folder: &Path, record: recorded::Record, start: Instant) -> Result<bool, Box<dyn Error>> {
+fn compare_book(folder: &Path, record: recorded::Record, start: Instant, scores: &str) -> Result<bool, Box<dyn Error>> {
     let day = Day {
         stocks: &record.stocks,
         settings: &record.settings,
@@ -57,9 +57,9 @@ fn compare_book(folder: &Path, record: recorded::Record, start: Instant) -> Resu
     let differences = comparison.differences.join("; ");
     let ms = start.elapsed().as_millis();
     if same {
-        info!(day = %folder.display(), fallback = book.fallback, orders = fields.0, shares_off = fields.1, weight_off = fields.2, ms, "same");
+        info!(day = %folder.display(), fallback = book.fallback, scores, orders = fields.0, shares_off = fields.1, weight_off = fields.2, ms, "same");
     } else {
-        warn!(day = %folder.display(), fallback = book.fallback, orders = fields.0, shares_off = fields.1, weight_off = fields.2, ms, differences, "different");
+        warn!(day = %folder.display(), fallback = book.fallback, scores, orders = fields.0, shares_off = fields.1, weight_off = fields.2, ms, differences, "different");
     }
     Ok(same)
 }

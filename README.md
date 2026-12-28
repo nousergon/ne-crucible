@@ -23,9 +23,9 @@ line, done or failed, and exits 1 if a day differs or can't be read. `features`,
 | `members` | The universe cut from the features, against the recorded members, in order |
 | `session` | The session's alphas, eligibility and stance caps, against the recorded session inputs |
 | `compare` | The book from the recorded session inputs, against the recorded book |
-| `chain` | The book from prices through every step above, against the recorded book |
+| `chain` | The book from prices through every step above, against the recorded book; uses `built_predictions.json` when the day has it, else `input_predictions.json` |
 | `hard-risk` | The day's forced exits, lockouts and drawdown rung from the broker's facts and the session before, against the recorded decision |
-| `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads |
+| `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads; the model's scores on it are saved as `built_predictions.json` |
 
 `ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.
 
@@ -33,8 +33,10 @@ A recorded day is a folder of Crucible's files for one day: `input_panel.parquet
 `input_coverage.json` (the names that left the universe), `input_universe_members.json`, `input_u_arm.yaml`,
 `input_predictions.json`, `input_session_inputs.json`, `input_hard_risk.json`, `input_s_params.yaml`,
 `input_s_arm.yaml`, `result_order_book.json` and, for the hard-risk step, `input_previous_hard_risk.json` (the
-newest decision before the day; none on the first session). Recorded days hold positions and signals, so they live with the
-operator, never here.
+newest decision before the day; none on the first session). A day may also hold `built_predictions.json`, the
+Python model's scores from running it on the features file `write-features` writes; `chain` prefers it to the
+recorded `input_predictions.json`. Recorded days hold positions and signals, so they live with the operator,
+never here.
 
 The features step reads the company inputs, and the institutional accumulation, from the recorded features file,
 because the records keep no fund counts. Those columns are inputs there and are not compared; the fund-count rule
