@@ -33,8 +33,11 @@ A recorded day is a folder of Crucible's files for one day: `input_panel.parquet
 `input_coverage.json` (the names that left the universe), `input_universe_members.json`, `input_u_arm.yaml`,
 `input_predictions.json`, `input_session_inputs.json`, `input_hard_risk.json`, `input_s_params.yaml`,
 `input_s_arm.yaml`, `result_order_book.json` and, for the hard-risk step, `input_previous_hard_risk.json` (the
-newest decision before the day; none on the first session). Recorded days hold positions and signals, so they live with the
-operator, never here.
+newest decision before the day; none on the first session). The fetch also writes `files.json` with `book_day`,
+`session_day` and a `files` map from each file name to where it came from and either its `sha256:` hash or a
+version. Every step checks each hashed file before reading anything; a folder without `files.json`, a missing
+hashed file or a changed hash is not built. Versioned files are not checked. Recorded days hold positions and
+signals, so they live with the operator, never here.
 
 The features step reads the company inputs, and the institutional accumulation, from the recorded features file,
 because the records keep no fund counts. Those columns are inputs there and are not compared; the fund-count rule

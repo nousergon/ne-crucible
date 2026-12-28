@@ -17,6 +17,7 @@ const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// Builds one recorded day and returns whether it came out the same.
 fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
+    recorded::check(folder)?;
     compare_book(folder, recorded::read(folder)?, start)
 }
 
@@ -25,6 +26,7 @@ fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
 /// held, the hard-risk decision and the settings are the recorded ones.
 fn compare_chain(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
+    recorded::check(folder)?;
     let day = recorded::read_features(folder)?;
     let built = features::build(&day.bars, &day.day, &day.companies, liquidity_floor()?)?;
     let (cut, _) = recorded::read_members(folder)?;
@@ -75,6 +77,7 @@ fn liquidity_floor() -> Result<f64, Box<dyn Error>> {
 /// Builds one recorded day's features and returns whether every one matches the recorded value.
 fn compare_features(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
+    recorded::check(folder)?;
     let floor = liquidity_floor()?;
     let day = recorded::read_features(folder)?;
     let built = features::build(&day.bars, &day.day, &day.companies, floor)?;
@@ -98,6 +101,7 @@ fn compare_features(folder: &Path) -> Result<bool, Box<dyn Error>> {
 /// names in the recorded order.
 fn compare_members(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
+    recorded::check(folder)?;
     let floor = liquidity_floor()?;
     let day = recorded::read_features(folder)?;
     let built = features::build(&day.bars, &day.day, &day.companies, floor)?;
@@ -122,6 +126,7 @@ fn compare_members(folder: &Path) -> Result<bool, Box<dyn Error>> {
 /// and returns whether the session matches the one the engine built.
 fn compare_session(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
+    recorded::check(folder)?;
     let floor = liquidity_floor()?;
     let day = recorded::read_features(folder)?;
     let built = features::build(&day.bars, &day.day, &day.companies, floor)?;
@@ -170,6 +175,7 @@ fn compare_session(folder: &Path) -> Result<bool, Box<dyn Error>> {
 
 /// Builds one recorded day's features and writes them where the model reads them.
 fn write_features(folder: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
+    recorded::check(folder)?;
     let day = recorded::read_features(folder)?;
     let built = features::build(&day.bars, &day.day, &day.companies, liquidity_floor()?)?;
     model::write_features(out, &built, &day.companies)?;
@@ -220,6 +226,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
 /// before, and returns whether the decision matches the recorded one.
 fn compare_hard_risk(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
+    recorded::check(folder)?;
     let off = recorded::compare_hard_risk(folder)?;
     let ms = start.elapsed().as_millis();
     if off.is_empty() {
