@@ -23,7 +23,7 @@ const CODE_SHA: &str = match option_env!("NE_CRUCIBLE_SHA") {
 /// Builds one recorded day and returns whether it came out the same.
 fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
-    compare_book("compare", folder, recorded::read(folder)?, start)
+    compare_book("compare", folder, recorded::read(folder)?, start, None)
 }
 
 /// Builds one recorded day from its prices, company records and model scores through features, the cut and
@@ -35,16 +35,28 @@ fn compare_chain(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let built = features::build(&day.bars, &day.day, &day.companies, liquidity_floor()?)?;
     let (cut, _) = recorded::read_members(folder)?;
     let members = rankings::members(&built, &cut)?;
-    let (scores, _, stances) = recorded::read_session(folder)?;
+    let (scores, source) = recorded::read_chain_scores(folder, &day.day)?;
     let mut session = session::build(&scores, &members, &day.bars, &built, &day.day);
-    if !stances {
+    if !recorded::read_stances(folder)? {
         // The engine sized every name in full before 2026-12-22.
         session.stance_cap.fill(1.0);
     }
-    compare_book("chain", folder, recorded::read_built(folder, &session, &built)?, start)
+    compare_book(
+        "chain",
+        folder,
+        recorded::read_built(folder, &session, &built)?,
+        start,
+        Some(source),
+    )
 }
 
-fn compare_book(step: &str, folder: &Path, record: recorded::Record, start: Instant) -> Result<bool, Box<dyn Error>> {
+fn compare_book(
+    step: &str,
+    folder: &Path,
+    record: recorded::Record,
+    start: Instant,
+    scores: Option<&'static str>,
+) -> Result<bool, Box<dyn Error>> {
     let day = Day {
         stocks: &record.stocks,
         settings: &record.settings,
@@ -64,6 +76,7 @@ fn compare_book(step: &str, folder: &Path, record: recorded::Record, start: Inst
         &differences,
         ms,
         Extra::Book {
+            scores,
             fallback: book.fallback,
             orders: comparison.orders,
             shares_off: comparison.most_shares_off,
@@ -76,6 +89,7 @@ fn compare_book(step: &str, folder: &Path, record: recorded::Record, start: Inst
 /// What a step adds to its result line beyond the fields every step shares.
 enum Extra {
     Book {
+        scores: Option<&'static str>,
         fallback: bool,
         orders: usize,
         shares_off: i64,
@@ -112,11 +126,12 @@ fn result(step: &str, folder: &Path, same: bool, differences: &str, ms: u128, ex
     }
     match extra {
         Extra::Book {
+            scores,
             fallback,
             orders,
             shares_off,
             weight_off,
-        } => emit!(fallback, orders, shares_off, weight_off,),
+        } => emit!(fallback, orders, shares_off, weight_off, scores,),
         Extra::Features { features, inputs } => emit!(features, inputs,),
         Extra::Members { members, recorded } => emit!(members, recorded,),
         Extra::Session { names, stances } => emit!(names, stances,),

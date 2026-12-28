@@ -44,6 +44,10 @@ A recorded day is a folder of Crucible's files for one day: `input_panel.parquet
 newest decision before the day; none on the first session). Recorded days hold positions and signals, so they live with the
 operator, never here.
 
+Run the Python model on the output of `write-features` and save its scores as `built_predictions.json` in the
+day folder. `chain` prefers that file and reports `scores` as `built`. If the file is absent, `chain` reads
+`input_predictions.json` and reports `scores` as `recorded`.
+
 The features step reads the company inputs, and the institutional accumulation, from the recorded features file,
 because the records keep no fund counts. Those columns are inputs there and are not compared; the fund-count rule
 is checked by a unit test instead.
