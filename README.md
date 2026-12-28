@@ -21,7 +21,8 @@ many were not built. `features`, `members`, `session`, `chain` and `write-featur
 `NE_CRUCIBLE_LIQUIDITY_FLOOR_USD`, the dollar volume a liquid name must trade in a day.
 
 Every result line has `step`, `day` (the day folder's last component), `same` (boolean), `differences` (empty when
-the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares_off`, `weight_off` and `fallback`.
+the day is the same) and `ms`. A day that was not built has `step`, `day`, `fault` and the message `not built`.
+`compare` and `chain` also have `orders`, `shares_off`, `weight_off` and `fallback`.
 `features` adds `features` and `inputs`, `members` adds `members` and `recorded`, and `session` adds `names` and
 `stances`.
 
@@ -34,6 +35,10 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 | `chain` | The book from prices through every step above, against the recorded book |
 | `hard-risk` | The day's forced exits, lockouts and drawdown rung from the broker's facts and the session before, against the recorded decision |
 | `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads |
+
+`ne-crucible report FILE...` reads the JSON lines the runs wrote and prints, as plain text, one line per step with
+its days, same, different and not built counts, then one line per differing or unbuilt day. It exits 0 when nothing
+differs or failed, else 1.
 
 `ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.
 

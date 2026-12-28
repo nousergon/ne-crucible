@@ -1,17 +1,17 @@
-//! `ne-crucible compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY...` or `write-features DAY_FOLDER OUT_FILE`: builds each recorded day's book, features,
-//! universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
-//! line per day and exits with 0 if every day is the same, 1 if at least one day differs and every day was built,
-//! or 2 if at least one day was not built or the arguments are wrong.
+//! `ne-crucible compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY...`, `write-features DAY_FOLDER OUT_FILE`
+//! or `report FILE...`: builds each recorded day's book, features, universe cut or session again and compares it with
+//! what the engine this replaces recorded, or sums up the result lines of runs. Logs one JSON line per day and exits
+//! with 0 if every day is the same, 1 if at least one day differs and every day was built, or 2 if at least one day
+//! was not built or the arguments are wrong.
 
 use std::{error::Error, io, path::Path, process::ExitCode, time::Instant};
 
-use ne_crucible::{PRODUCT, features, model, portfolio::Day, rankings, recorded, risk::Risk, session};
+use ne_crucible::{PRODUCT, features, model, portfolio::Day, rankings, recorded, report::Report, risk::Risk, session};
 use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str =
-    "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | report FILE...";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// The commit this build came from, set at build time.
@@ -19,6 +19,9 @@ const CODE_SHA: &str = match option_env!("NE_CRUCIBLE_SHA") {
     Some(sha) => sha,
     None => "unknown",
 };
+
+/// Builds and compares one recorded day, returning whether it came out the same.
+type Check = fn(&Path) -> Result<bool, Box<dyn Error>>;
 
 /// Builds one recorded day and returns whether it came out the same.
 fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
@@ -318,13 +321,13 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
     let [command, folder, days @ ..] = args else {
         return Err(USAGE.into());
     };
-    let check = match command.as_str() {
-        "compare" => compare,
-        "features" => compare_features,
-        "members" => compare_members,
-        "session" => compare_session,
-        "chain" => compare_chain,
-        "hard-risk" => compare_hard_risk,
+    let (step, check): (&str, Check) = match command.as_str() {
+        "compare" => ("compare", compare),
+        "features" => ("features", compare_features),
+        "members" => ("members", compare_members),
+        "session" => ("session", compare_session),
+        "chain" => ("chain", compare_chain),
+        "hard-risk" => ("hard-risk", compare_hard_risk),
         _ => return Err(USAGE.into()),
     };
     if days.is_empty() {
@@ -337,7 +340,7 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
             Ok(true) => {}
             Ok(false) => different += 1,
             Err(fault) => {
-                error!(day, %fault, "not built");
+                error!(step, day, %fault, "not built");
                 not_built += 1;
             }
         }
@@ -380,6 +383,20 @@ fn json_log(writer: impl for<'a> MakeWriter<'a> + Send + Sync + 'static) -> impl
         .finish()
 }
 
+/// Reads the result lines from the files and prints their summary as plain text.
+fn report_files(files: &[String]) -> Result<bool, Box<dyn Error>> {
+    if files.is_empty() {
+        return Err(USAGE.into());
+    }
+    let mut lines = Vec::new();
+    for file in files {
+        lines.extend(std::fs::read_to_string(file)?.lines().map(str::to_string));
+    }
+    let report = Report::from_lines(lines.iter().map(String::as_str));
+    print!("{}", report.render());
+    Ok(!report.failed())
+}
+
 fn start(args: &[String]) -> ExitCode {
     let _run = info_span!("run", program = PRODUCT, id = %Uuid::new_v4(), code_sha = CODE_SHA).entered();
     match run(args) {
@@ -412,6 +429,16 @@ fn main() -> ExitCode {
     if args == ["--version"] {
         println!("{PRODUCT} {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    if args.first().map(String::as_str) == Some("report") {
+        return match report_files(&args[1..]) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::from(1),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(2)
+            }
+        };
     }
     tracing::subscriber::with_default(json_log(io::stdout), || start(&args))
 }
