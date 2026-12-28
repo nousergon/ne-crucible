@@ -94,6 +94,8 @@ enum Extra {
 /// Writes the one result line of a step, so every step logs the same fields.
 fn result(step: &str, folder: &Path, same: bool, differences: &str, ms: u128, extra: Extra) {
     let day = folder.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    // tracing writes a u128 as a JSON string.
+    let ms = u64::try_from(ms).unwrap_or(u64::MAX);
     macro_rules! emit {
         ($($extra:tt)*) => {
             if same {
@@ -408,7 +410,9 @@ mod tests {
             features.contains(r#""differences":"rsi_14 2.0e-3 (0 one-sided)""#),
             "{features}"
         );
+        assert!(features.contains(r#""ms":12,"#), "{features}");
         let compare = lines.next().unwrap();
+        assert!(compare.contains(r#""ms":5,"#), "{compare}");
         assert!(compare.contains(r#""same":true"#), "{compare}");
         assert!(compare.contains(r#""differences":"""#), "{compare}");
     }
