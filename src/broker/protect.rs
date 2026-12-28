@@ -12,31 +12,42 @@ use crate::{
 /// Asks for the end of each open stop of ours on this name, and returns what is held once none is open.
 pub fn free(broker: &mut dyn Broker, name: &str, pause: &mut dyn FnMut(), tries: usize) -> Result<u64, Fault> {
     let mut asked = BTreeSet::new();
-    for attempt in 0..tries {
-        let orders = broker.orders()?;
-        let open: Vec<(Key, String)> = orders
-            .iter()
-            .filter_map(|known| {
-                if !known.open {
-                    return None;
-                }
-                let key = Key::read(&known.key)?;
-                (key.name == name && matches!(key.kind, Kind::Stop(_))).then(|| (key, known.key.clone()))
-            })
-            .collect();
+    let open = open_stops(broker, name)?;
+    if open.is_empty() {
+        return Ok(broker.held()?.get(name).copied().unwrap_or(0));
+    }
+    for (key, text) in open {
+        if asked.insert(text) {
+            broker.cancel(&key)?;
+        }
+    }
+    for _ in 0..tries {
+        pause();
+        let open = open_stops(broker, name)?;
         if open.is_empty() {
             return Ok(broker.held()?.get(name).copied().unwrap_or(0));
         }
-        for (key, text) in &open {
-            if asked.insert(text.clone()) {
-                broker.cancel(key)?;
+        for (key, text) in open {
+            if asked.insert(text) {
+                broker.cancel(&key)?;
             }
-        }
-        if attempt + 1 < tries {
-            pause();
         }
     }
     Err(Fault::Rule(format!("the stop of {name} is still open")))
+}
+
+fn open_stops(broker: &mut dyn Broker, name: &str) -> Result<Vec<(Key, String)>, Fault> {
+    let orders = broker.orders()?;
+    Ok(orders
+        .into_iter()
+        .filter_map(|known| {
+            if !known.open {
+                return None;
+            }
+            let key = Key::read(&known.key)?;
+            (key.name == name && matches!(key.kind, Kind::Stop(_))).then_some((key, known.key))
+        })
+        .collect())
 }
 
 /// Cancels and replaces the stops of what is held, and returns the names that stay without a stop.
@@ -49,8 +60,7 @@ pub fn protect(
     tries: usize,
 ) -> Result<Vec<String>, Fault> {
     let (changes, orders) = loop {
-        let held = broker.held()?;
-        let orders = broker.orders()?;
+        let (held, orders) = snapshot(broker)?;
         let changes = stops::stops(&holdings(day, below, &held, &orders, prices))?;
         if changes.cancel.is_empty() {
             break (changes, orders);
@@ -80,23 +90,51 @@ pub fn protect(
             *top = (*top).max(number);
         }
     }
+    let mut placed = Vec::new();
     for place in &changes.place {
         let top = highest.entry(place.name.clone()).or_insert(0);
         let number = top
             .checked_add(1)
             .ok_or_else(|| Fault::Rule(format!("too many stops for {}", place.name)))?;
         *top = number;
+        let key = Key {
+            day: day.to_owned(),
+            name: place.name.clone(),
+            kind: Kind::Stop(number),
+        };
         broker.place(&Ticket {
-            key: Key {
-                day: day.to_owned(),
-                name: place.name.clone(),
-                kind: Kind::Stop(number),
-            },
+            key: key.clone(),
             shares: place.shares,
             stop: Some(place.price),
         })?;
+        placed.push((place.name.clone(), key));
     }
-    Ok(changes.without)
+    let mut without = changes.without;
+    if !placed.is_empty() {
+        let orders = broker.orders()?;
+        for (name, key) in placed {
+            let text = key.text();
+            let known = orders.iter().find(|known| known.key == text);
+            let protected = known.is_some_and(|known| known.open);
+            let ended = known.is_some_and(|known| known.filled >= known.order.shares);
+            if !protected && !ended {
+                without.push(name);
+            }
+        }
+    }
+    Ok(without)
+}
+
+/// Reads holdings and orders that agree, taking both again if an order filled between the two.
+fn snapshot(broker: &mut dyn Broker) -> Result<(ByName<u64>, Vec<Known>), Fault> {
+    loop {
+        let orders = broker.orders()?;
+        let held = broker.held()?;
+        let after = broker.orders()?;
+        if orders == after {
+            return Ok((held, after));
+        }
+    }
 }
 
 fn holdings(day: &str, below: f64, held: &ByName<u64>, orders: &[Known], prices: &ByName<f64>) -> Holdings {
@@ -397,6 +435,139 @@ mod tests {
         let without = protect(&mut broker, "2026-03-06", 0.2, &prices("AAA", 100.0), &mut || {}, 3)?;
         assert!(without.is_empty());
         assert_eq!(broker.held()?, ByName::new());
+        let orders = broker.orders()?;
+        assert_eq!(orders.len(), 1);
+        assert!(!orders[0].open);
+        Ok(())
+    }
+
+    struct LateCancel {
+        inner: Pretend,
+        delay: usize,
+        pending: Vec<(Key, usize)>,
+    }
+
+    impl Broker for LateCancel {
+        fn account(&mut self) -> Result<Account, Fault> {
+            self.inner.account()
+        }
+
+        fn held(&mut self) -> Result<ByName<u64>, Fault> {
+            self.inner.held()
+        }
+
+        fn prices(&mut self, names: &BTreeSet<String>) -> Result<ByName<f64>, Fault> {
+            self.inner.prices(names)
+        }
+
+        fn orders(&mut self) -> Result<Vec<Known>, Fault> {
+            let mut still = Vec::new();
+            for (key, left) in self.pending.drain(..) {
+                if left == 0 {
+                    self.inner.cancel(&key)?;
+                } else {
+                    still.push((key, left - 1));
+                }
+            }
+            self.pending = still;
+            self.inner.orders()
+        }
+
+        fn place(&mut self, ticket: &Ticket) -> Result<(), Fault> {
+            self.inner.place(ticket)
+        }
+
+        fn cancel(&mut self, key: &Key) -> Result<(), Fault> {
+            self.pending.push((key.clone(), self.delay));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn free_checks_the_stop_with_one_try() -> Result<(), Fault> {
+        let mut broker = Pretend::new("PAPER", 1000.0, [("AAA".to_owned(), 10)].into());
+        broker.price("AAA", 100.0)?;
+        broker.place(&ticket("2026-03-06", "AAA", Kind::Stop(1), 10, Some(80.0)))?;
+        let held = free(&mut broker, "AAA", &mut || {}, 1)?;
+        assert_eq!(held, 10);
+        assert!(broker.orders()?.iter().all(|known| !known.open));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_that_ends_on_the_last_question_is_freed() -> Result<(), Fault> {
+        let mut inner = Pretend::new("PAPER", 1000.0, [("AAA".to_owned(), 10)].into());
+        inner.price("AAA", 100.0)?;
+        inner.place(&ticket("2026-03-06", "AAA", Kind::Stop(1), 10, Some(80.0)))?;
+        let mut broker = LateCancel {
+            inner,
+            delay: 2,
+            pending: Vec::new(),
+        };
+        let mut pauses = 0;
+        let held = free(&mut broker, "AAA", &mut || pauses += 1, 3)?;
+        assert_eq!(held, 10);
+        assert_eq!(pauses, 3, "one pause between each two questions");
+        Ok(())
+    }
+
+    struct FillsOnOrders {
+        inner: Pretend,
+        once: bool,
+    }
+
+    impl Broker for FillsOnOrders {
+        fn account(&mut self) -> Result<Account, Fault> {
+            self.inner.account()
+        }
+
+        fn held(&mut self) -> Result<ByName<u64>, Fault> {
+            self.inner.held()
+        }
+
+        fn prices(&mut self, names: &BTreeSet<String>) -> Result<ByName<f64>, Fault> {
+            self.inner.prices(names)
+        }
+
+        fn orders(&mut self) -> Result<Vec<Known>, Fault> {
+            if !self.once {
+                self.once = true;
+                self.inner.price("AAA", 70.0)?;
+            }
+            self.inner.orders()
+        }
+
+        fn place(&mut self, ticket: &Ticket) -> Result<(), Fault> {
+            self.inner.place(ticket)
+        }
+
+        fn cancel(&mut self, key: &Key) -> Result<(), Fault> {
+            self.inner.cancel(key)
+        }
+    }
+
+    #[test]
+    fn a_stop_filled_between_holdings_and_orders_places_nothing() -> Result<(), Fault> {
+        let mut inner = Pretend::new("PAPER", 1000.0, [("AAA".to_owned(), 10)].into());
+        inner.price("AAA", 100.0)?;
+        inner.place(&ticket("2026-03-05", "AAA", Kind::Stop(1), 10, Some(80.0)))?;
+        let mut broker = FillsOnOrders { inner, once: false };
+        let without = protect(&mut broker, "2026-03-06", 0.2, &prices("AAA", 100.0), &mut || {}, 3)?;
+        assert!(without.is_empty());
+        assert_eq!(broker.held()?, ByName::new());
+        let orders = broker.orders()?;
+        assert_eq!(orders.len(), 1);
+        assert!(!orders[0].open);
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_stop_is_reported_without_a_stop() -> Result<(), Fault> {
+        let mut broker = Pretend::new("PAPER", 1000.0, [("AAA".to_owned(), 10)].into());
+        broker.price("AAA", 100.0)?;
+        broker.refused.insert("AAA".into());
+        let without = protect(&mut broker, "2026-03-06", 0.2, &prices("AAA", 100.0), &mut || {}, 3)?;
+        assert_eq!(without, vec!["AAA".to_owned()]);
         let orders = broker.orders()?;
         assert_eq!(orders.len(), 1);
         assert!(!orders[0].open);
