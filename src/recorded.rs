@@ -2,8 +2,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs::{self, File},
-    path::Path,
+    path::{Component, Path},
 };
 
 use arrow::{
@@ -13,7 +14,6 @@ use arrow::{
 };
 use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
 use serde::{Deserialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
 
 use crate::{
     Fault,
@@ -37,6 +37,10 @@ struct Session {
 
 #[derive(Deserialize)]
 struct Files {
+    #[serde(rename = "book_day")]
+    _book_day: String,
+    #[serde(rename = "session_day")]
+    _session_day: String,
     files: BTreeMap<String, String>,
 }
 
@@ -117,6 +121,9 @@ pub fn check(folder: &Path) -> Result<(), Fault> {
         Err(error) => return Err(error.into()),
     };
     for (name, value) in &manifest.files {
+        if !is_file_name(name) {
+            return Err(Fault::Input("files.json has an invalid file name".into()));
+        }
         let Some(expected) = recorded_hash(value) else {
             continue;
         };
@@ -127,23 +134,120 @@ pub fn check(folder: &Path) -> Result<(), Fault> {
             }
             Err(error) => return Err(error.into()),
         };
-        let hash: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        if !hash.eq_ignore_ascii_case(expected) {
+        if !sha256_hex(&bytes).eq_ignore_ascii_case(expected) {
             return Err(Fault::Input(format!("{name} does not match files.json")));
         }
     }
     Ok(())
 }
 
+/// Whether a manifest key is one file name in the day folder, not a path.
+fn is_file_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(
+        parts.next(),
+        Some(Component::Normal(part)) if part == OsStr::new(name) && parts.next().is_none()
+    )
+}
+
 /// The hash in a `files.json` value, when it names one instead of a version.
 fn recorded_hash(value: &str) -> Option<&str> {
     const PREFIX: &str = "sha256:";
-    let at = value.find(PREFIX)? + PREFIX.len();
-    let hash = value.get(at..at.checked_add(64)?)?;
-    hash.bytes().all(|byte| byte.is_ascii_hexdigit()).then_some(hash)
+    let mut rest = value;
+    while let Some(at) = rest.find(PREFIX) {
+        rest = &rest[at + PREFIX.len()..];
+        if let Some(hash) = rest.get(..64)
+            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Some(hash);
+        }
+    }
+    None
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in sha256(data) {
+        out.push(DIGITS[usize::from(byte >> 4)] as char);
+        out.push(DIGITS[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let (chunks, remainder) = data.as_chunks::<64>();
+    for chunk in chunks {
+        compress(&mut state, chunk);
+    }
+    let mut block = [0u8; 64];
+    block[..remainder.len()].copy_from_slice(remainder);
+    block[remainder.len()] = 0x80;
+    if remainder.len() >= 56 {
+        compress(&mut state, &block);
+        block = [0u8; 64];
+    }
+    let bits = (data.len() as u64).wrapping_mul(8);
+    block[56..64].copy_from_slice(&bits.to_be_bytes());
+    compress(&mut state, &block);
+    let mut out = [0u8; 32];
+    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *chunk = word.to_be_bytes();
+    }
+    out
+}
+
+fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    const ROUND: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut words = [0u32; 64];
+    for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
+    }
+    for i in 16..64 {
+        let s0 = words[i - 15].rotate_right(7) ^ words[i - 15].rotate_right(18) ^ (words[i - 15] >> 3);
+        let s1 = words[i - 2].rotate_right(17) ^ words[i - 2].rotate_right(19) ^ (words[i - 2] >> 10);
+        words[i] = words[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(words[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for (&word, &constant) in words.iter().zip(&ROUND) {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(constant)
+            .wrapping_add(word);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    let add = [a, b, c, d, e, f, g, h];
+    for (word, extra) in state.iter_mut().zip(add) {
+        *word = word.wrapping_add(extra);
+    }
 }
 
 /// Text columns and number columns, row by row. A missing text is empty, a missing number NaN.
@@ -759,6 +863,42 @@ mod tests {
         fs::write(dir.join("a.json"), "anything").unwrap();
         manifest(&dir, r#"{"a.json":"version 7 of 2026-01-02"}"#);
         assert!(check(&dir).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_manifest_missing_its_days_is_refused() {
+        let dir = folder("no-days");
+        fs::write(dir.join("files.json"), r#"{"files":{}}"#).unwrap();
+        assert!(check(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_manifest_name_that_leaves_the_folder_is_refused() {
+        let root = folder("path-escape");
+        let day = root.join("day");
+        fs::create_dir(&day).unwrap();
+        fs::write(root.join("outside.json"), "{}").unwrap();
+        manifest(
+            &day,
+            r#"{"../outside.json":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}"#,
+        );
+        let error = check(&day).unwrap_err().to_string();
+        assert!(!error.contains("outside.json"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_hash_after_an_earlier_sha256_label_is_checked() {
+        let dir = folder("later-hash");
+        fs::write(dir.join("a.json"), "{]").unwrap();
+        manifest(
+            &dir,
+            r#"{"a.json":"source sha256:nothex sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}"#,
+        );
+        let error = check(&dir).unwrap_err().to_string();
+        assert!(error.contains("a.json"), "{error}");
         fs::remove_dir_all(dir).unwrap();
     }
 }

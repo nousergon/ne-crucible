@@ -242,8 +242,17 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
     if let [command, folder, out] = args
         && command == "write-features"
     {
-        write_features(Path::new(folder), Path::new(out))?;
-        return Ok(Outcome::Same);
+        return match write_features(Path::new(folder), Path::new(out)) {
+            Ok(()) => Ok(Outcome::Same),
+            Err(fault) => {
+                error!(day = folder.as_str(), %fault, "not built");
+                Ok(Outcome::NotBuilt {
+                    days: 1,
+                    different: 0,
+                    not_built: 1,
+                })
+            }
+        };
     }
     let [command, folder, days @ ..] = args else {
         return Err(USAGE.into());
