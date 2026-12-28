@@ -162,6 +162,7 @@ pub fn counts(papers: &[Paper], quarter: &str, before: &str) -> Result<BTreeMap<
                 *total.entry(cusip).or_insert(0.0) += *amount;
             }
         }
+        total.retain(|_, amount| *amount > 0.0);
     }
 
     let empty: BTreeMap<&str, f64> = BTreeMap::new();
@@ -309,6 +310,22 @@ mod tests {
         let result = counts(&papers, QUARTER, BEFORE).unwrap();
         assert_eq!(counts_of(&result, "AAA"), (0.0, 0.0));
         assert_eq!(counts_of(&result, "BBB"), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_zero_share_total_that_counts_as_a_holding() {
+        let papers = [
+            paper(&[1], "before", None, BEFORE, "2026-02-10", "AAA", 0.0),
+            paper(&[1], "quarter", None, QUARTER, "2026-05-01", "AAA", 100.0),
+            paper(&[2], "before", None, BEFORE, "2026-02-10", "BBB", 100.0),
+            paper(&[2], "quarter", None, QUARTER, "2026-05-01", "BBB", 0.0),
+            paper(&[3], "before", None, BEFORE, "2026-02-10", "CCC", 0.0),
+            paper(&[3], "quarter", None, QUARTER, "2026-05-01", "CCC", 0.0),
+        ];
+        let result = counts(&papers, QUARTER, BEFORE).unwrap();
+        assert_eq!(counts_of(&result, "AAA"), (0.0, 0.0));
+        assert_eq!(counts_of(&result, "BBB"), (0.0, 0.0));
+        assert!(!result.contains_key("CCC"));
     }
 
     #[test]
