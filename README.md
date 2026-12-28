@@ -20,6 +20,11 @@ or 2 if at least one day was not built or for a usage error. The failed line say
 many were not built. `features`, `members`, `session`, `chain` and `write-features` need
 `NE_CRUCIBLE_LIQUIDITY_FLOOR_USD`, the dollar volume a liquid name must trade in a day.
 
+Every result line has `step`, `day` (the day folder's last component), `same` (boolean), `differences` (empty when
+the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares_off`, `weight_off` and `fallback`.
+`features` adds `features` and `inputs`, `members` adds `members` and `recorded`, and `session` adds `names` and
+`stances`.
+
 | Step | What it builds and compares |
 | --- | --- |
 | `features` | The day's feature table from its prices, against the recorded features |
