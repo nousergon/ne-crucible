@@ -1,0 +1,178 @@
+//! NYSE trading days, from a fixed table of holidays, as the engine's calendar has them.
+
+use crate::Fault;
+
+/// The exchange's full-day closures from 2025 to 2032. A date outside those years is refused, never guessed.
+const HOLIDAYS: [&str; 80] = [
+    "2025-01-01",
+    "2025-01-09",
+    "2025-01-20",
+    "2025-02-17",
+    "2025-04-18",
+    "2025-05-26",
+    "2025-06-19",
+    "2025-07-04",
+    "2025-09-01",
+    "2025-11-27",
+    "2025-12-25",
+    "2026-01-01",
+    "2026-01-19",
+    "2026-02-16",
+    "2026-04-03",
+    "2026-05-25",
+    "2026-06-19",
+    "2026-07-03",
+    "2026-09-07",
+    "2026-11-26",
+    "2026-12-25",
+    "2027-01-01",
+    "2027-01-18",
+    "2027-02-15",
+    "2027-03-26",
+    "2027-05-31",
+    "2027-06-18",
+    "2027-07-05",
+    "2027-09-06",
+    "2027-11-25",
+    "2027-12-24",
+    "2028-01-17",
+    "2028-02-21",
+    "2028-04-14",
+    "2028-05-29",
+    "2028-06-19",
+    "2028-07-04",
+    "2028-09-04",
+    "2028-11-23",
+    "2028-12-25",
+    "2029-01-01",
+    "2029-01-15",
+    "2029-02-19",
+    "2029-03-30",
+    "2029-05-28",
+    "2029-06-19",
+    "2029-07-04",
+    "2029-09-03",
+    "2029-11-22",
+    "2029-12-25",
+    "2030-01-01",
+    "2030-01-21",
+    "2030-02-18",
+    "2030-04-19",
+    "2030-05-27",
+    "2030-06-19",
+    "2030-07-04",
+    "2030-09-02",
+    "2030-11-28",
+    "2030-12-25",
+    "2031-01-01",
+    "2031-01-20",
+    "2031-02-17",
+    "2031-04-11",
+    "2031-05-26",
+    "2031-06-19",
+    "2031-07-04",
+    "2031-09-01",
+    "2031-11-27",
+    "2031-12-25",
+    "2032-01-01",
+    "2032-01-19",
+    "2032-02-16",
+    "2032-03-26",
+    "2032-05-31",
+    "2032-06-18",
+    "2032-07-05",
+    "2032-09-06",
+    "2032-11-25",
+    "2032-12-24",
+];
+const FIRST_YEAR: i64 = 2025;
+const LAST_YEAR: i64 = 2032;
+
+/// A calendar date, as days since 1970-01-01.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Date(i64);
+
+impl Date {
+    pub fn parse(text: &str) -> Result<Self, Fault> {
+        let bad = || Fault::Input(format!("{text} is not a date"));
+        let parts: Vec<&str> = text.split('-').collect();
+        let [y, m, d] = parts.as_slice() else { return Err(bad()) };
+        if (y.len(), m.len(), d.len()) != (4, 2, 2) {
+            return Err(bad());
+        }
+        let number = |part: &str| part.parse::<i64>().map_err(|_| bad());
+        let (y, m, d) = (number(y)?, number(m)?, number(d)?);
+        let date = Self::from_civil(y, m, d);
+        if !(1..=12).contains(&m) || date.civil() != (y, m, d) {
+            return Err(bad());
+        }
+        Ok(date)
+    }
+
+    /// Howard Hinnant's days_from_civil.
+    fn from_civil(y: i64, m: i64, d: i64) -> Self {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = y.div_euclid(400);
+        let year = y - era * 400;
+        let day_of_year = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+        let day_of_era = year * 365 + year / 4 - year / 100 + day_of_year;
+        Self(era * 146_097 + day_of_era - 719_468)
+    }
+
+    fn civil(self) -> (i64, i64, i64) {
+        let z = self.0 + 719_468;
+        let era = z.div_euclid(146_097);
+        let day_of_era = z - era * 146_097;
+        let year = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let day_of_year = day_of_era - (365 * year + year / 4 - year / 100);
+        let mp = (5 * day_of_year + 2) / 153;
+        let d = day_of_year - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        (year + era * 400 + i64::from(m <= 2), m, d)
+    }
+
+    pub fn is_trading_day(self) -> Result<bool, Fault> {
+        let (y, _, _) = self.civil();
+        if !(FIRST_YEAR..=LAST_YEAR).contains(&y) {
+            return Err(Fault::Input(format!("{self} is outside the calendar's years")));
+        }
+        // 1970-01-01 was a Thursday, so 2 and 3 are Saturday and Sunday.
+        let weekend = matches!(self.0.rem_euclid(7), 2 | 3);
+        Ok(!weekend && !HOLIDAYS.contains(&self.to_string().as_str()))
+    }
+
+    pub fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
+impl std::fmt::Display for Date {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (y, m, d) = self.civil();
+        write!(f, "{y:04}-{m:02}-{d:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_date_that_reads_back_as_another() {
+        for text in ["2026-12-28", "2028-02-29", "2032-12-31", "2025-01-01"] {
+            assert_eq!(Date::parse(text).unwrap().to_string(), text);
+        }
+        for text in ["2026-02-30", "2026-13-01", "26-01-01", "2026-1-01"] {
+            assert!(Date::parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_weekend_or_holiday_counted_as_a_session() {
+        let day = |text| Date::parse(text).unwrap().is_trading_day().unwrap();
+        assert!(day("2026-12-24") && day("2026-12-28"));
+        assert!(!day("2026-12-25") && !day("2026-12-26") && !day("2026-12-27"));
+        assert!(day("2032-12-31"));
+        assert!(Date::parse("2033-01-03").unwrap().is_trading_day().is_err());
+    }
+}

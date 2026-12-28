@@ -13,9 +13,9 @@ sends an order.
 ## Use
 
 Needs [rustup](https://rustup.rs) and `make`. The first `cargo` command installs the Rust version named in
-`rust-toolchain.toml`. Every step takes `DAYS_FOLDER DAY...`, prints one JSON line per day and a last line, done or
-failed, and exits 1 if a day differs or can't be read. The features and later steps need
-`NE_CRUCIBLE_LIQUIDITY_FLOOR_USD`, the dollar volume a liquid name must trade in a day.
+`rust-toolchain.toml`. Each comparing step takes `DAYS_FOLDER DAY...`, prints one JSON line per day and a last
+line, done or failed, and exits 1 if a day differs or can't be read. `features`, `members`, `session`, `chain` and
+`write-features` need `NE_CRUCIBLE_LIQUIDITY_FLOOR_USD`, the dollar volume a liquid name must trade in a day.
 
 | Step | What it builds and compares |
 | --- | --- |
@@ -24,6 +24,7 @@ failed, and exits 1 if a day differs or can't be read. The features and later st
 | `session` | The session's alphas, eligibility and stance caps, against the recorded session inputs |
 | `compare` | The book from the recorded session inputs, against the recorded book |
 | `chain` | The book from prices through every step above, against the recorded book |
+| `hard-risk` | The day's forced exits, lockouts and drawdown rung from the broker's facts and the session before, against the recorded decision |
 | `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads |
 
 `ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.
@@ -31,7 +32,8 @@ failed, and exits 1 if a day differs or can't be read. The features and later st
 A recorded day is a folder of Crucible's files for one day: `input_panel.parquet`, `input_features.parquet`,
 `input_coverage.json` (the names that left the universe), `input_universe_members.json`, `input_u_arm.yaml`,
 `input_predictions.json`, `input_session_inputs.json`, `input_hard_risk.json`, `input_s_params.yaml`,
-`input_s_arm.yaml` and `result_order_book.json`. Recorded days hold positions and signals, so they live with the
+`input_s_arm.yaml`, `result_order_book.json` and, for the hard-risk step, `input_previous_hard_risk.json` (the
+newest decision before the day; none on the first session). Recorded days hold positions and signals, so they live with the
 operator, never here.
 
 The features step reads the company inputs, and the institutional accumulation, from the recorded features file,

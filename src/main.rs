@@ -1,4 +1,4 @@
-//! `ne-crucible compare|features|members|session|chain DAYS_FOLDER DAY...` or `write-features DAY_FOLDER OUT_FILE`: builds each recorded day's book, features,
+//! `ne-crucible compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY...` or `write-features DAY_FOLDER OUT_FILE`: builds each recorded day's book, features,
 //! universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
 //! line per day and exits with 1 if a day differs or can't be read.
 
@@ -10,7 +10,7 @@ use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
 const USAGE: &str =
-    "usage: compare|features|members|session|chain DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE";
+    "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 
@@ -193,6 +193,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         "members" => compare_members,
         "session" => compare_session,
         "chain" => compare_chain,
+        "hard-risk" => compare_hard_risk,
         _ => return Err(USAGE.into()),
     };
     if days.is_empty() {
@@ -213,6 +214,20 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         0 => Ok(()),
         n => Err(format!("{n} of {} days differ or were not built", days.len()).into()),
     }
+}
+
+/// Decides one recorded day's hard risk again from its broker facts and the state carried from the session
+/// before, and returns whether the decision matches the recorded one.
+fn compare_hard_risk(folder: &Path) -> Result<bool, Box<dyn Error>> {
+    let start = Instant::now();
+    let off = recorded::compare_hard_risk(folder)?;
+    let ms = start.elapsed().as_millis();
+    if off.is_empty() {
+        info!(day = %folder.display(), ms, "same");
+    } else {
+        warn!(day = %folder.display(), ms, differences = off.join("; "), "different");
+    }
+    Ok(off.is_empty())
 }
 
 /// One JSON line per event, each with the run it belongs to.
