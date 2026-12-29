@@ -7,6 +7,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
+    ops::Bound,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -90,8 +91,8 @@ fn done(archive: &Archive, recipe: &Recipe) -> Result<BTreeMap<Date, Came>, Faul
     Ok(all)
 }
 
-/// Does each of these published days that isn't done yet, the oldest first, and gives all that are done. `features` writes a
-/// day's features to a file. If a trading day is missing between them, its successors can't be scored, and that is a fault.
+/// Does each of these published days that isn't done yet, the oldest first, and gives all that are done. The first day that
+/// the recipe has scored ends the past, which came from elsewhere. `features` writes a day's features to a file. If a trading day is missing between them, its successors can't be scored, and that is a fault.
 pub fn catch_up(
     published: &BTreeSet<Date>,
     archive: &Archive,
@@ -100,13 +101,10 @@ pub fn catch_up(
 ) -> Result<BTreeMap<Date, Came>, Fault> {
     let _alone = alone(&archive.folder)?;
     let mut all = done(archive, recipe)?;
-    if published.is_empty() {
-        return Err(Fault::Input("nothing is published".into()));
-    }
-    for day in published {
-        if all.contains_key(day) {
-            continue;
-        }
+    let past = archive.scored(recipe)?.first().copied();
+    let past = past.ok_or_else(|| Fault::Input("the archive has no scores to go on from".into()))?;
+    let days = published.range((Bound::Excluded(past), Bound::Unbounded));
+    for day in days.filter(|day| !all.contains_key(day)).collect::<Vec<_>>() {
         let start = Instant::now();
         // From a run that was cut short. The day may have been published again since.
         for file in archive.files_of(recipe, *day) {
@@ -133,6 +131,9 @@ pub fn catch_up(
         fs::create_dir_all(archive.folder.join("days")).map_err(|fault| unusable(&fault))?;
         model::save(&done_of(archive, *day), &serde_json::to_vec(&done)?)?;
         all.insert(*day, came);
+    }
+    if all.is_empty() {
+        return Err(Fault::Input("nothing is published after the archive's past".into()));
     }
     Ok(all)
 }
@@ -202,13 +203,15 @@ mod tests {
         };
         let catch_up = |of: &[usize]| catch_up(&days(of), &archive, &first, features);
         let listed = || learn::files(&files.0.join("days"), ".json").unwrap();
-        assert!(catch_up(&[]).is_err());
+        assert!(catch_up(&[1]).is_err());
+        archive.score(&first, day(0)).unwrap();
+        assert!(catch_up(&[0]).is_err());
 
         // Day 3 isn't published yet, so day 4 can't be scored.
-        let missing = catch_up(&[1, 2, 4]).unwrap_err().to_string();
+        let missing = catch_up(&[0, 1, 2, 4]).unwrap_err().to_string();
         assert!(missing.contains("lacks a file"));
         assert_eq!(listed(), days(&[1, 2]));
-        let all = catch_up(&[1, 2, 3, 4]).unwrap();
+        let all = catch_up(&[0, 1, 2, 3, 4]).unwrap();
         assert_eq!(listed(), days(&[1, 2, 3, 4]));
         assert_eq!(*made.borrow(), [1, 2, 4, 3, 4]);
         let stocks: Vec<usize> = all.values().map(|came| came.stocks).collect();
@@ -222,6 +225,7 @@ mod tests {
 
         // What only seems done, and what another recipe did.
         let other = recipe(&[("other", FORMULA)]);
+        archive.score(&other, day(0)).unwrap();
         assert!(super::catch_up(&days(&[1, 2, 3, 4]), &archive, &other, features).is_err());
         fs::copy(done_of(&archive, day(2)), done_of(&archive, day(1))).unwrap();
         assert!(catch_up(&[1, 2, 3, 4]).is_err());
@@ -236,6 +240,7 @@ mod tests {
             files.features(at, &[1, 2, 3], |n| n as f64);
             Ok(())
         };
+        archive.score(&recipe, day(0)).unwrap();
         let done = catch_up(&days(&[1, 2, 3]), &archive, &recipe, features).unwrap();
         let theirs = files.0.join("theirs");
         fs::create_dir(&theirs).unwrap();

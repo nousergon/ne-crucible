@@ -168,6 +168,11 @@ impl Archive {
         })
     }
 
+    /// The days that this recipe has scored.
+    pub fn scored(&self, recipe: &Recipe) -> Result<BTreeSet<Date>, Fault> {
+        files(&self.folder.join("scores").join(&recipe.name), ".json")
+    }
+
     /// Where the day's features are, and its scores by this recipe and by those it learns from.
     pub(crate) fn files_of(&self, recipe: &Recipe, day: Date) -> Vec<PathBuf> {
         let mut recipes = Vec::new();
