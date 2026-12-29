@@ -192,6 +192,8 @@ struct Written {
     schema_version: String,
     trading_day: String,
     predicted_alpha: Named,
+    /// Null if the model gives none. Serde lets an `Option` be left out unless it is told how to read it.
+    #[serde(deserialize_with = "Option::deserialize")]
     predicted_alpha_std: Option<Named>,
     /// The recipe that they are from.
     recipe: String,
@@ -271,10 +273,23 @@ mod tests {
         };
         let with = |alpha: &str, more: &str| {
             format!(
-                r#"{{"schema_version":"{SCHEMA}","trading_day":"2026-03-02","predicted_alpha":{alpha},"recipe":"one"{more}}}"#
+                r#"{{"schema_version":"{SCHEMA}","trading_day":"2026-03-02","predicted_alpha":{alpha},"predicted_alpha_std":null,"recipe":"one"{more}}}"#
             )
         };
-        assert!(read(&with(r#"{"A":1.0,"B":2.0}"#, "")).is_ok());
+        let right = with(r#"{"A":1.0,"B":2.0}"#, "");
+        assert!(read(&right).is_ok());
+        // Each of the fields has to be there.
+        for field in [
+            "schema_version",
+            "trading_day",
+            "predicted_alpha",
+            "predicted_alpha_std",
+            "recipe",
+        ] {
+            let mut less: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&right).unwrap();
+            assert!(less.remove(field).is_some());
+            assert!(read(&serde_json::to_string(&less).unwrap()).is_err(), "{field}");
+        }
         for (alpha, more) in [
             (r#"{"A":1.0,"A":2.0}"#, ""),
             (r#"{"A":1.0," ":2.0}"#, ""),
