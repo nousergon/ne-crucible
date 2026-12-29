@@ -163,7 +163,7 @@ pub struct Scores {
 }
 
 impl Scores {
-    fn check(&self) -> Result<(), Fault> {
+    pub(crate) fn check(&self) -> Result<(), Fault> {
         if self.alpha.is_empty()
             || self.alpha.keys().any(|name| name.trim().is_empty())
             || self.alpha.values().any(|a| !a.is_finite())
