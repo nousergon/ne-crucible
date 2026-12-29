@@ -2,7 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{Fault, features::Bar, orders::ByName, portfolio::Stock, session::Session};
+use crate::{
+    Fault,
+    features::Bar,
+    orders::{ByName, is_price},
+    portfolio::Stock,
+    session::Session,
+};
 
 /// The covariance looks at so many days.
 const DAYS: usize = 260;
@@ -96,7 +102,7 @@ pub fn lineup(of: &Known) -> Result<Lineup, Fault> {
 fn returns(bars: &[Bar], day: &str, names: &[String]) -> Vec<Vec<f64>> {
     let mut prices: BTreeMap<&str, BTreeMap<&str, f64>> = BTreeMap::new();
     let mut days = BTreeSet::new();
-    for bar in bars.iter().filter(|bar| bar.day.as_str() <= day && !bar.close.is_nan()) {
+    for bar in bars.iter().filter(|bar| bar.day.as_str() <= day && is_price(bar.close)) {
         days.insert(bar.day.as_str());
         prices.entry(&bar.ticker).or_default().insert(&bar.day, bar.close);
     }
@@ -155,7 +161,7 @@ mod tests {
             bars: &[
                 bar("2026-03-04", "A", 1.0),
                 bar("2026-03-05", "B", 1.0),
-                bar("2026-03-05", "A", f64::NAN),
+                bar("2026-03-05", "A", 0.0),
                 bar("2026-03-06", "A", 2.0),
                 bar("2026-03-07", "A", 9.0),
             ],

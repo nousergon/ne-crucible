@@ -9,6 +9,8 @@ use crate::Fault;
 /// Only what the construction reads. A setting that this code can't honour is refused, never ignored.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Settings {
+    /// The most money that the book uses.
+    pub book_notional_usd: f64,
     pub risk_aversion: f64,
     pub cash_sleeve_pct: f64,
     pub min_position_pct: f64,
@@ -36,12 +38,11 @@ pub struct Settings {
 }
 
 /// Keys of the settings file that the book's construction doesn't read, and why that is safe.
-const READ_ELSEWHERE: [(&str, &str); 12] = [
+const READ_ELSEWHERE: [(&str, &str); 11] = [
     (
         "alpha_uncertainty_min_cv",
         "read only when alpha_uncertainty_penalty is above 0, which is refused",
     ),
-    ("book_notional_usd", "the sizing step reads it"),
     ("drawdown_circuit_breaker_at", "the hard-risk step reads it"),
     ("drawdown_forced_exits_at_half", "the hard-risk step reads it"),
     ("drawdown_forced_exits_at_quarter", "the hard-risk step reads it"),
@@ -113,6 +114,10 @@ pub fn settings(yaml: &str) -> Result<Settings, Fault> {
         (
             settings.aim_adjustment_rate > 0.0 && settings.aim_adjustment_rate <= 1.0,
             "aim_adjustment_rate",
+        ),
+        (
+            settings.book_notional_usd.is_finite() && settings.book_notional_usd > 0.0,
+            "book_notional_usd",
         ),
         (settings.risk_aversion > 0.0, "risk_aversion"),
         (settings.sigma_horizon_days > 0.0, "sigma_horizon_days"),

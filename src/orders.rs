@@ -209,6 +209,16 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     if session > of.max_session + ROUNDING {
         return Err(Refused::OverALimit("all orders together".into()));
     }
+    // A sale that is cut at the largest order leaves less room for the buys than the weights say.
+    let worth = |name: &String, shares: u64| shares as f64 * price(&of.prices, name).unwrap_or(0.0);
+    let stays: f64 = of.held.keys().map(|name| worth(name, held(name))).sum();
+    let mut room = of.money - stays + orders.iter().map(|sale| worth(&sale.name, sale.shares)).sum::<f64>();
+    for buy in &mut buys {
+        let price = worth(&buy.name, 1);
+        buy.shares = buy.shares.min((room.max(0.0) / price + ROUNDING).floor() as u64);
+        room -= buy.shares as f64 * price;
+    }
+    buys.retain(|buy| buy.shares > 0);
     orders.append(&mut buys);
     Ok(Plan { orders, at_once })
 }

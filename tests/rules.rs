@@ -17,6 +17,7 @@ fn base_settings(more: &str) -> Settings {
     let yaml = format!(
         "portfolio:
   risk_aversion: 2.0
+  book_notional_usd: 1000000.0
   cash_sleeve_pct: {SLEEVE}
   min_position_pct: 0.012
   max_position_pct: 0.30

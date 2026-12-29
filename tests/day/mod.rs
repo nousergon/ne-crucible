@@ -18,6 +18,7 @@ use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterPr
 pub const DAY: &str = "2026-12-31";
 
 const SETTINGS: &str = "portfolio:
+  book_notional_usd: 1000000.0
   risk_aversion: 2.0
   cash_sleeve_pct: 0.40
   min_position_pct: 0.02
