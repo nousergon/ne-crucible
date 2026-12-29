@@ -563,6 +563,66 @@ pub fn compare_features(
     out
 }
 
+/// How many of the recorded values of a company input are also near the ones built here.
+pub struct Near {
+    name: &'static str,
+    near: usize,
+    recorded: usize,
+    only_here: usize,
+}
+
+/// Two values this near rank a stock the same or next to it.
+const NEAR: f64 = 0.02;
+/// The engine refuses company figures that cover fewer of the names.
+const ENOUGH: f64 = 0.9;
+
+impl Near {
+    pub fn enough(&self) -> bool {
+        self.recorded > 0 && self.near as f64 >= ENOUGH * self.recorded as f64
+    }
+}
+
+impl std::fmt::Display for Near {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            name,
+            near,
+            recorded,
+            only_here,
+        } = self;
+        write!(f, "{name} {near} of {recorded}, {only_here} only here")
+    }
+}
+
+/// Each company input that comes from filings.
+pub fn compare_companies(
+    built: &BTreeMap<String, BTreeMap<&'static str, f64>>,
+    recorded: &BTreeMap<String, BTreeMap<String, f64>>,
+) -> Vec<Near> {
+    let names: BTreeSet<&'static str> = built.values().flat_map(|of| of.keys().copied()).collect();
+    let near = |name| {
+        let mut row = Near {
+            name,
+            near: 0,
+            recorded: 0,
+            only_here: 0,
+        };
+        for (ticker, theirs) in recorded {
+            let theirs = theirs.get(name).copied().unwrap_or(f64::NAN);
+            let ours = built
+                .get(ticker)
+                .and_then(|of| of.get(name))
+                .copied()
+                .unwrap_or(f64::NAN);
+            row.recorded += usize::from(!theirs.is_nan());
+            row.only_here += usize::from(theirs.is_nan() && !ours.is_nan());
+            row.near += usize::from((ours - theirs).abs() <= NEAR * theirs.abs().max(NEAR));
+        }
+        row
+    };
+    names.into_iter().map(near).collect()
+}
+
 /// A recorded day's universe cut: the recipe it ran and the names it kept, best first.
 pub fn read_members(folder: &Path) -> Result<(crate::rankings::Cut, Vec<String>), Fault> {
     #[derive(Deserialize)]
@@ -685,4 +745,23 @@ pub fn compare_hard_risk(folder: &Path) -> Result<Vec<String>, Fault> {
         .filter(|(same, _)| !same)
         .map(|(_, name)| name.to_string())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_company_figure_that_only_one_side_has_counts_as_near() {
+        let one = |name: &str, value| (name.to_owned(), BTreeMap::from([("roe_ratio".to_owned(), value)]));
+        let recorded = BTreeMap::from([one("AAA", 0.2), one("BBB", 0.2), one("CCC", f64::NAN), one("DDD", 0.2)]);
+        let ours = |name: &str, value| (name.to_owned(), BTreeMap::from([("roe_ratio", value)]));
+        let built = BTreeMap::from([ours("AAA", 0.201), ours("BBB", f64::NAN), ours("CCC", 0.2)]);
+        let rows = compare_companies(&built, &recorded);
+        assert_eq!(rows[0].to_string(), "roe_ratio 1 of 3, 1 only here");
+        assert!(!rows[0].enough());
+        // Nothing recorded, so nothing was compared.
+        assert!(!compare_companies(&built, &BTreeMap::new())[0].enough());
+        assert!(compare_companies(&BTreeMap::from([ours("AAA", 0.2)]), &BTreeMap::from([one("AAA", 0.2)]))[0].enough());
+    }
 }

@@ -167,6 +167,15 @@ impl Date {
         };
         Some(Self(Self::from_civil(year, month, 1).0 - 1))
     }
+
+    /// The last trading day before this one.
+    pub fn trading_day_before(self) -> Result<Self, Fault> {
+        let mut day = Self(self.0 - 1);
+        while !day.is_trading_day()? {
+            day.0 -= 1;
+        }
+        Ok(day)
+    }
 }
 
 impl std::fmt::Display for Date {

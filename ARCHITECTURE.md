@@ -10,7 +10,8 @@ One row per module. A new module adds its row.
 | `src/rankings.rs` | The universe cut: which names the book may hold, ranked from the features |
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
 | `src/model.rs` | The two files shared with the Python model: the features it reads and the scores it writes back |
-| `src/collected.rs` | Selecting a day's publication and reading its listed price history from a local copy of ne-data's store |
+| `src/collected.rs` | Reading a day from a local copy of ne-data's store: its publication, listed price history and company figures |
+| `src/company.rs` | A company's figures on a day, from the numbers in its own filings |
 | `src/features.rs` | The day's feature table, built from prices and company records exactly as Crucible builds it |
 | `src/funds.rs` | Counting, from the 13F reports, the funds that raised and cut their holding of each CUSIP |
 | `src/solve.rs` | The one call to the optimizer: the best weights inside the limits |
@@ -30,5 +31,5 @@ One row per module. A new module adds its row.
 | `src/stops.rs` | Which stops at the broker to cancel and to place |
 | `src/recorded.rs` | Reading a recorded day of Crucible, sharing the Parquet price-row mapping, and comparing a book built here with its recorded one |
 
-The next collected-input change will wire `collected::newest` and `collected::bars` into the feature builder once
-company inputs from ne-data are available. The recorded-day commands still use recorded inputs.
+The next collected-input change will wire `collected::newest`, `collected::bars` and `collected::companies` into the
+feature builder. `companies` compares its figures with the recorded ones until then. The recorded-day commands still use recorded inputs.

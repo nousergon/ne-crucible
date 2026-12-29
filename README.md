@@ -35,6 +35,7 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 | `compare` | The book from the recorded session inputs, against the recorded book |
 | `chain` | The book from prices through every step above, against the recorded book |
 | `hard-risk` | The day's forced exits, lockouts and drawdown rung from the broker's facts and the session before, against the recorded decision |
+| `companies STORE DAYS_FOLDER DAY...` | The company figures from ne-data's filings and prices of the trading day before, against the recorded ones. Here the same means that nine of ten recorded values are within 2%, for each figure; the recorded ones lack some filings. `differences` always has the counts, and `companies` how many were built |
 | `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads |
 | `account` | Reads the account at Interactive Brokers once and logs how much of it came. It never sends an order |
 

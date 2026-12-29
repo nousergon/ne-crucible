@@ -2,14 +2,16 @@
 //! universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
 //! line per day and exits with 0 if every day is the same, 1 if at least one day differs and every day was built,
 //! or 2 if at least one day was not built or the arguments are wrong. `ne-crucible account` reads the account at the
-//! broker once.
+//! broker once. `ne-crucible companies STORE DAYS_FOLDER DAY...` compares the company figures built from ne-data's
+//! files with the recorded ones.
 
 use std::{error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
 
 use ne_crucible::{
     PRODUCT,
     broker::ib::{Holding, Reader},
-    features, model,
+    calendar::Date,
+    collected, features, model,
     portfolio::Day,
     rankings, recorded,
     risk::Risk,
@@ -19,7 +21,8 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | account";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | companies STORE DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | account";
+const COMPANIES: &str = "companies";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// Where the broker's gateway listens, the number of this program there, and the account. Operator configuration.
@@ -106,6 +109,9 @@ enum Extra {
         stances: bool,
     },
     HardRisk,
+    Companies {
+        companies: usize,
+    },
 }
 
 /// Writes the one result line of a step, so every step logs the same fields.
@@ -133,6 +139,7 @@ fn result(step: &str, folder: &Path, same: bool, differences: &str, ms: u128, ex
         Extra::Members { members, recorded } => emit!(members, recorded,),
         Extra::Session { names, stances } => emit!(names, stances,),
         Extra::HardRisk => emit!(),
+        Extra::Companies { companies } => emit!(companies,),
     }
 }
 
@@ -204,6 +211,28 @@ fn compare_features(folder: &Path) -> Result<bool, Box<dyn Error>> {
             features: rows.len(),
             inputs,
         },
+    );
+    Ok(same)
+}
+
+/// Builds the company inputs of one recorded day from ne-data's files of the trading day before, and returns whether
+/// nearly all are near the recorded ones. They can't all be the same: the recorded ones lack some filings.
+fn compare_companies(store: &Path, folder: &Path) -> Result<bool, Box<dyn Error>> {
+    let start = Instant::now();
+    let day = recorded::read_features(folder)?;
+    let before = Date::parse(&day.day)?.trading_day_before()?.to_string();
+    let built = collected::companies(store, &collected::newest(store, &before)?)?;
+    let rows = recorded::compare_companies(&built, &day.recorded);
+    let same = !rows.is_empty() && rows.iter().all(recorded::Near::enough);
+    let differences = rows.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+    let ms = start.elapsed().as_millis();
+    result(
+        COMPANIES,
+        folder,
+        same,
+        &differences,
+        ms,
+        Extra::Companies { companies: built.len() },
     );
     Ok(same)
 }
@@ -353,6 +382,9 @@ enum Outcome {
     },
 }
 
+/// Builds one recorded day and says whether it came out the same.
+type Check<'a> = dyn Fn(&Path) -> Result<bool, Box<dyn Error>> + 'a;
+
 /// The program. It gets what it needs from its caller, so a test can call it.
 fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
     if let [command, folder, out] = args
@@ -365,17 +397,25 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
         read_account()?;
         return Ok(Outcome::Same);
     }
-    let [command, folder, days @ ..] = args else {
+    // Where ne-data keeps its files.
+    let (store, args) = match args {
+        [command, store, rest @ ..] if command == COMPANIES => (Some(store), [&args[..1], rest].concat()),
+        _ => (None, args.to_vec()),
+    };
+    let [command, folder, days @ ..] = args.as_slice() else {
         return Err(USAGE.into());
     };
-    let check = match command.as_str() {
-        "compare" => compare,
-        "features" => compare_features,
-        "members" => compare_members,
-        "session" => compare_session,
-        "chain" => compare_chain,
-        "hard-risk" => compare_hard_risk,
-        _ => return Err(USAGE.into()),
+    let check: Box<Check> = match (command.as_str(), store) {
+        (COMPANIES, Some(store)) => Box::new(move |folder| compare_companies(Path::new(store), folder)),
+        (command, _) => Box::new(match command {
+            "compare" => compare,
+            "features" => compare_features,
+            "members" => compare_members,
+            "session" => compare_session,
+            "chain" => compare_chain,
+            "hard-risk" => compare_hard_risk,
+            _ => return Err(USAGE.into()),
+        }),
     };
     if days.is_empty() {
         return Err(USAGE.into());
