@@ -15,6 +15,7 @@ pub mod opening;
 pub mod orders;
 pub mod portfolio;
 pub mod rankings;
+pub mod recipe;
 pub mod recorded;
 pub mod risk;
 pub mod session;

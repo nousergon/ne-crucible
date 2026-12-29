@@ -4,8 +4,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::Fault;
 
-/// The exchange's full-day closures from 2025 to 2032. A date outside those years is refused, never guessed.
-const HOLIDAYS: [&str; 80] = [
+/// The exchange's full-day closures from 2024 to 2032. A date outside those years is refused, never guessed.
+const HOLIDAYS: [&str; 90] = [
+    "2024-01-01",
+    "2024-01-15",
+    "2024-02-19",
+    "2024-03-29",
+    "2024-05-27",
+    "2024-06-19",
+    "2024-07-04",
+    "2024-09-02",
+    "2024-11-28",
+    "2024-12-25",
     "2025-01-01",
     "2025-01-09",
     "2025-01-20",
@@ -87,7 +97,7 @@ const HOLIDAYS: [&str; 80] = [
     "2032-11-25",
     "2032-12-24",
 ];
-const FIRST_YEAR: i64 = 2025;
+const FIRST_YEAR: i64 = 2024;
 const LAST_YEAR: i64 = 2032;
 
 /// A calendar date, as days since 1970-01-01.
@@ -160,6 +170,19 @@ impl Date {
         Ok(!weekend && !HOLIDAYS.contains(&self.to_string().as_str()))
     }
 
+    /// The number of trading days since the calendar begins, with this one.
+    pub fn sessions(self) -> Result<usize, Fault> {
+        // A day before the calendar begins is refused, and doesn't count as none.
+        self.is_trading_day()?;
+        let mut count = 0;
+        let mut day = Self::from_civil(FIRST_YEAR, 1, 1);
+        while day <= self {
+            count += usize::from(day.is_trading_day()?);
+            day = day.next();
+        }
+        Ok(count)
+    }
+
     /// In days, as Parquet counts them.
     pub fn since_1970(self) -> Result<i32, Fault> {
         i32::try_from(self.0).map_err(|_| Fault::Input("the date is too far away".into()))
@@ -206,6 +229,22 @@ impl std::fmt::Display for Date {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_holiday_counts_as_a_session_or_a_session_is_missing() {
+        // The exchange had 252 sessions in 2024 and 250 in 2025.
+        for (day, sessions) in [
+            ("2024-01-01", 0),
+            ("2024-01-02", 1),
+            ("2024-12-31", 252),
+            ("2025-12-31", 502),
+        ] {
+            assert_eq!(Date::parse(day).unwrap().sessions().unwrap(), sessions, "{day}");
+        }
+        for unknown in ["2023-12-29", "2033-01-03"] {
+            assert!(Date::parse(unknown).unwrap().sessions().is_err(), "{unknown}");
+        }
+    }
 
     #[test]
     fn a_date_that_reads_back_as_another() {
