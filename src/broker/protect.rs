@@ -366,6 +366,7 @@ mod tests {
             },
             shares: 10,
             stop: Some(80.0),
+            sized: 100.0,
         })?;
         assert!(protected(&mut broker).is_err());
         assert_eq!(broker.ending.len(), 1, "only one was asked to end");
