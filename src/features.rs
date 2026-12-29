@@ -43,7 +43,7 @@ pub struct Bar {
 pub struct Company {
     pub sector: Option<String>,
     /// The other inputs read as they are, by the names in `company::ALL`.
-    pub values: BTreeMap<String, f64>,
+    pub values: BTreeMap<&'static str, f64>,
     pub funds: Funds,
 }
 

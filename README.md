@@ -36,6 +36,7 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 | `chain` | The book from prices through every step above, against the recorded book |
 | `hard-risk` | The day's forced exits, lockouts and drawdown rung from the broker's facts and the session before, against the recorded decision |
 | `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads |
+| `write-features STORE DAY OUT_FILE` | The same for the stocks that are in an index on the day, from a copy of ne-data's store and nothing else |
 | `account` | Reads the account at Interactive Brokers once and logs how much of it came. It never sends an order |
 
 `ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.

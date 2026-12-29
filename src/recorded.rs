@@ -455,7 +455,7 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
             ticker.clone(),
             Company {
                 sector: (!sector.is_empty()).then_some(sector),
-                values: company::ALL.iter().map(|n| ((*n).to_owned(), pick(n))).collect(),
+                values: company::ALL.iter().map(|n| (*n, pick(n))).collect(),
                 // The recorded file carries the accumulation, not the fund counts behind it.
                 funds: Funds::Accumulation(pick(ACCUMULATION)),
             },
