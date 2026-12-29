@@ -4,6 +4,7 @@
 pub mod broker;
 pub mod calendar;
 pub mod features;
+pub mod funds;
 pub mod hard_risk;
 pub mod model;
 pub mod orders;

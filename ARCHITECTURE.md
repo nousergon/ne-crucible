@@ -11,6 +11,7 @@ One row per module. A new module adds its row.
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
 | `src/model.rs` | The two files shared with the Python model: the features it reads and the scores it writes back |
 | `src/features.rs` | The day's feature table, built from prices and company records exactly as Crucible builds it |
+| `src/funds.rs` | Counting, from the 13F reports, the funds that raised and cut their holding of each CUSIP |
 | `src/solve.rs` | The one call to the optimizer: the best weights inside the limits |
 | `src/hard_risk.rs` | The hard-risk rules: loss floor, drawdown ladder and re-entry lockout, from the broker's facts |
 | `src/calendar.rs` | NYSE trading days, from a fixed table of holidays |
@@ -22,6 +23,6 @@ One row per module. A new module adds its row.
 | `src/trading_day.rs` | The orders of a day, minute by minute, and the money that buys may spend |
 | `src/broker/mod.rs` | What a trading day needs of a broker, and the key that tells our orders apart |
 | `src/broker/pretend.rs` | A broker that is only pretended, for tests and for days on which nothing may be sent |
-| `src/broker/protect.rs` | Taking the stops off a holding before it is sold, and putting back what is left |
+| `src/broker/summary.rs` | What each of the day's orders became, and what waiting for a good moment cost or saved |
 | `src/stops.rs` | Which stops at the broker to cancel and to place |
 | `src/recorded.rs` | Reading a recorded day of Crucible, and comparing a book built here with its recorded one |

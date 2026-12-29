@@ -20,8 +20,6 @@ pub struct Pretend {
     pub slow: BTreeSet<String>,
     /// Orders for these names are refused.
     pub refused: BTreeSet<String>,
-    /// Stops for these names stay open when they are cancelled.
-    pub stuck: BTreeSet<String>,
     /// While it is set, nothing answers.
     pub down: bool,
     orders: Vec<Known>,
@@ -199,13 +197,9 @@ impl Broker for Pretend {
 
     fn cancel(&mut self, key: &Key) -> Result<(), Fault> {
         self.up()?;
-        let text = key.text();
-        let stuck = matches!(key.kind, Kind::Stop(_)) && self.stuck.contains(&key.name);
-        let known = self.orders.iter_mut().find(|known| known.key == text);
-        let known = known.ok_or_else(|| Fault::Input(format!("{text} is unknown")))?;
-        if !stuck {
-            known.open = false;
-        }
+        let key = key.text();
+        let known = self.orders.iter_mut().find(|known| known.key == key);
+        known.ok_or_else(|| Fault::Input(format!("{key} is unknown")))?.open = false;
         Ok(())
     }
 }
