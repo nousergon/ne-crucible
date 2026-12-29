@@ -42,7 +42,7 @@ pub struct Bar {
 #[derive(Clone, Debug, Default)]
 pub struct Company {
     pub sector: Option<String>,
-    /// The other inputs read as they are, by the names in `company::ALL`.
+    /// The other inputs read as they are, by the names in `company::names`.
     pub values: BTreeMap<String, f64>,
     pub funds: Funds,
 }
@@ -534,7 +534,7 @@ pub fn build(
     );
 
     let company = |t: &str| companies.get(t);
-    for name in company::ALL {
+    for name in company::names() {
         let values = traded
             .iter()
             .map(|t| company(t).and_then(|c| c.values.get(name).copied()).unwrap_or(NAN))

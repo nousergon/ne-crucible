@@ -493,7 +493,7 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
             ticker.clone(),
             Company {
                 sector: (!sector.is_empty()).then_some(sector),
-                values: company::ALL.iter().map(|n| ((*n).to_owned(), pick(n))).collect(),
+                values: company::names().map(|n| (n.to_owned(), pick(n))).collect(),
                 // The recorded file carries the accumulation, not the fund counts behind it.
                 funds: Funds::Accumulation(pick(ACCUMULATION)),
             },
@@ -521,7 +521,7 @@ const ACCUMULATION: &str = "institutional_accumulation_raw";
 /// The columns a replay of recorded days reads as inputs. They come back unchanged, so they prove nothing and
 /// are not compared.
 pub fn replay_inputs() -> Vec<&'static str> {
-    company::ALL.iter().copied().chain([ACCUMULATION]).collect()
+    company::names().chain([ACCUMULATION]).collect()
 }
 
 pub fn compare_features(

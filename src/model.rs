@@ -68,7 +68,7 @@ const BACK: [&str; 10] = [
 
 /// All columns after `trading_day` and `ticker`, in order.
 pub fn columns() -> impl Iterator<Item = &'static str> {
-    FRONT.into_iter().chain(company::ALL).chain(BACK)
+    FRONT.into_iter().chain(company::names()).chain(BACK)
 }
 
 /// The one text column.

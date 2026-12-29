@@ -18,21 +18,10 @@ pub const INVESTMENT_GROWTH: &str = "capex_growth_5y_ratio";
 pub const PAYOUT: &str = "payout_ratio";
 pub const SECTOR_AGE: &str = "sector_earliest_snapshot_backfill_raw";
 
-/// They are passed through as they are, in this order.
-pub const ALL: [&str; 12] = [
-    SECTOR_AGE,
-    RETURN_ON_EQUITY,
-    DEBT_TO_EQUITY,
-    GROSS_MARGIN,
-    CURRENT_RATIO,
-    PRICE_TO_EARNINGS,
-    PRICE_TO_BOOK,
-    FREE_CASH_YIELD,
-    REVENUE_GROWTH,
-    EARNINGS_GROWTH,
-    INVESTMENT_GROWTH,
-    PAYOUT,
-];
+/// All of them, in the order of the feature table. They are passed through as they are.
+pub fn names() -> impl Iterator<Item = &'static str> {
+    std::iter::once(SECTOR_AGE).chain(FIGURES.map(|(name, _)| name))
+}
 
 /// One number of a 10-K or 10-Q.
 #[derive(Clone, Debug)]
@@ -85,6 +74,11 @@ const INVESTED: &[&str] = &[
     "PaymentsToAcquirePropertyPlantAndEquipment",
     "PaymentsToAcquireProductiveAssets",
 ];
+const DIVIDENDS: &[&str] = &[
+    "PaymentsOfDividendsCommonStock",
+    "PaymentsOfDividends",
+    "PaymentsOfOrdinaryDividends",
+];
 const PER_SHARE: &[&str] = &[
     "EarningsPerShareDiluted",
     "EarningsPerShareBasicAndDiluted",
@@ -99,22 +93,39 @@ const CURRENT_ASSETS: &[&str] = &["AssetsCurrent"];
 const CURRENT_LIABILITIES: &[&str] = &["LiabilitiesCurrent"];
 const SHARES: &[&str] = &["dei:EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding"];
 const AVERAGE_SHARES: &[&str] = &["WeightedAverageNumberOfDilutedSharesOutstanding"];
+const ALL_DEBT: &[&str] = &["DebtLongtermAndShorttermCombinedAmount"];
+/// Also the part that is due within a year, but no short-term debt.
+const LONG_DEBT: &[&str] = &["LongTermDebt"];
+/// Long-term debt without that part, and that part.
+const LONG_DEBT_LATER: &[&str] = &["LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations"];
+const LONG_DEBT_SOON: &[&str] = &["LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent"];
+/// All that is due within a year: that part and short-term debt.
+const DEBT_SOON: &[&str] = &["DebtCurrent"];
+/// Commercial paper is a part of short-term debt, and mostly all of it for those who name only that.
+const SHORT_DEBT: &[&str] = &["ShortTermBorrowings", "CommercialPaper"];
 /// Every balance sheet has it.
 const ASSETS: &[&str] = &["Assets"];
 
-const READ: [&[&str]; 13] = [
+const READ: [&[&str]; 20] = [
     INCOME,
     REVENUE,
     GROSS_PROFIT,
     COST,
     FROM_OPERATIONS,
     INVESTED,
+    DIVIDENDS,
     PER_SHARE,
     EQUITY,
     CURRENT_ASSETS,
     CURRENT_LIABILITIES,
     SHARES,
     AVERAGE_SHARES,
+    ALL_DEBT,
+    LONG_DEBT,
+    LONG_DEBT_LATER,
+    LONG_DEBT_SOON,
+    DEBT_SOON,
+    SHORT_DEBT,
     ASSETS,
 ];
 
@@ -221,6 +232,41 @@ impl Known<'_> {
         whole.map(|((_, end), said)| (end, said)).collect()
     }
 
+    /// The dividends of the twelve months until the balance sheet. A company that paid none doesn't say so. So they are 0 if
+    /// its cash flow statements of these months are there and no report names any that could be of them.
+    fn dividends(&self) -> Option<f64> {
+        let day = self.day?;
+        let none = || {
+            self.year(FROM_OPERATIONS)?;
+            let mut named = self.spans(DIVIDENDS, "USD").into_keys();
+            let near = |end: Date| day.days_since(end) < YEAR[YEAR.len() - 1];
+            (!named.any(|(_, end)| near(end))).then_some(0.0)
+        };
+        self.year(DIVIDENDS).or_else(none)
+    }
+
+    /// All that it borrowed, without counting anything twice. What isn't named counts as none, because a company that has
+    /// no short-term debt or none due within a year doesn't say so. Only long-term debt must be named.
+    fn debt(&self) -> Option<f64> {
+        let of = |names| self.balance(names);
+        if let Some(all) = of(ALL_DEBT) {
+            return Some(all);
+        }
+        let (later, due) = (of(LONG_DEBT_LATER), of(DEBT_SOON));
+        if let (Some(later), Some(due)) = (later, due) {
+            return Some(later + due);
+        }
+        let soon = of(LONG_DEBT_SOON);
+        let long = of(LONG_DEBT).or_else(|| Some(later? + soon.unwrap_or(0.0)))?;
+        let short = match (of(SHORT_DEBT), due) {
+            (Some(short), _) => short,
+            // Some of what is due may be long-term debt, and that is counted already.
+            (None, Some(due)) => Some(due - soon?).filter(|short| *short >= 0.0)?,
+            (None, None) => 0.0,
+        };
+        Some(long + short)
+    }
+
     /// By how much the newest whole year is above the one so many years before, for each year between.
     fn growth(&self, names: &[&str], unit: &str, between: i32, splits: &[Split]) -> Option<f64> {
         let (newest, _) = self.years(names, unit).pop_last()?;
@@ -303,10 +349,13 @@ fn over(value: f64, of: f64) -> Option<f64> {
 
 type Figure = fn(&Known<'_>) -> Option<f64>;
 
-/// How each input that comes from filings is computed.
-const FIGURES: [(&str, Figure); 9] = [
+/// How each input that comes from filings is computed, in the order of the feature table.
+const FIGURES: [(&str, Figure); 11] = [
     (RETURN_ON_EQUITY, |of| {
         Some(over(of.year(INCOME)?, of.balance(EQUITY)?)?.clamp(-1.0, 1.0))
+    }),
+    (DEBT_TO_EQUITY, |of| {
+        Some((over(of.debt()?, of.balance(EQUITY)?)? / 2.0).clamp(-3.0, 3.0))
     }),
     (GROSS_MARGIN, |of| {
         Some(over(of.gross_profit()?, of.year(REVENUE)?)?.clamp(0.0, 1.0))
@@ -326,6 +375,9 @@ const FIGURES: [(&str, Figure); 9] = [
     (REVENUE_GROWTH, |of| of.growth(REVENUE, "USD", 3, &[])),
     (EARNINGS_GROWTH, |of| of.growth(PER_SHARE, "USD/shares", 3, of.splits)),
     (INVESTMENT_GROWTH, |of| of.growth(INVESTED, "USD", 5, &[])),
+    (PAYOUT, |of| {
+        Some(over(of.dividends()?, of.year(INCOME)?)?.clamp(0.0, 2.0))
+    }),
 ];
 
 /// The company inputs of a stock on a day that `FIGURES` has. What can't be computed is NaN. A fact counts from the day of its filing on, unless
@@ -415,6 +467,7 @@ mod tests {
             ("CostOfRevenue", 60.0),
             (FROM_OPERATIONS[0], 30.0),
             (CAPEX, 10.0),
+            (DIVIDENDS[0], 4.0),
         ]
         .into_iter()
         .flat_map(|(concept, value)| months(concept, value))
@@ -422,6 +475,7 @@ mod tests {
         facts.extend([
             at("Assets", 1000.0),
             at("StockholdersEquity", 100.0),
+            at("LongTermDebt", 50.0),
             at("AssetsCurrent", 90.0),
             at("LiabilitiesCurrent", 60.0),
             count(SHARES[0], None, "2026-09-30", 100.0),
@@ -451,6 +505,7 @@ mod tests {
     fn a_figure_that_is_never_computed_or_wrong() {
         let expected = [
             (RETURN_ON_EQUITY, 0.2),
+            (DEBT_TO_EQUITY, 0.25),
             (GROSS_MARGIN, 0.4),
             (CURRENT_RATIO, 0.5),
             (PRICE_TO_EARNINGS, 50.0 / 30.0),
@@ -459,12 +514,12 @@ mod tests {
             (REVENUE_GROWTH, 2.0_f64.powf(1.0 / 3.0) - 1.0),
             (EARNINGS_GROWTH, 2.0_f64.powf(1.0 / 3.0) - 1.0),
             (INVESTMENT_GROWTH, 2.0_f64.powf(1.0 / 5.0) - 1.0),
+            (PAYOUT, 0.2),
         ];
         let figures = figures(&whole(), date(ON), 10.0, &[]);
         assert_eq!(figures.len(), expected.len());
         for (name, value) in expected {
             assert!((figures[name] - value).abs() < 1e-12, "{name} {}", figures[name]);
-            assert!(ALL.contains(&name), "no feature reads {name}");
         }
     }
 
@@ -657,6 +712,71 @@ mod tests {
     }
 
     #[test]
+    fn dividends_that_nobody_knows_look_like_none() {
+        let without = |ends: &[&str]| {
+            let mut facts = whole();
+            facts.retain(|fact| plain(&fact.concept) != DIVIDENDS[0] || !ends.iter().any(|end| fact.end == date(end)));
+            facts
+        };
+        let all = ["2025-09-30", "2025-12-31", "2026-09-30"];
+        assert_eq!(figure(&without(&all), PAYOUT), 0.0);
+        // One of the three sums isn't there, or two.
+        for i in 0..3 {
+            assert!(figure(&without(&all[i..=i]), PAYOUT).is_nan(), "{i}");
+        }
+        for some in [&all[..2], &all[1..]] {
+            assert!(figure(&without(some), PAYOUT).is_nan(), "{some:?}");
+        }
+        // Those of last October count. Those of years ago don't.
+        for (start, end, none) in [("2025-07-01", "2025-10-01", false), ("2024-01-01", "2024-12-31", true)] {
+            let mut facts = without(&all);
+            facts.push(over(DIVIDENDS[1], start, end, 1.0));
+            assert_eq!(figure(&facts, PAYOUT) == 0.0, none, "{end}");
+        }
+        // Without its cash flow statement nobody knows.
+        let mut facts = without(&all);
+        facts.retain(|fact| plain(&fact.concept) != FROM_OPERATIONS[0]);
+        assert!(figure(&facts, PAYOUT).is_nan());
+    }
+
+    #[test]
+    fn a_debt_that_counts_twice_or_not() {
+        let debt = |parts: &[(&str, f64)]| {
+            let mut facts = without(LONG_DEBT[0]);
+            facts.extend(parts.iter().map(|(name, value)| at(name, *value)));
+            figure(&facts, DEBT_TO_EQUITY) * 200.0
+        };
+        let (long, later, soon) = (LONG_DEBT[0], LONG_DEBT_LATER[0], LONG_DEBT_SOON[0]);
+        let (due, short, paper) = (DEBT_SOON[0], SHORT_DEBT[0], SHORT_DEBT[1]);
+        for (parts, owed) in [
+            (&[(ALL_DEBT[0], 115.0), (later, 1.0), (due, 1.0)][..], 115.0),
+            (&[(later, 100.0), (due, 15.0), (soon, 10.0), (short, 5.0)], 115.0),
+            (&[(later, 100.0), (soon, 10.0), (short, 5.0), (paper, 3.0)], 115.0),
+            (&[(later, 100.0), (soon, 10.0), (paper, 5.0)], 115.0),
+            (&[(later, 100.0), (soon, 10.0)], 110.0),
+            (&[(later, 100.0)], 100.0),
+            (&[(long, 110.0), (later, 100.0), (due, 15.0)], 115.0),
+            (&[(long, 110.0), (later, 100.0), (soon, 10.0), (short, 5.0)], 115.0),
+            (&[(long, 110.0), (short, 5.0), (due, 15.0)], 115.0),
+            (&[(long, 110.0), (soon, 10.0), (due, 15.0)], 115.0),
+            (&[(long, 110.0)], 110.0),
+        ] {
+            assert!((debt(parts) - owed).abs() < 1e-9, "{parts:?}");
+        }
+        for parts in [
+            // Nothing, or only short-term debt: that isn't the same as none.
+            &[][..],
+            &[(short, 5.0)],
+            &[(due, 15.0)],
+            // Nobody says how much of what is due is in the long-term debt, or it can't be.
+            &[(long, 110.0), (due, 15.0)],
+            &[(long, 110.0), (soon, 20.0), (due, 15.0)],
+        ] {
+            assert!(debt(parts).is_nan(), "{parts:?}");
+        }
+    }
+
+    #[test]
     fn a_ratio_to_nothing_or_less_that_looks_like_a_number() {
         let of = |concept: &str, value: f64| {
             let mut facts = whole();
@@ -665,7 +785,7 @@ mod tests {
             facts
         };
         let less = of("StockholdersEquity", -100.0);
-        assert!(figure(&less, RETURN_ON_EQUITY).is_nan());
+        assert!(figure(&less, RETURN_ON_EQUITY).is_nan() && figure(&less, DEBT_TO_EQUITY).is_nan());
         assert!(figure(&of("Revenues", 0.0), GROSS_MARGIN).is_nan());
         assert!(figure(&of("NetIncomeLoss", 0.0), PRICE_TO_EARNINGS).is_nan());
         assert!(figure(&of("StockholdersEquity", 0.0), PRICE_TO_BOOK).is_nan());
