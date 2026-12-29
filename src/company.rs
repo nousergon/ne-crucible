@@ -232,13 +232,18 @@ impl Known<'_> {
         whole.map(|((_, end), said)| (end, said)).collect()
     }
 
+    /// All that any report says about these since a day, in whatever unit. What isn't among it, no report names.
+    fn named(&self, names: &[&str], since: Date) -> impl Iterator<Item = &Fact> {
+        let of = move |fact: &&Fact| names.contains(&plain(&fact.concept)) && fact.end >= since;
+        self.facts.iter().copied().filter(of)
+    }
+
     /// A company that paid none doesn't say so. So its dividends are 0 if it has the cash flow statements of the twelve months
-    /// and names none that end in them.
+    /// and names none that end in them, in whatever currency.
     fn dividends(&self) -> Option<f64> {
         let none = || {
             let (_, first) = self.months(FROM_OPERATIONS)?;
-            let mut named = self.spans(DIVIDENDS, "USD").into_keys();
-            (!named.any(|(_, end)| end >= first)).then_some(0.0)
+            self.named(DIVIDENDS, first).next().is_none().then_some(0.0)
         };
         self.year(DIVIDENDS).or_else(none)
     }
@@ -704,10 +709,13 @@ mod tests {
             if expected != Some(0.0) {
                 continue;
             }
-            // One paid on the first of the twelve months.
-            let mut some = facts.clone();
-            some.push(over(DIVIDENDS[1], "2025-07-01", "2025-10-01", 1.0));
-            assert!(figure(&some, PAYOUT).is_nan());
+            // One paid on the first of the twelve months, in dollars or not.
+            for unit in ["USD", "EUR"] {
+                let mut some = facts.clone();
+                some.push(over(DIVIDENDS[1], "2025-07-01", "2025-10-01", 1.0));
+                some.last_mut().unwrap().unit = unit.into();
+                assert!(figure(&some, PAYOUT).is_nan());
+            }
             // Without the cash flow statements nobody knows.
             facts.retain(|fact| plain(&fact.concept) != FROM_OPERATIONS[0]);
             assert!(figure(&facts, PAYOUT).is_nan());
