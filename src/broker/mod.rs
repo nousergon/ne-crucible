@@ -1,11 +1,14 @@
 //! What a trading day needs of a broker, and nothing else. Whoever trades through it never sees which broker it is.
 
 pub mod ib;
+pub mod journal;
 pub mod pretend;
 pub mod protect;
 pub mod summary;
 
 use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Fault,
@@ -45,7 +48,8 @@ impl Kind {
 
 /// The name of an order of ours, which the broker keeps with it. The same order always has the same one, so after a
 /// restart it says which orders went already.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Key {
     /// Such as 2026-03-06.
     pub day: String,
@@ -96,19 +100,35 @@ impl Key {
     }
 }
 
+impl TryFrom<String> for Key {
+    type Error = Fault;
+
+    fn try_from(text: String) -> Result<Self, Fault> {
+        Self::read(&text).ok_or_else(|| Fault::Input("this is no key of ours".into()))
+    }
+}
+
+impl From<Key> for String {
+    fn from(key: Key) -> Self {
+        key.text()
+    }
+}
+
 /// An order on its way to the broker. Without `stop` it goes at whatever the market pays.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Ticket {
     pub key: Key,
     pub shares: u64,
     pub stop: Option<f64>,
+    /// The price that its shares were counted with.
+    pub sized: f64,
 }
 
 impl Ticket {
     pub fn check(&self) -> Result<(), Fault> {
         let stop = self.stop.is_some() == self.key.kind.is_stop() && self.stop.is_none_or(is_price);
         let key = Key::read(&self.key.text()).as_ref() == Some(&self.key);
-        if !key || self.shares == 0 || !stop {
+        if !key || self.shares == 0 || !stop || !is_price(self.sized) {
             return Err(Fault::Input("this is no whole order".into()));
         }
         Ok(())

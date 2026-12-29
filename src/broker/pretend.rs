@@ -208,6 +208,7 @@ mod tests {
             },
             shares,
             stop,
+            sized: 100.0,
         }
     }
 
