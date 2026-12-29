@@ -22,7 +22,7 @@ use crate::{
     calendar::Date,
     collected::once,
     company,
-    features::{Company, Features},
+    features::{Company, Features, MOVED},
 };
 
 /// The features file's columns after `trading_day` and `ticker`, in order. `sector_raw` is text; every
@@ -31,7 +31,7 @@ use crate::{
 const FRONT: [&str; 29] = [
     "close_raw",
     "dollar_volume_20d_raw",
-    "return_1d_log_return",
+    MOVED,
     "momentum_20d_log_return",
     "return_60d_log_return",
     "mom_12_1_log_return",
@@ -163,7 +163,7 @@ pub struct Scores {
 }
 
 impl Scores {
-    fn check(&self) -> Result<(), Fault> {
+    pub(crate) fn check(&self) -> Result<(), Fault> {
         if self.alpha.is_empty()
             || self.alpha.keys().any(|name| name.trim().is_empty())
             || self.alpha.values().any(|a| !a.is_finite())

@@ -784,6 +784,7 @@ name = "ne-crucible"
 version = "0.0.0"
 dependencies = [
  "arrow",
+ "bytes",
  "clarabel",
  "ibapi",
  "parquet",

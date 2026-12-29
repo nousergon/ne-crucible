@@ -11,7 +11,10 @@ use arrow::{
     compute::cast,
     datatypes::{DataType, Float64Type},
 };
-use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
+use parquet::{
+    arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder},
+    file::reader::ChunkReader,
+};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
@@ -139,8 +142,23 @@ fn json<T: DeserializeOwned>(file: &Path) -> Result<T, Fault> {
 pub(crate) type Cells = (Vec<String>, Vec<f64>);
 
 pub(crate) fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fault> {
-    let wrong = |what: &str| Fault::Input(format!("{} has no unambiguous usable {what}", file.display()));
-    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(file)?)?;
+    // Days, times and yes or no are read as numbers too.
+    let right = |kind: &DataType| kind.is_numeric() || kind.is_temporal() || *kind == DataType::Boolean;
+    rows_of(File::open(file)?, texts, numbers, right).map_err(|fault| match fault {
+        Fault::Input(what) => Fault::Input(format!("{} {what}", file.display())),
+        fault => fault,
+    })
+}
+
+/// The same for a table that needs no file. The numbers must be of a kind that is `right`.
+pub(crate) fn rows_of<T: ChunkReader + 'static>(
+    table: T,
+    texts: &[&str],
+    numbers: &[&str],
+    right: impl Fn(&DataType) -> bool,
+) -> Result<Vec<Cells>, Fault> {
+    let wrong = |what: &str| Fault::Input(format!("has no unambiguous usable {what}"));
+    let reader = ParquetRecordBatchReaderBuilder::try_new(table)?;
     let wanted = texts.iter().chain(numbers).copied();
     for name in wanted.clone() {
         if reader
@@ -154,10 +172,9 @@ pub(crate) fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<
             return Err(wrong(name));
         }
     }
-    // A cast would turn a text that is no number into a gap. Days and yes or no are read as numbers too.
+    // A cast would turn a text that is no number into a gap.
     for name in numbers {
-        let kind = reader.schema().field_with_name(name)?.data_type().clone();
-        if !(kind.is_numeric() || kind.is_temporal() || kind == DataType::Boolean) {
+        if !right(reader.schema().field_with_name(name)?.data_type()) {
             return Err(wrong(name));
         }
     }

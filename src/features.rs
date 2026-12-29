@@ -27,6 +27,9 @@ const EPS: f64 = 1e-8;
 /// Fewer funds moving than this is noise: the accumulation is 0.
 const MOVING_FUNDS: f64 = 3.0;
 
+/// How each stock moved in a session, in logarithms, with splits and dividends taken out.
+pub const MOVED: &str = "return_1d_log_return";
+
 /// One row of the daily price panel.
 #[derive(Clone, Debug)]
 pub struct Bar {
@@ -378,13 +381,13 @@ fn price_series(bars: &[&Bar]) -> Series {
             .map(|(a, b)| a - b)
             .collect(),
     );
-    columns.insert("return_1d_log_return", r);
+    columns.insert(MOVED, r);
     Series { columns }
 }
 
 /// Beta to the market over the last rows before each row, and what is left of the return without it.
 fn residual(series: &mut Series, market: &[f64]) {
-    let r = &series.columns["return_1d_log_return"];
+    let r = &series.columns[MOVED];
     let product: Vec<f64> = r.iter().zip(market).map(|(a, b)| a * b).collect();
     let square: Vec<f64> = market.iter().map(|m| m * m).collect();
     let (mr, mm) = (rolling(r, BETA, mean), rolling(market, BETA, mean));
@@ -455,7 +458,7 @@ pub fn build(
     // The market: the plain mean of every name's return that day.
     let mut sums: BTreeMap<&str, (f64, usize)> = BTreeMap::new();
     for (ticker, rows) in &by_name {
-        for (bar, r) in rows.iter().zip(&series[ticker].columns["return_1d_log_return"]) {
+        for (bar, r) in rows.iter().zip(&series[ticker].columns[MOVED]) {
             let sum = sums.entry(&bar.day).or_insert((0.0, 0));
             if !r.is_nan() {
                 sum.0 += r;
