@@ -271,7 +271,7 @@ impl Spans {
         self.0.keys().map(|(_, end)| *end).max()
     }
 
-    /// The newest year, or the four quarters after which nothing newer came. The later quarters of a year are often
+    /// The year or the four quarters after which nothing newer came. The later quarters of a year are often
     /// only in sums since its start.
     fn four_quarters(&self) -> Option<f64> {
         let mut quarters: BTreeMap<Date, f64> = BTreeMap::new();
@@ -292,19 +292,16 @@ impl Spans {
                 quarters.entry(*next_end).or_insert(next - value);
             }
         }
-        let quarter = quarters.last_key_value().map(|(end, _)| *end);
-        if let Some((end, year)) = years.last_key_value()
-            && Some(*end) >= quarter
-        {
+        let newest = self.last()?;
+        if let Some(year) = years.get(&newest) {
             return Some(*year);
         }
         let last: Vec<(&Date, &f64)> = quarters.iter().rev().take(4).collect();
-        let [(newest, _), _, _, (oldest, _)] = last.as_slice() else {
+        let [(end, _), _, _, (oldest, _)] = last.as_slice() else {
             return None;
         };
-        FOUR_QUARTERS
-            .contains(&newest.days_since(**oldest))
-            .then(|| last.iter().map(|(_, value)| **value).sum())
+        let in_a_row = **end == newest && FOUR_QUARTERS.contains(&newest.days_since(**oldest));
+        in_a_row.then(|| last.iter().map(|(_, value)| **value).sum())
     }
 
     /// The last whole year, with what this year has so far in place of the same months of last year. For companies
@@ -353,6 +350,8 @@ pub fn figures(facts: &[Fact], on: Date, close: f64, splits: &[Split]) -> BTreeM
     let equity = known.balance(EQUITY);
     let worth = close * known.shares(splits);
     let free_cash = known.year(FROM_OPERATIONS) - known.year(INVESTED);
+    // A share of nothing isn't a number, and must not look like a very large one.
+    let share = |value: f64, of: f64| if of == 0.0 { NAN } else { value / of };
     let over = |value: f64, of: f64| if of > 0.0 { value / of } else { NAN };
     BTreeMap::from([
         ("roe_ratio", over(income, equity).clamp(-1.0, 1.0)),
@@ -365,9 +364,9 @@ pub fn figures(facts: &[Fact], on: Date, close: f64, splits: &[Split]) -> BTreeM
             "current_ratio_div3_ratio",
             (over(known.balance(CURRENT_ASSETS), known.balance(CURRENT_LIABILITIES)) / 3.0).clamp(0.0, 3.0),
         ),
-        ("pe_div30_ratio", (worth / income / 30.0).clamp(-3.0, 3.0)),
-        ("pb_div5_ratio", (worth / equity / 5.0).clamp(-3.0, 3.0)),
-        ("fcf_yield_ratio", (free_cash / worth).clamp(-0.5, 0.5)),
+        ("pe_div30_ratio", (share(worth, income) / 30.0).clamp(-3.0, 3.0)),
+        ("pb_div5_ratio", (share(worth, equity) / 5.0).clamp(-3.0, 3.0)),
+        ("fcf_yield_ratio", share(free_cash, worth).clamp(-0.5, 0.5)),
         ("revenue_growth_3y_ratio", known.growth(REVENUE, "USD", 3, &[])),
         ("eps_growth_3y_ratio", known.growth(PER_SHARE, "USD/shares", 3, splits)),
         ("capex_growth_5y_ratio", known.growth(INVESTED, "USD", 5, &[])),
@@ -406,6 +405,14 @@ mod tests {
         Fact {
             start: None,
             ..over(concept, "2026-07-01", "2026-09-30", value)
+        }
+    }
+
+    fn shares(count: f64) -> Fact {
+        Fact {
+            concept: SHARES[0].into(),
+            unit: "shares".into(),
+            ..at("", count)
         }
     }
 
@@ -469,6 +476,13 @@ mod tests {
             over("NetIncomeLoss", "2026-08-30", "2026-11-21", 25.0),
         ];
         assert_eq!(known(&facts).year(INCOME), 105.0);
+        // Its first quarter has 16 weeks.
+        let long = [
+            over("NetIncomeLoss", "2025-08-31", "2026-08-29", 100.0),
+            over("NetIncomeLoss", "2025-08-31", "2025-12-20", 20.0),
+            over("NetIncomeLoss", "2026-08-30", "2026-12-19", 25.0),
+        ];
+        assert_eq!(known(&long).year(INCOME), 105.0);
         assert!(known(&facts[1..]).year(INCOME).is_nan());
     }
 
@@ -521,11 +535,7 @@ mod tests {
     #[test]
     fn a_split_that_changes_what_a_company_is_worth_or_how_it_grows() {
         let mut facts = quarters("NetIncomeLoss", 5.0);
-        facts.push(Fact {
-            concept: SHARES[0].into(),
-            unit: "shares".into(),
-            ..at("", 30.0)
-        });
+        facts.push(shares(30.0));
         for (start, end, earned) in [("2022-01-01", "2022-12-31", 8.0), ("2025-01-01", "2025-12-31", 8.0)] {
             facts.push(Fact {
                 unit: "USD/shares".into(),
@@ -560,6 +570,16 @@ mod tests {
         ] {
             assert!(figure(&facts, name).is_nan(), "{name}");
         }
+        let mut nothing = quarters("NetIncomeLoss", 0.0);
+        nothing.extend([at("StockholdersEquity", 0.0), shares(100.0)]);
+        assert!(figure(&nothing, "pe_div30_ratio").is_nan());
+        assert!(figure(&nothing, "pb_div5_ratio").is_nan());
+        let mut worthless = quarters("NetCashProvidedByUsedInOperatingActivities", 5.0);
+        worthless.extend(quarters("PaymentsToAcquirePropertyPlantAndEquipment", 1.0));
+        worthless.push(shares(100.0));
+        assert_eq!(figure(&worthless, "fcf_yield_ratio"), 0.016);
+        worthless.last_mut().unwrap().value = 0.0;
+        assert!(figure(&worthless, "fcf_yield_ratio").is_nan());
     }
 
     #[test]
