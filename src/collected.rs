@@ -1,7 +1,7 @@
 //! Reads a finished day's price panel and index members from a local copy of ne-data's store.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt, fs, io,
     marker::PhantomData,
@@ -19,6 +19,7 @@ use crate::{
     company::{self, Fact, Split},
     features::{self, Bar, Company},
     funds::{self, Paper},
+    orders::is_price,
     recorded,
 };
 
@@ -170,10 +171,10 @@ pub fn bars(published: &Published) -> Result<Vec<Bar>, Fault> {
 
 /// A symbol's membership in one index as published by ne-data.
 #[derive(Debug)]
-pub struct Member {
-    pub symbol: String,
-    pub index: String,
-    pub sector: Option<String>,
+struct Member {
+    symbol: String,
+    index: String,
+    sector: Option<String>,
 }
 
 // Struct variants accept JSON objects, not positional arrays.
@@ -194,7 +195,7 @@ enum MemberRow {
 }
 
 /// Reads the published index list in symbol and index order.
-pub fn members(published: &Published) -> Result<Vec<Member>, Fault> {
+fn members(published: &Published) -> Result<Vec<Member>, Fault> {
     let path = published
         .members
         .as_ref()
@@ -207,9 +208,11 @@ pub fn members(published: &Published) -> Result<Vec<Member>, Fault> {
     }
     let mut members = Vec::with_capacity(rows.len());
     for MemberRow::Object { symbol, index, sector } in rows {
-        if symbol.trim().is_empty() || index.trim().is_empty() {
+        let blank = |text: &String| text.trim().is_empty();
+        if blank(&symbol) || blank(&index) {
             return Err(Fault::Input("collected members: invalid row identity".into()));
         }
+        let sector = sector.filter(|sector| !blank(sector));
         members.push(Member { symbol, index, sector });
     }
     members.sort_unstable_by(|a, b| (&a.symbol, &a.index).cmp(&(&b.symbol, &b.index)));
@@ -222,24 +225,21 @@ pub fn members(published: &Published) -> Result<Vec<Member>, Fault> {
     Ok(members)
 }
 
-/// One company per symbol. All of its memberships must agree on the sector, including when it is unknown.
-pub fn companies(members: &[Member]) -> Result<BTreeMap<String, Company>, Fault> {
-    let mut companies = BTreeMap::<_, Company>::new();
+/// Each member once, with its sector. One that two lists name differently isn't known.
+fn companies(members: &[Member]) -> BTreeMap<String, Company> {
+    let mut sectors: BTreeMap<&String, BTreeSet<&String>> = BTreeMap::new();
     for member in members {
-        match companies.entry(member.symbol.clone()) {
-            Entry::Vacant(entry) => {
-                entry.insert(Company {
-                    sector: member.sector.clone(),
-                    ..Company::default()
-                });
-            }
-            Entry::Occupied(entry) if entry.get().sector != member.sector => {
-                return Err(Fault::Input("collected companies: conflicting sectors".into()));
-            }
-            Entry::Occupied(_) => (),
-        }
+        sectors.entry(&member.symbol).or_default().extend(&member.sector);
     }
-    Ok(companies)
+    let company = |(symbol, sectors): (&String, BTreeSet<&String>)| {
+        let sector = sectors.first().filter(|_| sectors.len() == 1);
+        let company = Company {
+            sector: sector.map(|sector| (*sector).clone()),
+            ..Company::default()
+        };
+        (symbol.clone(), company)
+    };
+    sectors.into_iter().map(company).collect()
 }
 
 /// The rows of a file: first the texts that may not be blank, then those that may be empty. That and the numbers are looked
@@ -420,7 +420,7 @@ fn facts(store: &Path, file: &str) -> Result<Vec<Fact>, Fault> {
 
 /// The company inputs at the end of the published day of each stock in `bars`. A stock without filings isn't there.
 /// `bars` are those of index members: ne-data's register has each of them, but not the funds and other symbols on the list.
-pub fn figures(
+fn figures(
     store: &Path,
     published: &Published,
     bars: &[Bar],
@@ -445,13 +445,16 @@ pub fn figures(
         // The adjustments have the newest ticker on all days, as the prices do.
         let splits = splits.get(&bar.ticker).map_or(&[][..], Vec::as_slice);
         let figures = company::figures(&facts, on, bar.close, splits);
-        all.insert(bar.ticker.clone(), figures);
+        // Nothing was filed by that day, or nothing that says anything.
+        if figures.values().any(|figure| !figure.is_nan()) {
+            all.insert(bar.ticker.clone(), figures);
+        }
     }
     Ok(all)
 }
 
 /// How many funds raised and cut their holding of each stock over the newest quarter for which all reports are due.
-pub fn funds(store: &Path, published: &Published) -> Result<BTreeMap<String, features::Funds>, Fault> {
+fn funds(store: &Path, published: &Published) -> Result<BTreeMap<String, features::Funds>, Fault> {
     #[derive(Deserialize)]
     struct Collected {
         #[serde(deserialize_with = "once")]
@@ -572,6 +575,45 @@ fn unreadable(what: &'static str) -> impl FnOnce(Fault) -> Fault {
         };
         Fault::Input(format!("collected {what} read: {kind}"))
     }
+}
+
+/// What the features of a published day are built from.
+pub struct Day {
+    pub bars: Vec<Bar>,
+    pub companies: BTreeMap<String, Company>,
+}
+
+/// The stocks that are in an index on the day, each with its past. The store has the prices of others too, and the
+/// features compare each stock with all of them, so any other would change them all. A stock lacks only what isn't
+/// known of itself. If most stocks lack the same, it is a fault.
+pub fn day(store: &Path, day: &str) -> Result<Day, Fault> {
+    let published = newest(store, day)?;
+    let mut companies = companies(&members(&published)?);
+    let mut bars = bars(&published)?;
+    bars.retain(|bar| companies.contains_key(&bar.ticker));
+    let (mut figures, mut funds) = (figures(store, &published, &bars)?, funds(store, &published)?);
+    for (ticker, company) in &mut companies {
+        company.values = figures.remove(ticker).unwrap_or_default();
+        company.funds = funds.remove(ticker).unwrap_or_default();
+    }
+    let priced = bars.iter().filter(|bar| bar.day == day && is_price(bar.close));
+    let priced: Vec<&Company> = priced.filter_map(|bar| companies.get(&bar.ticker)).collect();
+    let count = |there: fn(&Company) -> bool| (priced.iter().filter(|of| there(of)).count(), priced.len());
+    let held = |of: &Company| matches!(of.funds, features::Funds::Counts { increasing, .. } if !increasing.is_nan());
+    let known = [
+        ("price", (priced.len(), companies.len())),
+        ("sector", count(|of| of.sector.is_some())),
+        ("filing", count(|of| !of.values.is_empty())),
+        ("holder", count(held)),
+    ];
+    if let Some((what, _)) = known.iter().find(|(_, (there, all))| there * 2 < *all) {
+        return Err(Fault::Input(format!("collected day: most stocks have no {what}")));
+    }
+    for company in companies.values_mut() {
+        // The sectors are those of the day itself.
+        company.values.insert(company::SECTOR_AGE, 0.0);
+    }
+    Ok(Day { bars, companies })
 }
 
 #[cfg(test)]
@@ -831,7 +873,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(NAME, "index-a"), (NAME, "index-b"), (UNLISTED, "index-a")]
         );
-        let companies = companies(&members).unwrap();
+        let companies = companies(&members);
         assert_eq!(companies.len(), 2);
         assert_eq!(companies[NAME].sector.as_deref(), Some("Industrials"));
         assert_eq!(companies[UNLISTED].sector, None);
@@ -906,24 +948,6 @@ mod tests {
             members(&published).unwrap_err().to_string(),
             "collected members: repeated symbol in one index"
         );
-    }
-
-    #[test]
-    fn conflicting_sector_reports_cannot_assign_an_arbitrary_sector() {
-        let store = Store::new();
-        for other in [Some("Materials"), None] {
-            let published = store.member_file(
-                &json!({"members": [
-                    {"symbol": NAME, "index": "index-a", "sector": "Industrials", "ids": []},
-                    {"symbol": NAME, "index": "index-b", "sector": other, "ids": []}
-                ]})
-                .to_string(),
-            );
-            assert_eq!(
-                companies(&members(&published).unwrap()).unwrap_err().to_string(),
-                "collected companies: conflicting sectors"
-            );
-        }
     }
 
     #[test]
@@ -1201,7 +1225,7 @@ mod tests {
     fn held() -> Store {
         let store = reported();
         store.securities(json!([
-            {"tickers": {"2026-01-01": NAME}, "companies": {},
+            {"tickers": {"2026-01-01": NAME}, "companies": {"2026-01-01": 7},
                 "identifiers": {"CUSIP 1": "2025-01-01", "SEDOL 1": "2025-01-01", "CUSIP 2": "2025-10-01"}},
             {"tickers": {"2020-01-01": NAME}, "companies": {}, "identifiers": {"CUSIP 3": "2020-01-01"}},
         ]));
@@ -1353,5 +1377,107 @@ mod tests {
         assert!(of(&store).is_err(), "two stocks have one number");
         store.securities(json!([]));
         assert!(of(&store).is_err(), "no stock has a number");
+    }
+
+    #[test]
+    fn a_stock_in_no_index_or_with_something_unknown_changes_the_day_for_the_others() {
+        let store = held();
+        store.table(
+            vec![Some(DAY); 3],
+            vec![Some("BARE"), Some(NAME), Some("FUND")],
+            vec![Some(true); 3],
+            4.0,
+            None,
+        );
+        store.securities(json!([
+            {"tickers": {"2026-01-01": NAME}, "companies": {"2026-01-01": 7},
+                "identifiers": {"CUSIP 1": "2025-01-01", "CUSIP 2": "2025-10-01"}},
+            {"tickers": {"2026-01-01": "BARE"}, "companies": {}},
+        ]));
+        let of = |rows: &[Value]| {
+            fs::write(store.0.join(MEMBERS), json!({"members": rows}).to_string()).unwrap();
+            store.record(
+                "00000001",
+                json!({"day": DAY, "adjustments": ADJUSTMENTS, "prices": PRICES, "members": MEMBERS}),
+            );
+            day(&store.0, DAY)
+        };
+        for (lists, sector) in [
+            (vec![json!("Industrials"), json!(null), json!(" ")], Some("Industrials")),
+            (vec![json!("Industrials"); 2], Some("Industrials")),
+            (
+                vec![json!("Industrials"), json!("Materials"), json!("Industrials")],
+                None,
+            ),
+            (vec![json!(null)], None),
+            (vec![json!("")], None),
+        ] {
+            let rows = lists.iter().enumerate();
+            let mut rows: Vec<_> = rows
+                .map(|(i, sector)| json!({"symbol": NAME, "index": format!("index-{i}"), "sector": sector}))
+                .collect();
+            // One without a company, and one without a price.
+            for name in ["BARE", "GONE"] {
+                rows.push(json!({"symbol": name, "index": "index-0", "sector": "Utilities"}));
+            }
+            let Day { bars, companies: all } = of(&rows).unwrap();
+            // Nor does a fund that is in no index.
+            assert_eq!(
+                bars.iter().map(|bar| bar.ticker.as_str()).collect::<Vec<_>>(),
+                ["BARE", NAME]
+            );
+            assert_eq!(all[NAME].sector.as_deref(), sector);
+            assert_eq!(all[NAME].values["roe_ratio"], 0.5);
+            assert!(matches!(all[NAME].funds, features::Funds::Counts { increasing, .. } if increasing == 1.0));
+            assert_eq!(
+                [all.len(), all["BARE"].values.len(), all["GONE"].values.len()],
+                [3, 1, 1]
+            );
+        }
+    }
+
+    #[test]
+    fn a_day_on_which_the_store_lacks_most_of_something_passes_for_a_day_of_unknowns() {
+        let store = held();
+        // Company 8 has only filed since.
+        let mut later = REPORTS;
+        later.iter_mut().for_each(|(words, _)| words[4] = "2026-02-12");
+        store.reports(&later);
+        let filings = store.0.join("filings");
+        fs::rename(filings.join("0000000007.parquet"), filings.join("0000000008.parquet")).unwrap();
+        store.reports(&REPORTS);
+        store.record(
+            "00000001",
+            json!({"day": DAY, "adjustments": ADJUSTMENTS, "prices": PRICES, "members": MEMBERS}),
+        );
+        for (priced, sector, company, lacks) in [
+            (1, json!("Utilities"), 7, Some("price")),
+            (3, json!(null), 7, Some("sector")),
+            (3, json!("Utilities"), 8, Some("filing")),
+            (3, json!("Utilities"), 7, Some("holder")),
+            // Half of the stocks with a price have all of it.
+            (2, json!("Utilities"), 8, None),
+        ] {
+            let of = |name: &str| json!({"tickers": {"2026-01-01": name}, "companies": {"2026-01-01": company}});
+            let mut first = of(NAME);
+            first["companies"] = json!({"2026-01-01": 7});
+            first["identifiers"] = json!({"CUSIP 1": "2025-01-01", "CUSIP 2": "2025-10-01"});
+            store.securities(json!([first, of("A"), of("B")]));
+            let names = [NAME, "A", "B"];
+            store.table(
+                vec![Some(DAY); priced],
+                names[..priced].iter().copied().map(Some).collect(),
+                vec![Some(true); priced],
+                4.0,
+                None,
+            );
+            let rows = names.map(|name| json!({"symbol": name, "index": "index-0", "sector": sector}));
+            fs::write(store.0.join(MEMBERS), json!({"members": rows}).to_string()).unwrap();
+            let fault = day(&store.0, DAY).err().map(|fault| fault.to_string());
+            assert_eq!(
+                fault,
+                lacks.map(|what| format!("collected day: most stocks have no {what}"))
+            );
+        }
     }
 }
