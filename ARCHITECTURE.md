@@ -8,11 +8,12 @@ One row per module. A new module adds its row.
 | `src/lib.rs` | The program's name, its error type and the lock that keeps two runs out of one folder |
 | `src/portfolio.rs` | The rules that turn alphas and the book held into the next book |
 | `src/rankings.rs` | The universe cut: which names the book may hold, ranked from the features |
+| `src/ranked.rs` | How well scores ranked returns each day, and the mean and standard error across days. Nothing calls it yet; the monthly choice between models will |
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
 | `src/lineup.rs` | From what is known at the end of a day to the names that its book is made of, for recorded and real days alike |
 | `model/model.py` | Learning from one table and scoring another. It keeps no model. The only Python here |
 | `src/model.rs` | The files that go from one step to the next: a day's features and its scores |
-| `src/better.rs` | A confidence sequence for the mean difference between two models on the same days. Nothing calls it yet. The monthly choice between models will |
+| `src/folds.rs` | Combinatorial purged cross-validation of sessions (López de Prado, *Advances in Financial Machine Learning*, chapters 7 and 12). Nothing calls it yet; the monthly choice between models will |
 | `src/collected.rs` | Reading a day from a local copy of ne-data's store: its publication, listed price history and company figures |
 | `src/company.rs` | The company inputs: their names, and what the filings say about each |
 | `src/features.rs` | The day's feature table, built from prices and company records exactly as Crucible builds it |
