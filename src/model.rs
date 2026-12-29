@@ -1,4 +1,4 @@
-//! The two files shared with the Python model: the features it reads and the scores it writes back.
+//! The files that go from one step to the next: a day's features and its scores.
 
 use std::{
     collections::BTreeMap,
@@ -14,11 +14,13 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterProperties};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{
     Fault,
     calendar::Date,
+    collected::once,
     company,
     features::{Company, Features},
 };
@@ -112,32 +114,37 @@ pub fn write_features(path: &Path, features: &Features, companies: &BTreeMap<Str
         fields.push(Field::new(name, DataType::Float64, true));
         arrays.push(Arc::new(Float64Array::from(values)));
     }
-    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
-        .map_err(|_| Fault::Input("the features table can't be formed".into()))?;
-    // Made in memory, so that only the disk can fail below, and its error says which kind it is.
-    let properties = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
-    let table = || {
+    let made = || {
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?;
+        let properties = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
         let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties))?;
         writer.write(&batch)?;
         writer.into_inner()
     };
-    let table = table().map_err(|_| Fault::Input("the features can't be written as Parquet".into()))?;
-    // Written beside the target first and linked in whole, so a failed write leaves nothing that blocks a retry,
-    // and a file already at the target is still never replaced.
+    save(
+        path,
+        &made().map_err(|_| Fault::Input("the features table can't be formed".into()))?,
+    )
+}
+
+/// Written beside the target first and linked in whole, so a failed write leaves nothing that blocks a retry, and a file
+/// already at the target is never replaced.
+pub fn save(path: &Path, content: &[u8]) -> Result<(), Fault> {
     let mut partial = path.as_os_str().to_owned();
-    partial.push(format!(".partial-{}", std::process::id()));
+    // Whatever an interrupted run left behind has another name.
+    partial.push(format!(".partial-{}", Uuid::new_v4()));
     let partial = std::path::PathBuf::from(partial);
     // Only a partial file this call created is ever removed.
-    let unwritten = |fault: io::Error| Fault::Input(format!("the features can't be written: {:?}", fault.kind()));
+    let unwritten = |fault: io::Error| Fault::Input(format!("a file can't be written: {:?}", fault.kind()));
     let file = File::create_new(&partial).map_err(unwritten)?;
-    let written = put(file, &table)
+    let written = put(file, content)
         .and_then(|()| std::fs::hard_link(&partial, path))
         .map_err(unwritten);
     match (written, std::fs::remove_file(&partial)) {
         (Ok(()), removed) => removed.map_err(unwritten),
         (Err(fault), Ok(())) => Err(fault),
         (Err(fault), Err(left)) => Err(Fault::Input(format!(
-            "{fault}; and a partial file beside them is left behind: {:?}",
+            "{fault}; and a partial file beside it is left behind: {:?}",
             left.kind()
         ))),
     }
@@ -155,42 +162,132 @@ pub struct Scores {
     pub spread: Option<BTreeMap<String, f64>>,
 }
 
+impl Scores {
+    fn check(&self) -> Result<(), Fault> {
+        if self.alpha.is_empty()
+            || self.alpha.keys().any(|name| name.trim().is_empty())
+            || self.alpha.values().any(|a| !a.is_finite())
+        {
+            return Err(Fault::Input(
+                "the scores have no alphas, or one without a name or a number".into(),
+            ));
+        }
+        if let Some(spread) = &self.spread
+            && (!spread.keys().eq(self.alpha.keys()) || spread.values().any(|s| !s.is_finite() || *s < 0.0))
+        {
+            return Err(Fault::Input("the spread doesn't cover exactly the scored names".into()));
+        }
+        Ok(())
+    }
+}
+
+/// The scores' file. Whoever reads it finds more in the ones that the engine this replaces wrote.
+#[derive(Serialize, Deserialize)]
+struct Written {
+    schema_version: String,
+    trading_day: String,
+    predicted_alpha: Named,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    predicted_alpha_std: Option<Named>,
+    /// The recipe that they are from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipe: Option<String>,
+}
+
+/// One number for each stock.
+#[derive(Serialize, Deserialize)]
+struct Named(#[serde(deserialize_with = "once")] BTreeMap<String, f64>);
+
+const SCHEMA: &str = "arm_predictions.v1";
+
+/// Writes the scores for `day` where `read_scores` reads them, and never over others.
+pub fn write_scores(path: &Path, day: &str, scores: Scores, recipe: &str) -> Result<(), Fault> {
+    scores.check()?;
+    let written = Written {
+        schema_version: SCHEMA.into(),
+        trading_day: day.into(),
+        predicted_alpha: Named(scores.alpha),
+        predicted_alpha_std: scores.spread.map(Named),
+        recipe: Some(recipe.into()),
+    };
+    save(path, &serde_json::to_vec(&written)?)
+}
+
 /// Reads the model's scores for `day`. A file for another day, a missing or non-finite alpha, or a spread
 /// that doesn't cover exactly the scored names is refused, never filled in.
 pub fn read_scores(path: &Path, day: &str) -> Result<Scores, Fault> {
-    #[derive(Deserialize)]
-    struct File {
-        schema_version: String,
-        trading_day: String,
-        predicted_alpha: BTreeMap<String, f64>,
-        predicted_alpha_std: Option<BTreeMap<String, f64>>,
+    Ok(read_written(path, day)?.0)
+}
+
+/// The same, but only if they are from this recipe.
+pub fn read_scores_by(recipe: &str, path: &Path, day: &str) -> Result<Scores, Fault> {
+    match read_written(path, day)? {
+        (scores, Some(found)) if found == recipe => Ok(scores),
+        _ => Err(Fault::Input("the scores are from another recipe".into())),
     }
-    let file: File = serde_json::from_slice(&std::fs::read(path)?)?;
-    if file.schema_version != "arm_predictions.v1" {
+}
+
+fn read_written(path: &Path, day: &str) -> Result<(Scores, Option<String>), Fault> {
+    // The library's own words can quote the file.
+    let file: Written =
+        serde_json::from_slice(&std::fs::read(path)?).map_err(|_| Fault::Input("the scores can't be read".into()))?;
+    if file.schema_version != SCHEMA {
         return Err(Fault::Input("the scores are not arm_predictions.v1".into()));
     }
     if file.trading_day != day {
         return Err(Fault::Input("the scores are for another day".into()));
     }
-    if file.predicted_alpha.is_empty() || file.predicted_alpha.values().any(|a| !a.is_finite()) {
-        return Err(Fault::Input(
-            "the scores have no alphas, or one that isn't a number".into(),
-        ));
-    }
-    if let Some(spread) = &file.predicted_alpha_std
-        && (!spread.keys().eq(file.predicted_alpha.keys()) || spread.values().any(|s| !s.is_finite() || *s < 0.0))
-    {
-        return Err(Fault::Input("the spread doesn't cover exactly the scored names".into()));
-    }
-    Ok(Scores {
-        alpha: file.predicted_alpha,
-        spread: file.predicted_alpha_std,
-    })
+    let scores = Scores {
+        alpha: file.predicted_alpha.0,
+        spread: file.predicted_alpha_std.map(|named| named.0),
+    };
+    scores.check()?;
+    Ok((scores, file.recipe))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stock_that_is_scored_twice_has_the_last_of_its_scores() {
+        let file = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let read = |alpha: &str| {
+            let text =
+                format!(r#"{{"schema_version": "{SCHEMA}", "trading_day": "2026-03-02", "predicted_alpha": {alpha}}}"#);
+            std::fs::write(&file, text).unwrap();
+            read_scores(&file, "2026-03-02")
+        };
+        assert!(read(r#"{"A": 1.0, "B": 2.0}"#).is_ok());
+        assert!(read(r#"{"A": 1.0, "A": 2.0}"#).is_err());
+        assert!(read(r#"{"A": 1.0, " ": 2.0}"#).is_err());
+        let fault = read(r#"{"A": "secret"}"#).unwrap_err().to_string();
+        assert!(!fault.contains("secret"), "{fault}");
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn scores_that_nobody_can_use_are_written_or_ones_of_another_recipe_are_read() {
+        let folder = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("scores");
+        let scores = |alpha: f64, spread: &str| Scores {
+            alpha: BTreeMap::from([("A".into(), alpha)]),
+            spread: Some(BTreeMap::from([(spread.into(), 0.5)])),
+        };
+        assert!(write_scores(&file, "2026-03-02", scores(f64::INFINITY, "A"), "one").is_err());
+        assert!(write_scores(&file, "2026-03-02", scores(1.0, "B"), "one").is_err());
+        assert!(!file.exists());
+        write_scores(&file, "2026-03-02", scores(0.1, "A"), "one").unwrap();
+        assert_eq!(read_scores_by("one", &file, "2026-03-02").unwrap(), scores(0.1, "A"));
+        assert!(read_scores_by("another", &file, "2026-03-02").is_err());
+        assert!(read_scores_by("one", &file, "2026-03-03").is_err());
+        // A second time is one time too many, and leaves nothing beside the first.
+        assert!(write_scores(&file, "2026-03-02", scores(0.2, "A"), "one").is_err());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        assert_eq!(read_scores(&file, "2026-03-02").unwrap(), scores(0.1, "A"));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn a_full_disk_passes_for_a_written_file_or_for_any_other_error() -> io::Result<()> {
