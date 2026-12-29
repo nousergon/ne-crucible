@@ -157,6 +157,16 @@ impl Date {
         self.0 - earlier.0
     }
 
+    pub fn days_later(self, days: i64) -> Self {
+        Self(self.0 + days)
+    }
+
+    /// The newest last day of a quarter that is not after this day.
+    pub fn newest_quarter_end(self) -> Self {
+        let (year, month, _) = self.next().civil();
+        Self(Self::from_civil(year, (month - 1) / 3 * 3 + 1, 1).0 - 1)
+    }
+
     /// The last day of the quarter before, or nothing if this is not the last day of a quarter.
     pub fn quarter_end_before(self) -> Option<Self> {
         let (year, month, day) = self.next().civil();
@@ -217,9 +227,16 @@ mod tests {
         for two in ends.windows(2) {
             assert_eq!(two[1].quarter_end_before(), Some(two[0]));
         }
-        for text in ["2026-04-30", "2026-03-30", "2026-04-01"] {
-            assert_eq!(Date::parse(text).unwrap().quarter_end_before(), None, "{text}");
+        for (text, newest) in [
+            ("2026-04-30", "2026-03-31"),
+            ("2026-03-30", "2025-12-31"),
+            ("2026-04-01", "2026-03-31"),
+        ] {
+            let day = Date::parse(text).unwrap();
+            assert_eq!(day.quarter_end_before(), None, "{text}");
+            assert_eq!(day.newest_quarter_end().to_string(), newest);
         }
+        assert!(ends.iter().all(|end| end.newest_quarter_end() == *end));
     }
 
     #[test]

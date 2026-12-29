@@ -6,13 +6,14 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
     Fault,
     calendar::Date,
     company::{self, Fact, Split},
-    features::Bar,
+    features::{self, Bar},
+    funds::{self, Paper},
     recorded,
 };
 
@@ -185,34 +186,36 @@ fn splits(published: &Published) -> Result<BTreeMap<String, Vec<Split>>, Fault> 
     Ok(all)
 }
 
-/// Which company each ticker is a share of, by the SEC's number.
-fn numbers(store: &Path) -> Result<BTreeMap<String, u64>, Fault> {
-    #[derive(Deserialize)]
-    struct Security {
-        /// Each by the day since which it is so.
-        tickers: BTreeMap<String, String>,
-        companies: BTreeMap<String, u64>,
-    }
-    let path = inside(store, &store.join("securities.json"), false)?;
-    let bytes = fs::read(path).map_err(io_fault("collected securities read"))?;
-    let all: Vec<Security> = serde_json::from_slice(&bytes)
-        .map_err(|_| Fault::Input("collected securities decode: serde_json::Error".into()))?;
-    let newest = all.into_iter().filter_map(|of| {
-        let ticker = of.tickers.into_iter().next_back()?;
-        Some((ticker.1, (ticker.0, of.companies.into_values().next_back()?)))
-    });
-    // A ticker can have been another company's before.
-    let mut by_ticker: BTreeMap<String, (String, u64)> = BTreeMap::new();
-    for (ticker, of) in newest {
-        let had = by_ticker.entry(ticker).or_insert_with(|| of.clone());
-        if of.0 > had.0 {
-            *had = of;
+#[derive(Deserialize)]
+struct Security {
+    /// Each by the day since which it is so.
+    tickers: BTreeMap<String, String>,
+    companies: BTreeMap<String, u64>,
+    /// Such as `CUSIP 123456789`, with the day on which it was first seen.
+    identifiers: BTreeMap<String, String>,
+}
+
+/// The stock that has each ticker now.
+fn securities(store: &Path) -> Result<BTreeMap<String, Security>, Fault> {
+    let all: Vec<Security> = json(store, "securities.json", "securities")?;
+    let mut by_ticker: BTreeMap<String, (String, Security)> = BTreeMap::new();
+    for of in all {
+        let Some((since, ticker)) = of.tickers.last_key_value() else {
+            continue;
+        };
+        let (since, ticker) = (since.clone(), ticker.clone());
+        // It can have been another stock's before.
+        if by_ticker.get(&ticker).is_none_or(|(had, _)| since > *had) {
+            by_ticker.insert(ticker, (since, of));
         }
     }
-    Ok(by_ticker
-        .into_iter()
-        .map(|(ticker, (_, number))| (ticker, number))
-        .collect())
+    Ok(by_ticker.into_iter().map(|(ticker, (_, of))| (ticker, of)).collect())
+}
+
+fn json<T: DeserializeOwned>(store: &Path, name: &str, what: &str) -> Result<T, Fault> {
+    let path = inside(store, &store.join(name), false)?;
+    let bytes = fs::read(path).map_err(io_fault("collected file read"))?;
+    serde_json::from_slice(&bytes).map_err(|_| Fault::Input(format!("collected {what} decode: serde_json::Error")))
 }
 
 /// The numbers of a company's reports. Other filings, such as those about an offering, say less checked things.
@@ -254,10 +257,11 @@ fn facts(store: &Path, number: u64) -> Result<Vec<Fact>, Fault> {
 pub fn companies(store: &Path, published: &Published) -> Result<BTreeMap<String, BTreeMap<&'static str, f64>>, Fault> {
     let store = store.canonicalize().map_err(io_fault("collected store resolution"))?;
     let on = date(&published.day)?;
-    let (numbers, splits) = (numbers(&store)?, splits(published)?);
+    let (securities, splits) = (securities(&store)?, splits(published)?);
     let mut all = BTreeMap::new();
     for bar in bars(published)?.into_iter().filter(|bar| bar.day == published.day) {
-        let Some(number) = numbers.get(&bar.ticker) else {
+        let companies = securities.get(&bar.ticker).map(|of| &of.companies);
+        let Some((_, number)) = companies.and_then(BTreeMap::last_key_value) else {
             continue;
         };
         if !store.join(format!("filings/{number:010}.parquet")).exists() {
@@ -270,6 +274,93 @@ pub fn companies(store: &Path, published: &Published) -> Result<BTreeMap<String,
         );
     }
     Ok(all)
+}
+
+/// How many funds raised and cut their holding of each stock over the newest quarter for which all reports are due.
+pub fn funds(store: &Path, published: &Published) -> Result<BTreeMap<String, features::Funds>, Fault> {
+    #[derive(Deserialize)]
+    struct Collected {
+        days: BTreeMap<String, Day>,
+    }
+    #[derive(Deserialize)]
+    struct Day {
+        #[serde(default)]
+        failed: bool,
+    }
+    let store = store.canonicalize().map_err(io_fault("collected store resolution"))?;
+    let on = date(&published.day)?;
+    let collected: Collected = json(&store, "holdings.json", "holdings")?;
+    let mut days = BTreeMap::new();
+    for (day, state) in collected.days {
+        days.insert(date(&day)?, state.failed);
+    }
+    let none = || Fault::Input("collected holdings: not all days of two quarters are there".into());
+    let last = days.range(..=on).next_back().ok_or_else(none)?.0;
+    let quarter = last.days_later(-funds::FILING_DAYS).newest_quarter_end();
+    let before = quarter.quarter_end_before().ok_or_else(none)?;
+    if days
+        .first_key_value()
+        .is_none_or(|(first, _)| *first > before.days_later(1))
+    {
+        return Err(none());
+    }
+
+    let mut stocks = BTreeMap::new();
+    for (ticker, of) in securities(&store)? {
+        let cusips = of.identifiers.into_keys();
+        stocks.extend(cusips.filter_map(|id| Some((id.strip_prefix("CUSIP ")?.to_owned(), ticker.clone()))));
+    }
+    let mut papers = Vec::new();
+    for end in [before, quarter] {
+        for (day, failed) in days.range(end.next()..=end.days_later(funds::FILING_DAYS)) {
+            if *failed {
+                return Err(none());
+            }
+            papers.extend(day_papers(&store, *day, &stocks)?);
+        }
+    }
+    funds::counts(&papers, &quarter.to_string(), &before.to_string())
+}
+
+/// The reports of a day, as far as they are about these stocks, which are named by their CUSIPs.
+fn day_papers(store: &Path, day: Date, stocks: &BTreeMap<String, String>) -> Result<Vec<Paper>, Fault> {
+    let file = inside(store, &store.join(format!("holdings/{day}.parquet")), false)?;
+    let texts = "holders accession amendment period filed cusip kind option";
+    let texts: Vec<&str> = texts.split(' ').collect();
+    let mut seen = BTreeSet::new();
+    let mut papers = Vec::new();
+    for (words, numbers) in recorded::rows(&file, &texts, &["amount", "accepted"]).map_err(unreadable("holdings"))? {
+        let words = <[String; 8]>::try_from(words);
+        let (Ok(words), [amount, accepted]) = (words, numbers.as_slice()) else {
+            return Err(Fault::Input("collected holdings: ten columns".into()));
+        };
+        let [holders, accession, amendment, period, filed, cusip, kind, option] = words;
+        let stock = stocks.get(&cusip);
+        // A report without any of these stocks still replaces an earlier one of the same fund.
+        if !seen.insert(accession.clone()) && stock.is_none() {
+            continue;
+        }
+        if !(amount.is_finite() && accepted.is_finite()) {
+            return Err(Fault::Input(
+                "collected holdings: an amount or a time isn't a number".into(),
+            ));
+        }
+        let said = |text: String| Some(text).filter(|text| !text.is_empty());
+        papers.push(Paper {
+            holders,
+            accession,
+            amendment: said(amendment),
+            period,
+            filed,
+            // Thousandths of a second, which a float holds exactly.
+            accepted: *accepted as i64,
+            stock: stock.cloned().unwrap_or(cusip),
+            kind,
+            option: said(option),
+            amount: *amount,
+        });
+    }
+    Ok(papers)
 }
 
 /// Without the reader's own words, which can hold a path.
@@ -289,7 +380,10 @@ fn unreadable(what: &'static str) -> impl FnOnce(Fault) -> Fault {
 mod tests {
     use super::*;
     use arrow::{
-        array::{ArrayRef, BooleanArray, Float64Array, RecordBatch, StringArray},
+        array::{
+            ArrayRef, BooleanArray, Date32Array, Float64Array, ListBuilder, RecordBatch, StringArray,
+            TimestampMillisecondArray, UInt64Builder,
+        },
         datatypes::{Field, Schema},
     };
     use parquet::arrow::ArrowWriter;
@@ -602,9 +696,9 @@ mod tests {
             ],
         );
         store.securities(json!([
-            {"tickers": {"2025-01-01": "OLD", "2026-01-01": NAME}, "companies": {"2025-01-01": 7}},
-            {"tickers": {"2020-01-01": NAME}, "companies": {"2020-01-01": 8}},
-            {"tickers": {"2026-01-01": "FUND"}, "companies": {}},
+            {"tickers": {"2025-01-01": "OLD", "2026-01-01": NAME}, "companies": {"2025-01-01": 7}, "identifiers": {}},
+            {"tickers": {"2020-01-01": NAME}, "companies": {"2020-01-01": 8}, "identifiers": {}},
+            {"tickers": {"2026-01-01": "FUND"}, "companies": {}, "identifiers": {}},
         ]));
         store
     }
@@ -620,7 +714,7 @@ mod tests {
         // 3 for each of 200 shares, for a company that earns 40.
         assert_eq!(figures["pe_div30_ratio"], 0.5);
         // A company that ne-data has nothing of is absent, not empty.
-        store.securities(json!([{"tickers": {"2026-01-01": NAME}, "companies": {"2026-01-01": 9}}]));
+        store.securities(json!([{"tickers": {"2026-01-01": NAME}, "companies": {"2026-01-01": 9}, "identifiers": {}}]));
         assert!(of(&store).unwrap().is_empty());
     }
 
@@ -632,5 +726,113 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(fault, "collected filings read: ParquetError");
+    }
+
+    /// Holders, report, amendment, quarter, CUSIP and shares.
+    type Reported<'a> = (&'a [u64], &'a str, Option<&'a str>, &'a str, &'a str, f64);
+
+    fn reports(store: &Store, day: &str, rows: &[Reported]) {
+        let days = |text: &str| Date::parse(text).unwrap().since_1970().unwrap();
+        let mut holders = ListBuilder::new(UInt64Builder::new());
+        for row in rows {
+            holders.append_value(row.0.iter().copied().map(Some));
+        }
+        let words = |pick: &dyn Fn(usize) -> Option<String>| {
+            Arc::new((0..rows.len()).map(pick).collect::<StringArray>()) as ArrayRef
+        };
+        let quarters = rows.iter().map(|row| days(row.3));
+        let filed = vec![days(day); rows.len()];
+        let accepted = TimestampMillisecondArray::from(vec![i64::from(days(day)) * 86_400_000; rows.len()]);
+        store.write(
+            &format!("holdings/{day}.parquet"),
+            vec![
+                ("holders", Arc::new(holders.finish())),
+                ("accession", words(&|i| Some(rows[i].1.to_owned()))),
+                ("amendment", words(&|i| rows[i].2.map(str::to_owned))),
+                ("period", Arc::new(Date32Array::from_iter_values(quarters))),
+                ("filed", Arc::new(Date32Array::from(filed))),
+                ("accepted", Arc::new(accepted.with_timezone("UTC"))),
+                ("cusip", words(&|i| Some(rows[i].4.to_owned()))),
+                ("kind", words(&|_| Some("SH".to_owned()))),
+                ("option", words(&|_| None)),
+                (
+                    "amount",
+                    Arc::new(Float64Array::from_iter_values(rows.iter().map(|row| row.5))),
+                ),
+            ],
+        );
+    }
+
+    /// Two quarters. All reports of the newer one are due two weeks before the published day.
+    fn held() -> Store {
+        let store = reported();
+        store.securities(json!([
+            {"tickers": {"2026-01-01": NAME}, "companies": {},
+                "identifiers": {"CUSIP 1": "2025-01-01", "SEDOL 1": "2025-01-01", "CUSIP 2": "2025-10-01"}},
+            {"tickers": {"2020-01-01": NAME}, "companies": {}, "identifiers": {"CUSIP 3": "2020-01-01"}},
+        ]));
+        fs::create_dir(store.0.join("holdings")).unwrap();
+        let (june, september) = ("2025-06-30", "2025-09-30");
+        reports(
+            &store,
+            "2025-07-01",
+            &[
+                (&[1, 2], "a", None, june, "1", 10.0),
+                (&[3], "b", None, june, "1", 10.0),
+                (&[4], "c", None, june, "1", 10.0),
+                (&[5], "d", None, june, "1", 10.0),
+            ],
+        );
+        reports(
+            &store,
+            "2025-10-01",
+            &[
+                // Under the stock's new number.
+                (&[1, 2], "e", None, september, "2", 11.0),
+                (&[3], "f", None, september, "2", 9.0),
+                (&[4], "g", None, september, "2", 11.0),
+                // The stock that had the ticker before.
+                (&[5], "h", None, september, "3", 11.0),
+            ],
+        );
+        // Without the stock.
+        reports(
+            &store,
+            "2025-11-14",
+            &[(&[4], "i", Some("RESTATEMENT"), september, "9", 5.0)],
+        );
+        days(&store, "2025-07-01", false);
+        store
+    }
+
+    fn days(store: &Store, first: &str, failed: bool) {
+        let whole = json!({"reports": 1, "missing": []});
+        let days = json!({first: whole, "2025-10-01": {"reports": 1, "missing": [], "failed": failed},
+            "2025-11-14": whole, "2026-02-10": whole});
+        fs::write(store.0.join("holdings.json"), json!({"days": days}).to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_fund_counts_for_a_stock_that_it_sold_or_by_another_number_as_a_new_one() {
+        let store = held();
+        let all = funds(&store.0, &newest(&store.0, DAY).unwrap()).unwrap();
+        let Some(features::Funds::Counts { increasing, decreasing }) = all.get(NAME) else {
+            panic!("nobody holds it: {all:?}");
+        };
+        assert_eq!((*increasing, *decreasing), (1.0, 1.0));
+    }
+
+    #[test]
+    fn a_quarter_that_is_not_all_there_counts_as_one_in_which_funds_sold() {
+        let store = held();
+        let of = |store: &Store| funds(&store.0, &newest(&store.0, DAY).unwrap());
+        for (first, failed) in [("2025-07-02", false), ("2025-07-01", true)] {
+            days(&store, first, failed);
+            assert!(of(&store).is_err());
+        }
+        days(&store, "2025-07-01", false);
+        assert!(of(&store).is_ok());
+        fs::remove_file(store.0.join("holdings/2025-11-14.parquet")).unwrap();
+        assert!(of(&store).is_err());
     }
 }

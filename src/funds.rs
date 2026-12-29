@@ -1,4 +1,4 @@
-//! Counting, from the 13F reports themselves, how many funds raised and cut their holding of each CUSIP.
+//! Counting, from the 13F reports themselves, how many funds raised and cut their holding of each stock.
 //!
 //! A fund's report for a quarter is its last base report (anything but `NEW HOLDINGS`) plus the `NEW HOLDINGS`
 //! reports filed after it. A report filed more than 45 days after its period is ignored completely.
@@ -8,20 +8,22 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use crate::{Fault, calendar::Date, features};
 
 /// A report is due within this many days of its period's end.
-const FILING_DAYS: i64 = 45;
+pub(crate) const FILING_DAYS: i64 = 45;
 const NEW_HOLDINGS: &str = "NEW HOLDINGS";
 const SHARE_KIND: &str = "SH";
 
 /// One row of one report.
 #[derive(Clone, Debug)]
 pub struct Paper {
-    pub holders: Vec<u64>,
+    /// All who report together, always written in the same way.
+    pub holders: String,
     pub accession: String,
     pub amendment: Option<String>,
     pub period: String,
     pub filed: String,
     pub accepted: i64,
-    pub cusip: String,
+    /// Whatever stands for a stock, the same for all its CUSIPs.
+    pub stock: String,
     pub kind: String,
     pub option: Option<String>,
     pub amount: f64,
@@ -40,10 +42,10 @@ fn add_row<'a>(report: &mut Report<'a>, paper: &'a Paper) {
     if paper.option.is_some() || paper.kind != SHARE_KIND {
         return;
     }
-    *report.holdings.entry(paper.cusip.as_str()).or_insert(0.0) += paper.amount;
+    *report.holdings.entry(paper.stock.as_str()).or_insert(0.0) += paper.amount;
 }
 
-/// Counts, by CUSIP, the funds that raised and cut their holding from `before` to `quarter`.
+/// Counts, by stock, the funds that raised and cut their holding from `before` to `quarter`.
 pub fn counts(papers: &[Paper], quarter: &str, before: &str) -> Result<BTreeMap<String, features::Funds>, Fault> {
     let quarter_date = Date::parse(quarter)?;
     let before_date = Date::parse(before)?;
@@ -51,7 +53,7 @@ pub fn counts(papers: &[Paper], quarter: &str, before: &str) -> Result<BTreeMap<
         return Err(Fault::Input("these are not the ends of two quarters in a row".into()));
     }
 
-    let mut fund_ids: BTreeMap<Vec<u64>, usize> = BTreeMap::new();
+    let mut fund_ids: BTreeMap<&str, usize> = BTreeMap::new();
     let mut reports: BTreeMap<(usize, u8, &str), Report<'_>> = BTreeMap::new();
     for paper in papers {
         let slot = if paper.period == quarter {
@@ -61,10 +63,8 @@ pub fn counts(papers: &[Paper], quarter: &str, before: &str) -> Result<BTreeMap<
         } else {
             continue;
         };
-        let mut holders = paper.holders.clone();
-        holders.sort_unstable();
         let next_id = fund_ids.len();
-        let fund_id = *fund_ids.entry(holders).or_insert(next_id);
+        let fund_id = *fund_ids.entry(&paper.holders).or_insert(next_id);
         let key = (fund_id, slot, paper.accession.as_str());
         match reports.entry(key) {
             Entry::Occupied(mut report) => add_row(report.get_mut(), paper),
@@ -111,8 +111,8 @@ pub fn counts(papers: &[Paper], quarter: &str, before: &str) -> Result<BTreeMap<
         };
         let total = holdings.entry((fund_id, slot)).or_default();
         for report in selected {
-            for (cusip, amount) in &report.holdings {
-                *total.entry(cusip).or_insert(0.0) += *amount;
+            for (stock, amount) in &report.holdings {
+                *total.entry(stock).or_insert(0.0) += *amount;
             }
         }
         total.retain(|_, amount| *amount > 0.0);
@@ -123,9 +123,9 @@ pub fn counts(papers: &[Paper], quarter: &str, before: &str) -> Result<BTreeMap<
     for fund_id in 0..fund_ids.len() {
         let before_held = holdings.get(&(fund_id, 0)).unwrap_or(&empty);
         let quarter_held = holdings.get(&(fund_id, 1)).unwrap_or(&empty);
-        for (cusip, before_amount) in before_held {
-            let count = moved.entry((*cusip).to_owned()).or_insert((0.0, 0.0));
-            if let Some(quarter_amount) = quarter_held.get(*cusip) {
+        for (stock, before_amount) in before_held {
+            let count = moved.entry((*stock).to_owned()).or_insert((0.0, 0.0));
+            if let Some(quarter_amount) = quarter_held.get(*stock) {
                 if *quarter_amount > *before_amount {
                     count.0 += 1.0;
                 } else if *quarter_amount < *before_amount {
@@ -133,15 +133,15 @@ pub fn counts(papers: &[Paper], quarter: &str, before: &str) -> Result<BTreeMap<
                 }
             }
         }
-        for cusip in quarter_held.keys().copied() {
-            if !before_held.contains_key(cusip) {
-                moved.entry(cusip.to_owned()).or_insert((0.0, 0.0));
+        for stock in quarter_held.keys().copied() {
+            if !before_held.contains_key(stock) {
+                moved.entry(stock.to_owned()).or_insert((0.0, 0.0));
             }
         }
     }
     Ok(moved
         .into_iter()
-        .map(|(cusip, (increasing, decreasing))| (cusip, features::Funds::Counts { increasing, decreasing }))
+        .map(|(stock, (increasing, decreasing))| (stock, features::Funds::Counts { increasing, decreasing }))
         .collect())
 }
 
@@ -159,27 +159,27 @@ mod tests {
         amendment: Option<&str>,
         period: &str,
         filed: &str,
-        cusip: &str,
+        stock: &str,
         amount: f64,
     ) -> Paper {
         Paper {
-            holders: holders.to_vec(),
+            holders: format!("{holders:?}"),
             accession: accession.to_owned(),
             amendment: amendment.map(str::to_owned),
             period: period.to_owned(),
             filed: filed.to_owned(),
             accepted: 0,
-            cusip: cusip.to_owned(),
+            stock: stock.to_owned(),
             kind: SHARE_KIND.to_owned(),
             option: None,
             amount,
         }
     }
 
-    fn counts_of(result: &BTreeMap<String, features::Funds>, cusip: &str) -> (f64, f64) {
-        match result.get(cusip) {
+    fn counts_of(result: &BTreeMap<String, features::Funds>, stock: &str) -> (f64, f64) {
+        match result.get(stock) {
             Some(features::Funds::Counts { increasing, decreasing }) => (*increasing, *decreasing),
-            other => panic!("{cusip}: {other:?}"),
+            other => panic!("{stock}: {other:?}"),
         }
     }
 

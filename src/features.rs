@@ -67,7 +67,7 @@ impl Default for Funds {
 }
 
 /// The accumulation: the net of funds raising and cutting a holding, or 0 when too few funds moved to mean anything.
-fn accumulation(funds: Funds) -> f64 {
+pub fn accumulation(funds: Funds) -> f64 {
     let Funds::Counts { increasing, decreasing } = funds else {
         let Funds::Accumulation(given) = funds else { return NAN };
         return given;

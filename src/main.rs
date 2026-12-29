@@ -221,7 +221,13 @@ fn compare_companies(store: &Path, folder: &Path) -> Result<bool, Box<dyn Error>
     let start = Instant::now();
     let day = recorded::read_features(folder)?;
     let before = Date::parse(&day.day)?.trading_day_before()?.to_string();
-    let built = collected::companies(store, &collected::newest(store, &before)?)?;
+    let published = collected::newest(store, &before)?;
+    let mut built = collected::companies(store, &published)?;
+    for (ticker, funds) in collected::funds(store, &published)? {
+        if let Some(company) = built.get_mut(&ticker) {
+            company.insert("institutional_accumulation_raw", features::accumulation(funds));
+        }
+    }
     let rows = recorded::compare_companies(&built, &day.recorded);
     let same = !rows.is_empty() && rows.iter().all(recorded::Near::enough);
     let differences = rows.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
