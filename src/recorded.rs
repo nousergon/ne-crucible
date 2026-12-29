@@ -17,13 +17,12 @@ use serde::{Deserialize, de::DeserializeOwned};
 use crate::{
     Fault, company,
     features::{Bar, Company, Features, Funds},
+    lineup::{Known, Lineup, lineup},
     portfolio::Stock,
     settings::{self, Recipe, Settings},
 };
 
 const CASH: &str = "cash";
-/// The covariance looks at so many days.
-const DAYS: usize = 260;
 
 #[derive(Deserialize)]
 struct Session {
@@ -32,6 +31,18 @@ struct Session {
     alpha_uncertainty: Option<Vec<f64>>,
     eligibility: Vec<bool>,
     stance_caps: Vec<f64>,
+}
+
+impl From<Session> for crate::session::Session {
+    fn from(of: Session) -> Self {
+        Self {
+            tickers: of.tickers,
+            alpha: of.alpha_hat,
+            spread: of.alpha_uncertainty,
+            eligible: of.eligibility,
+            stance_cap: of.stance_caps,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -164,45 +175,14 @@ pub(crate) fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<
     Ok(rows)
 }
 
-/// Text columns and one number column, the rows that have the number.
-fn table(file: &Path, texts: &[&str], number: &str) -> Result<Vec<(Vec<String>, f64)>, Fault> {
-    let rows = rows(file, texts, &[number])?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(words, values)| Some((words, values.first().copied().filter(|v| !v.is_nan())?)))
-        .collect())
-}
-
-/// A name without a price on a day has a return of 0 there, and the whole change on its next day.
-fn returns(file: &Path, day: &str, names: &[String]) -> Result<Vec<Vec<f64>>, Fault> {
-    let mut prices: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
-    let mut days = BTreeSet::new();
-    for (words, close) in table(file, &["trading_day", "ticker"], "close_raw")? {
-        let [on, ticker] = <[String; 2]>::try_from(words).map_err(|_| Fault::Input("two columns".into()))?;
-        if on.as_str() <= day {
-            days.insert(on.clone());
-            prices.entry(ticker).or_default().insert(on, close);
-        }
-    }
-    let last = days.iter().skip(days.len().saturating_sub(DAYS));
-    let last: Vec<&String> = last.collect();
-    let of = |name: &String| {
-        let Some(prices) = prices.get(name) else {
-            return vec![0.0; last.len()];
-        };
-        let change = |on: &&String| {
-            let before = prices.range::<String, _>(..*on).next_back();
-            before
-                .zip(prices.get(*on))
-                .map_or(0.0, |((_, before), now)| now / before - 1.0)
-        };
-        last.iter().map(change).collect()
-    };
-    Ok(names.iter().map(of).collect())
-}
-
 pub fn read(folder: &Path) -> Result<Record, Fault> {
-    assemble(folder, json(&folder.join("input_session_inputs.json"))?, None)
+    let session: Session = json(&folder.join("input_session_inputs.json"))?;
+    let mut volumes = BTreeMap::new();
+    for (words, volume) in rows(&folder.join("input_features.parquet"), &["ticker"], &[VOLUME])? {
+        let volume = volume.first().copied().filter(|volume| !volume.is_nan());
+        volumes.extend(words.into_iter().zip(volume));
+    }
+    assemble(folder, &session.into(), &volumes)
 }
 
 /// A recorded day with the session and the features built here in place of the recorded ones: the book's
@@ -214,116 +194,55 @@ pub fn read_built(folder: &Path, built: &crate::session::Session, features: &Fea
         .filter(|column| column.len() == features.tickers.len())
         .ok_or_else(|| Fault::Input(format!("the built features have no {VOLUME} for every name")))?;
     let volumes = features.tickers.iter().cloned().zip(volume.iter().copied()).collect();
-    assemble(
-        folder,
-        Session {
-            tickers: built.tickers.clone(),
-            alpha_hat: built.alpha.clone(),
-            alpha_uncertainty: built.spread.clone(),
-            eligibility: built.eligible.clone(),
-            stance_caps: built.stance_cap.clone(),
-        },
-        Some(volumes),
-    )
+    assemble(folder, built, &volumes)
 }
 
 /// The feature that limits how much of a name may trade in a day.
 const VOLUME: &str = "dollar_volume_20d_raw";
 
-/// A recorded day around a session. The day's volumes are the recorded features' unless given.
-fn assemble(folder: &Path, session: Session, volumes: Option<BTreeMap<String, f64>>) -> Result<Record, Fault> {
-    let names = session.tickers.len();
-    let lengths = [
-        session.alpha_hat.len(),
-        session.eligibility.len(),
-        session.stance_caps.len(),
-        session.alpha_uncertainty.as_ref().map_or(names, Vec::len),
-    ];
-    if lengths.iter().any(|length| *length != names) {
-        return Err(Fault::Input(format!(
-            "the session's lists don't all have {names} names"
-        )));
-    }
+/// A recorded day around a session and the day's volumes.
+fn assemble(
+    folder: &Path,
+    session: &crate::session::Session,
+    volumes: &BTreeMap<String, f64>,
+) -> Result<Record, Fault> {
     let risk: HardRisk = json(&folder.join("input_hard_risk.json"))?;
     let book: Book = json(&folder.join("result_order_book.json"))?;
     let settings = settings::settings(&fs::read_to_string(folder.join("input_s_params.yaml"))?)?;
     let recipe = settings::recipe(&fs::read_to_string(folder.join("input_s_arm.yaml"))?)?;
-    let day = folder.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-
-    // Every name that has an alpha or is held, by its ticker. Then the benchmark, and cash.
-    let cash = book
-        .rows
-        .iter()
-        .find(|row| row.action == CASH)
-        .map(|row| row.ticker.clone());
+    let cash = book.rows.iter().find(|row| row.action == CASH).map(|row| &row.ticker);
     let cash = cash.ok_or_else(|| Fault::Input("the recorded book has no cash".into()))?;
-    let held: BTreeMap<&str, f64> = book
-        .rows
-        .iter()
-        .map(|row| (row.ticker.as_str(), row.previous_weight))
-        .collect();
-    let is_held = |name: &str| held.get(name).is_some_and(|weight| *weight > 0.0);
-    let own = held.keys().copied().filter(|name| is_held(name));
-    let own = own.chain(session.tickers.iter().map(String::as_str));
-    let own: BTreeSet<&str> = own.filter(|name| *name != cash && *name != recipe.benchmark).collect();
-    let mut names: Vec<String> = own.into_iter().map(str::to_owned).collect();
-    names.extend([recipe.benchmark.clone(), cash]);
-
-    let volumes = match volumes {
-        Some(volumes) => volumes,
-        None => {
-            let mut volumes = BTreeMap::new();
-            for (words, volume) in table(&folder.join("input_features.parquet"), &["ticker"], VOLUME)? {
-                volumes.extend(words.into_iter().map(|ticker| (ticker, volume)));
-            }
-            volumes
-        }
-    };
+    let held = book.rows.iter().map(|row| (row.ticker.clone(), row.previous_weight));
     let churn = &book.optimizer.solved.churn_controls;
-    let mut ages: BTreeMap<&str, u32> = churn
+    let mut ages: BTreeMap<String, u32> = churn
         .protected
         .iter()
         .chain(&churn.released)
-        .filter_map(|age| Some((age.ticker.as_str(), age.held_sessions?)))
+        .filter_map(|age| Some((age.ticker.clone(), age.held_sessions?)))
         .collect();
     let since = book
         .rows
         .iter()
-        .filter_map(|row| Some((row.ticker.as_str(), row.held_sessions?.checked_sub(1)?)));
+        .filter_map(|row| Some((row.ticker.clone(), row.held_sessions?.checked_sub(1)?)));
     ages.extend(since.filter(|(_, age)| *age > 0));
-
-    let position: BTreeMap<&str, usize> = session
-        .tickers
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (t.as_str(), i))
-        .collect();
-    let stocks = names.len() - 2;
-    let given = |i: usize| position.get(names[i].as_str()).copied().filter(|_| i < stocks);
-    // The model names a return. The book wants how much better a name is than the others.
-    let alphas: Vec<f64> = (0..names.len())
-        .filter_map(given)
-        .map(|at| session.alpha_hat[at])
-        .collect();
-    let mean = alphas.iter().sum::<f64>() / alphas.len().max(1) as f64;
-    let stock = |(i, name): (usize, &String)| {
-        let at = given(i);
-        let age = ages.get(name.as_str()).copied().or(settings.min_hold_days).unwrap_or(1);
-        Stock {
-            alpha: at.map_or(0.0, |at| session.alpha_hat[at] - mean),
-            doubt: at.and_then(|at| session.alpha_uncertainty.as_ref()?.get(at).copied()),
-            eligible: at.map_or(i >= stocks, |at| session.eligibility[at]),
-            most: at.map_or(if i >= stocks { 1.0 } else { 0.0 }, |at| session.stance_caps[at]),
-            held: held.get(name.as_str()).copied().unwrap_or_default(),
-            age: age.max(1),
-            exit: risk.forced.contains_key(name),
-            volume: volumes.get(name).copied(),
-        }
+    let bars = panel_rows(&folder.join("input_panel.parquet"), None)?;
+    let known = Known {
+        day: folder.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
+        session,
+        held: &held.collect(),
+        ages: &ages,
+        min_hold: settings.min_hold_days,
+        forced: &risk.forced.into_keys().collect(),
+        volumes,
+        bars: &bars.into_iter().map(|(bar, _)| bar).collect::<Vec<_>>(),
+        benchmark: &recipe.benchmark,
+        cash,
     };
+    let Lineup { names, stocks, returns } = lineup(&known)?;
     Ok(Record {
-        stocks: names.iter().enumerate().map(stock).collect(),
-        returns: returns(&folder.join("input_panel.parquet"), day, &names)?,
         names,
+        stocks,
+        returns,
         settings,
         recipe,
         notional: book.portfolio_notional_usd,
@@ -576,25 +495,15 @@ pub fn read_members(folder: &Path) -> Result<(crate::rankings::Cut, Vec<String>)
 pub fn read_session(folder: &Path) -> Result<(crate::model::Scores, crate::session::Session, bool), Fault> {
     #[derive(Deserialize)]
     struct Recorded {
-        tickers: Vec<String>,
-        alpha_hat: Vec<f64>,
-        alpha_uncertainty: Option<Vec<f64>>,
-        eligibility: Vec<bool>,
-        stance_caps: Vec<f64>,
+        #[serde(flatten)]
+        session: Session,
         stance_caps_source: String,
         trading_day: String,
     }
     let r: Recorded = json(&folder.join("input_session_inputs.json"))?;
     let scores = crate::model::read_scores(&folder.join("input_predictions.json"), &r.trading_day)?;
     let stances = !r.stance_caps_source.starts_with("uniform");
-    let session = crate::session::Session {
-        tickers: r.tickers,
-        alpha: r.alpha_hat,
-        spread: r.alpha_uncertainty,
-        eligible: r.eligibility,
-        stance_cap: r.stance_caps,
-    };
-    Ok((scores, session, stances))
+    Ok((scores, r.session.into(), stances))
 }
 
 /// A recorded hard-risk decision. Its broker facts (each name's loss from cost, the account's value) are inputs;

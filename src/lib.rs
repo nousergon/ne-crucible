@@ -8,6 +8,7 @@ pub mod company;
 pub mod features;
 pub mod funds;
 pub mod hard_risk;
+pub mod lineup;
 pub mod model;
 pub mod orders;
 pub mod portfolio;
