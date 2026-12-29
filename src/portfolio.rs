@@ -8,7 +8,8 @@ use crate::{
 };
 
 /// Weights this close count as equal.
-const DUST: f64 = 1e-6;
+/// Weights that are less apart are equal.
+pub const DUST: f64 = 1e-6;
 const FORCED: f64 = 1e-9;
 /// The budget always leaves a bit more than the trades that must happen.
 const ROOM: f64 = 1e-6;
@@ -138,12 +139,22 @@ impl Day<'_> {
         }
     }
 
-    /// The most of a name that may trade today, as a share of the book, when the day's volume limits it.
-    fn tradable(&self, i: usize) -> Option<f64> {
-        let volume = self.stocks[i]
+    fn volume(&self, i: usize) -> Option<f64> {
+        let usable = |volume: &f64| volume.is_finite() && *volume > 0.0;
+        self.stocks[i]
             .volume
-            .filter(|volume| self.is_stock(i) && *volume > 0.0)?;
-        Some(self.settings.max_pct_adv? * volume / self.notional)
+            .filter(|volume| self.is_stock(i) && usable(volume))
+    }
+
+    /// The most of a name that may trade today, as a share of the book, when the day's volume limits it. Nothing if the
+    /// limit or the cost of a trade needs a volume that nobody knows.
+    fn tradable(&self, i: usize) -> Option<f64> {
+        let most = self.settings.max_pct_adv;
+        let needed = most.is_some() || matches!(self.cost, Cost::SquareRoot { .. });
+        match self.volume(i) {
+            Some(volume) => Some(most? * volume / self.notional),
+            None => (self.is_stock(i) && needed).then_some(0.0),
+        }
     }
 
     /// The rank of each eligible name by its alpha. Equal ones share the better rank.
@@ -182,7 +193,11 @@ impl Day<'_> {
             let most = most.max(unsold);
             let room = (most - stock.held).max(0.0);
             let throttled = most.min(stock.held.min(most) + self.buying * room);
-            limits.most.push(if i == self.cash() { most } else { throttled });
+            // What the volume lets nobody buy today isn't in the book in any way.
+            let bought = self
+                .tradable(i)
+                .map_or(throttled, |trade| throttled.min(stock.held + trade));
+            limits.most.push(if i == self.cash() { most } else { bought });
             limits.out.push(out);
             limits.open.push(!out && (stock.eligible || stock.held > 0.0));
 
@@ -261,7 +276,7 @@ impl Day<'_> {
             .iter()
             .map(|&i| {
                 let stock = &self.stocks[i];
-                let volume = stock.volume.filter(|volume| self.is_stock(i) && *volume > 0.0);
+                let volume = self.volume(i);
                 let cost = match self.cost {
                     Cost::Flat(round_trip) => (round_trip / 1e4 / 2.0, 0.0),
                     Cost::SquareRoot { linear, impact } => {
