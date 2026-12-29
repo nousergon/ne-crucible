@@ -173,6 +173,9 @@ fn account(id: &str, rows: &[AccountSummary]) -> Result<Account, Fault> {
 
 /// A share of a class is `BRK B` at the gateway and `BRK-B` everywhere else. No fault repeats what the gateway holds.
 fn held(id: &str, rows: &[Position]) -> Result<ByName<Holding>, Fault> {
+    if rows.iter().any(|row| row.account != id) {
+        return Err(Fault::Input("a holding is in another account".into()));
+    }
     // A change that comes while the list is sent makes a second row. The later one is right.
     let last: BTreeMap<i32, &Position> = rows.iter().map(|row| (row.contract.contract_id, row)).collect();
     let mut held = ByName::new();
@@ -181,9 +184,6 @@ fn held(id: &str, rows: &[Position]) -> Result<ByName<Holding>, Fault> {
         .filter(|(number, row)| row.position != 0.0 || *number == 0)
     {
         let (stock, name) = (&row.contract, row.contract.symbol.to_string().replace(' ', "-"));
-        if row.account != id {
-            return Err(Fault::Input("a holding is in another account".into()));
-        }
         if stock.security_type != Some(SecurityType::Stock) || stock.currency != "USD" || name.is_empty() || number == 0
         {
             return Err(Fault::Input("a holding isn't a stock in USD".into()));
@@ -229,6 +229,9 @@ mod tests {
         assert!(held(ID, &[position("AAA", 1.5)]).is_err());
         assert!(held("OTHER", &rows).is_err());
         assert!(held(ID, &[position("BRK B", 10.0), position("BRK B", 0.0)])?.is_empty());
+        let mut foreign = position("BRK B", 0.0);
+        foreign.account = "OTHER".into();
+        assert!(held(ID, &[position("BRK B", 10.0), foreign]).is_err());
         let mut abroad = position("AAA", 1.0);
         abroad.contract.currency = "CAD".into();
         assert!(held(ID, &[abroad]).is_err());

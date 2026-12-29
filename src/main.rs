@@ -165,9 +165,8 @@ fn read_account() -> Result<(), Box<dyn Error>> {
         .map(worth)
         .sum::<Option<f64>>()
         .map(|sum| sum + account.cash);
-    let off_bps = sum
-        .filter(|_| account.worth > 0.0)
-        .map(|sum| (sum / account.worth - 1.0) * 10_000.0);
+    let off_bps = sum.map(|sum| (sum / account.worth - 1.0) * 10_000.0);
+    let off_bps = off_bps.filter(|off| account.worth > 0.0 && off.is_finite());
     info!(
         held = held.len(),
         priced = prices.len(),
@@ -175,7 +174,7 @@ fn read_account() -> Result<(), Box<dyn Error>> {
         ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         "account read"
     );
-    off_bps.ok_or("a holding has no price or the account is worth nothing, so nothing was compared")?;
+    off_bps.ok_or("a holding has no price or the account no usable worth, so nothing was compared")?;
     Ok(())
 }
 
