@@ -26,6 +26,8 @@ class Fault(Exception):
 def told(_: type[BaseException], fault: BaseException, __: object) -> None:
     """Say why the program ends, in its own words. A library's can quote what it was given, and Python's have paths."""
     print(fault if isinstance(fault, Fault) else f"the model failed: {type(fault).__name__}", file=words, flush=True)
+    # Not 1, with which Python itself ends. So whoever sees 3 knows that these are this program's own words.
+    os._exit(3)
 
 
 # Before any library is loaded, because that can fail too. LightGBM itself writes what it was given to both outputs,

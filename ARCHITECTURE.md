@@ -11,7 +11,8 @@ One row per module. A new module adds its row.
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
 | `src/lineup.rs` | From what is known at the end of a day to the names that its book is made of, for recorded and real days alike |
 | `model/model.py` | Learning from one table and scoring another. It keeps no model. The only Python here |
-| `src/model.rs` | The two files shared with the Python model: the features it reads and the scores it writes back |
+| `src/learn.rs` | What a model may learn from at the end of a day, when it learns anew, and the day's scores of a recipe and of those it learns from |
+| `src/model.rs` | The files that go from one step to the next: a day's features, its scores, and tables for the model program |
 | `src/collected.rs` | Reading a day from a local copy of ne-data's store: its publication, listed price history and company figures |
 | `src/company.rs` | The company inputs: their names, and what the filings say about each |
 | `src/features.rs` | The day's feature table, built from prices and company records exactly as Crucible builds it |
