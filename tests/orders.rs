@@ -460,6 +460,17 @@ fn the_stops_at_the_broker_are_others() {
 }
 
 #[test]
+fn of_two_equal_stops_each_look_ends_the_other_one() {
+    let of = |ids: [&str; 2]| {
+        let stops = ids.map(|id| json!({"id": id, "name": "AAA", "day": "2026-03-05", "shares": 10}));
+        json!({"day": "2026-03-06", "below": 0.2, "held": {"AAA": 10}, "prices": {}, "other_sells": {}, "stops": stops})
+    };
+    for ids in [["one", "two"], ["two", "one"]] {
+        assert_eq!(stops(&read(&of(ids))).unwrap().cancel, ["one"]);
+    }
+}
+
+#[test]
 fn two_stops_that_look_like_one_sell_the_same_shares() {
     let stop = json!({"id": "same", "name": "AAA", "day": "2026-03-06", "shares": 10});
     let mut of =

@@ -74,7 +74,10 @@ pub fn stops(of: &Holdings) -> Result<Changes, Fault> {
         let open = open.get(name).map_or(&[][..], Vec::as_slice);
         let right = |stop: &Stop| stop.day == of.day && stop.shares == shares;
         let harmless = open.iter().filter(|stop| shares > 0 && stop.shares <= shares);
-        let kept = harmless.max_by_key(|stop| (right(stop), stop.shares)).copied();
+        // The id decides at last, so that the next look, with the stops in another order, keeps the same one.
+        let kept = harmless
+            .max_by_key(|stop| (right(stop), stop.shares, &stop.id))
+            .copied();
         let others = open.iter().filter(|stop| kept.is_none_or(|kept| kept.id != stop.id));
         changes.cancel.extend(others.map(|stop| stop.id.clone()));
         if shares == 0 || kept.is_some_and(right) {
