@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use ne_crucible::{
     orders::{Again, Inputs, Order, Refused, Side, buy_again, plan},
     small_order::{LeftOut, Small, small_order},
-    stops::{Holdings, stops},
+    stops::{Changes, Holdings, stops},
     timing::{Moments, Seen, Time, Timing},
     trading_day::{Gone, TradingDay, Waiting},
 };
@@ -448,14 +448,37 @@ fn a_plan_without_sense_is_traded() {
 
 #[test]
 fn the_stops_at_the_broker_are_others() {
-    run(include_str!("orders/stops.json"), 12, |case| {
+    run(include_str!("orders/stops.json"), 14, |case| {
         let changes = stops(&read::<Holdings>(case)).unwrap();
         let place = changes
             .place
             .iter()
             .map(|stop| json!([stop.name, stop.shares, stop.price]));
-        json!({"cancel": changes.cancel, "place": place.collect::<Vec<_>>(), "without": changes.without})
+        let (cancel, replace) = (changes.cancel, changes.replace);
+        json!({"cancel": cancel, "replace": replace, "place": place.collect::<Vec<_>>(), "without": changes.without})
     });
+}
+
+#[test]
+fn of_two_equal_stops_each_look_ends_the_other_one() {
+    let of = |ids: [&str; 2]| {
+        let stops = ids.map(|id| json!({"id": id, "name": "AAA", "day": "2026-03-05", "shares": 10}));
+        json!({"day": "2026-03-06", "below": 0.2, "held": {"AAA": 10}, "prices": {}, "other_sells": {}, "stops": stops})
+    };
+    for ids in [["one", "two"], ["two", "one"]] {
+        assert_eq!(stops(&read(&of(ids))).unwrap().cancel, ["one"]);
+    }
+}
+
+#[test]
+fn two_stops_that_look_like_one_sell_the_same_shares() {
+    let stop = json!({"id": "same", "name": "AAA", "day": "2026-03-06", "shares": 10});
+    let mut of =
+        json!({"day": "2026-03-06", "below": 0.2, "held": {"AAA": 10}, "prices": {"AAA": 100.0}, "other_sells": {}});
+    of["stops"] = json!([stop]);
+    assert_eq!(stops(&read(&of)).unwrap(), Changes::default());
+    of["stops"] = json!([stop, stop]);
+    assert!(stops(&read::<Holdings>(&of)).is_err());
 }
 
 #[test]
