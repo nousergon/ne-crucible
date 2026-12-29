@@ -1,3 +1,4 @@
+import io
 import json
 import shutil
 import subprocess
@@ -19,38 +20,38 @@ LABELS = ROWS @ [0.5, -0.25] + 3.0 + RNG.normal(0.0, 0.01, 400)
 TREES = {"num_boost_round": 5, "seed": 3, "feature_fraction": 0.5, "bagging_fraction": 0.5, "bagging_freq": 1}
 
 
-def run(folder: Path, kind: str, params: dict, *, rows: np.ndarray = ROWS, asked: np.ndarray = ROWS) -> pa.Table:
-    for name in ["recipe", "learn", "ask", "scores"]:
-        (folder / name).unlink(missing_ok=True)
-    (folder / "recipe").write_text(json.dumps({"kind": kind, "params": params, "columns": ["a", "b"]}))
-    pq.write_table(pa.table({"a": rows[:, 0], "b": rows[:, 1], "label": LABELS}), folder / "learn")
-    # Another order, and a column that is no matter of the model.
-    pq.write_table(pa.table({"b": asked[:, 1], "label": asked[:, 0], "a": asked[:, 0]}), folder / "ask")
-    model.main(given(folder))
-    return pq.read_table(folder / "scores")
+def table(recipe: str, rows: np.ndarray, asked: np.ndarray) -> bytes:
+    """Put what is asked in the middle, because the order of the rows says nothing."""
+    first = len(rows) // 2
+    labels = [*LABELS[:first], *[None] * len(asked), *LABELS[first : len(rows)]]
+    both = np.vstack([rows[:first], asked, rows[first:]])
+    of = pa.table({"a": both[:, 0], "label": pa.array(labels, pa.float64()), "b": both[:, 1]})
+    pq.write_table(of.replace_schema_metadata({"recipe": recipe}), made := io.BytesIO())
+    return made.getvalue()
 
 
-def given(folder: Path) -> list[str]:
-    return [str(folder / name) for name in ["recipe", "learn", "ask", "scores"]]
+def run(kind: str, params: dict, *, rows: np.ndarray = ROWS, asked: np.ndarray = ROWS) -> pa.Table:
+    recipe = json.dumps({"kind": kind, "params": params})
+    return pq.read_table(io.BytesIO(model.main(table(recipe, rows, asked))))
 
 
 @pytest.mark.parametrize("kind", ["ols", "ridge", "bayesian_ridge"])
-def test_a_line_is_not_found_or_columns_are_swapped(tmp_path: Path, kind: str) -> None:
-    scores = run(tmp_path, kind, {}, asked=np.array([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]]))
+def test_a_line_is_not_found_or_columns_are_swapped(kind: str) -> None:
+    scores = run(kind, {}, asked=np.array([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]]))
     assert scores["score"].to_numpy() == pytest.approx([3.5, 2.75, 3.0], abs=0.01)
     assert ("spread" in scores.column_names) == (kind == "bayesian_ridge")
 
 
-def test_a_model_is_surer_than_it_may_be(tmp_path: Path) -> None:
+def test_a_model_is_surer_than_it_may_be() -> None:
     far = np.array([[1.0, 1.0], [50.0, -50.0]])
-    scores = run(tmp_path, "bayesian_ridge", {}, asked=far)
+    scores = run("bayesian_ridge", {}, asked=far)
     _, spread = BayesianRidge().fit(ROWS, LABELS).predict(far, return_std=True)
     assert scores["spread"].to_numpy() == pytest.approx(spread, rel=1e-9)
     assert spread[1] > spread[0] * 2
 
 
-def test_the_same_table_grows_other_trees(tmp_path: Path) -> None:
-    first, again, other = (run(tmp_path, "lightgbm", TREES | {"seed": seed}) for seed in [3, 3, 4])
+def test_the_same_table_grows_other_trees() -> None:
+    first, again, other = (run("lightgbm", TREES | {"seed": seed}) for seed in [3, 3, 4])
     assert first.equals(again)
     assert not first.equals(other)
 
@@ -69,69 +70,78 @@ def test_the_same_table_grows_other_trees(tmp_path: Path) -> None:
         ("bayesian_ridge", {"max_iter": 1}),
     ],
 )
-def test_a_recipe_describes_another_model_than_the_one_that_is_made(tmp_path: Path, kind: str, params: dict) -> None:
+def test_a_recipe_describes_another_model_than_the_one_that_is_made(kind: str, params: dict) -> None:
     with pytest.raises(model.Fault):
-        run(tmp_path, kind, params)
-    assert not (tmp_path / "scores").exists()
+        run(kind, params)
 
 
 @pytest.mark.parametrize("bad", [np.nan, np.inf])
-def test_a_gap_is_learned_from_or_scored(tmp_path: Path, bad: float) -> None:
+def test_a_gap_is_learned_from_or_scored(bad: float) -> None:
     gap = ROWS.copy()
     gap[7, 1] = bad
     with pytest.raises(model.Fault, match="gap"):
-        run(tmp_path, "ols", {}, rows=gap)
+        run("ols", {}, rows=gap)
     with pytest.raises(model.Fault, match="gap"):
-        run(tmp_path, "ols", {}, asked=gap)
+        run("ols", {}, asked=gap)
 
 
-def test_scores_that_decided_something_are_written_over(tmp_path: Path) -> None:
-    run(tmp_path, "ols", {})
-    before = (tmp_path / "scores").read_bytes()
-    with pytest.raises(model.Fault, match="FileExistsError"):
-        model.main(given(tmp_path))
-    assert (tmp_path / "scores").read_bytes() == before
-    assert len(list(tmp_path.iterdir())) == 4
-
-
-def test_a_model_that_settled_at_its_last_allowed_step_is_turned_down(tmp_path: Path) -> None:
+def test_a_model_that_settled_at_its_last_allowed_step_is_turned_down() -> None:
     steps = BayesianRidge().fit(ROWS, LABELS).n_iter_
-    run(tmp_path, "bayesian_ridge", {"max_iter": steps})
+    run("bayesian_ridge", {"max_iter": steps})
     with pytest.raises(model.Fault, match="settle"):
-        run(tmp_path, "bayesian_ridge", {"max_iter": steps - 1})
+        run("bayesian_ridge", {"max_iter": steps - 1})
 
 
 @pytest.mark.parametrize(
     "recipe",
     [
-        '{"kind": "ridge", "params": {"alpha": 1.0, "alpha": 2.0}, "columns": ["a"]}',
-        '{"kind": "ols", "params": {}, "columns": "ab"}',
-        '{"kind": "ols", "params": {}, "columns": []}',
-        '{"kind": ["ols"], "params": {}, "columns": ["a"]}',
+        '{"kind": "ridge", "params": {"alpha": 1.0, "alpha": 2.0}}',
+        '{"kind": "ols", "params": {}, "columns": ["a"]}',
+        '{"kind": ["ols"], "params": {}}',
+        '{"kind": "ols", "params": []}',
         "[]",
+        "{",
     ],
 )
-def test_a_recipe_that_can_be_read_two_ways_is_read_in_one(tmp_path: Path, recipe: str) -> None:
-    (tmp_path / "recipe").write_text(recipe)
+def test_a_recipe_that_can_be_read_two_ways_is_read_in_one(recipe: str) -> None:
     with pytest.raises(model.Fault):
-        model.read(tmp_path / "recipe")
+        model.read(recipe.encode())
 
 
-def ended(folder: Path, program: str) -> tuple[int, str, str]:
-    command = [sys.executable, program, *given(folder)]
-    done = subprocess.run(command, check=False, capture_output=True, text=True)  # noqa: S603 - this program itself
+def test_a_table_that_is_not_one_is_learned_from() -> None:
+    with pytest.raises(model.Fault, match="no recipe"):
+        model.main(b"PAR1")
+    of = pa.table({"a": [1.0, 2.0], "label": [1.0, None]})
+    for wrong in [
+        of.drop(["label"]),
+        of.drop(["a"]),
+        of.append_column("a", of["a"]),
+        of.append_column("b", pa.array(["1", "2"])),
+        of.slice(0, 1),
+        of.slice(1, 1),
+    ]:
+        with pytest.raises(model.Fault):
+            model.rows(wrong)
+
+
+def ended(program: str, given: bytes) -> tuple[int, bytes, bytes]:
+    done = subprocess.run([sys.executable, program], check=False, capture_output=True, input=given)  # noqa: S603
     return done.returncode, done.stdout, done.stderr
 
 
-def test_a_library_writes_what_it_was_given_past_the_program(tmp_path: Path) -> None:
+def test_a_library_writes_what_it_was_given_past_the_program() -> None:
+    wrong = json.dumps({"kind": "lightgbm", "params": TREES | {"learning_rate": -7.0}})
+    given = table(wrong, ROWS, ROWS)
     with pytest.raises(lightgbm.basic.LightGBMError):
-        run(tmp_path, "lightgbm", TREES | {"learning_rate": -7.0})
-    assert ended(tmp_path, model.__file__) == (1, "", "the model failed: LightGBMError\n")
-    (tmp_path / "recipe").write_text("[]")
-    assert ended(tmp_path, model.__file__) == (1, "", "a recipe is a kind, params and columns\n")
+        model.main(given)
+    assert ended(model.__file__, given) == (3, b"", b"the model failed: LightGBMError\n")
+    assert ended(model.__file__, table("[]", ROWS, ROWS)) == (3, b"", b"a recipe is a kind and params\n")
+    # Its own scores are alone on the output.
+    given = table(json.dumps({"kind": "lightgbm", "params": TREES}), ROWS, ROWS)
+    assert ended(model.__file__, given) == (0, model.main(given), b"")
 
 
 def test_a_library_that_is_not_there_shows_where_the_program_is(tmp_path: Path) -> None:
     (tmp_path / "lightgbm.py").write_text("raise ImportError('a path')")
     shutil.copy(model.__file__, tmp_path / "model.py")
-    assert ended(tmp_path, str(tmp_path / "model.py")) == (1, "", "the model failed: ImportError\n")
+    assert ended(str(tmp_path / "model.py"), b"") == (3, b"", b"the model failed: ImportError\n")
