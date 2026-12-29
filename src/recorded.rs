@@ -16,7 +16,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
     Fault,
-    features::{Bar, COMPANY_COLUMNS, Company, Features, Funds},
+    features::{Bar, Company, Features, Funds, company_columns},
     portfolio::Stock,
     settings::{self, Recipe, Settings},
 };
@@ -493,7 +493,7 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
             ticker.clone(),
             Company {
                 sector: (!sector.is_empty()).then_some(sector),
-                values: COMPANY_COLUMNS.iter().map(|n| ((*n).to_owned(), pick(n))).collect(),
+                values: company_columns().map(|n| (n.to_owned(), pick(n))).collect(),
                 // The recorded file carries the accumulation, not the fund counts behind it.
                 funds: Funds::Accumulation(pick(ACCUMULATION)),
             },
@@ -524,7 +524,7 @@ const ACCUMULATION: &str = "institutional_accumulation_raw";
 /// The columns a replay of recorded days reads as inputs. They come back unchanged, so they prove nothing and
 /// are not compared.
 pub fn replay_inputs() -> Vec<&'static str> {
-    COMPANY_COLUMNS.iter().copied().chain([ACCUMULATION]).collect()
+    company_columns().chain([ACCUMULATION]).collect()
 }
 
 pub fn compare_features(

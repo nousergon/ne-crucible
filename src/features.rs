@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::Fault;
+use crate::{Fault, company};
 
 const BETA: usize = 60;
 const RESIDUAL_WINDOW: usize = 252;
@@ -158,23 +158,13 @@ pub const PILLARS: [(&str, &[Component]); 7] = [
     ),
 ];
 
-/// The company inputs passed through as they are.
-pub const COMPANY_COLUMNS: [&str; 12] = [
-    "roe_ratio",
-    "debt_to_equity_div2_ratio",
-    "gross_margin_ratio",
-    "current_ratio_div3_ratio",
-    "pe_div30_ratio",
-    "pb_div5_ratio",
-    "fcf_yield_ratio",
-    "revenue_growth_3y_ratio",
-    "eps_growth_3y_ratio",
-    "capex_growth_5y_ratio",
-    "payout_ratio",
-    SECTOR_AGE,
-];
-/// The one of them that doesn't come from a company's filings.
-pub const SECTOR_AGE: &str = "sector_earliest_snapshot_backfill_raw";
+const SECTOR_AGE: &str = "sector_earliest_snapshot_backfill_raw";
+
+/// The company inputs passed through as they are: those from its filings, and one more.
+pub fn company_columns() -> impl Iterator<Item = &'static str> {
+    let figures = company::FIGURES.iter().map(|(name, _)| *name);
+    figures.chain([SECTOR_AGE])
+}
 
 const NAN: f64 = f64::NAN;
 
@@ -552,7 +542,7 @@ pub fn build(
     );
 
     let company = |t: &str| companies.get(t);
-    for name in COMPANY_COLUMNS {
+    for name in company_columns() {
         let values = traded
             .iter()
             .map(|t| company(t).and_then(|c| c.values.get(name).copied()).unwrap_or(NAN))
