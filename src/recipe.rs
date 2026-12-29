@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::Fault;
@@ -37,13 +37,13 @@ pub struct Recipe {
     pub gaps: f64,
     /// The whole recipe, with those that it learns from, as text. Two recipes are the same if their texts are.
     pub said: String,
+    /// What it says, and what each one behind it says, however far. Each is there once, so the text stays small.
+    all: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Target {
     /// What the stock earns over the horizon.
-    #[default]
     ForwardReturn,
     /// How far it moves, up or down.
     AbsForwardReturn,
@@ -85,17 +85,21 @@ struct Spec {
     features: Vec<String>,
     #[serde(default)]
     inputs: Vec<String>,
-    #[serde(default)]
-    target: Target,
+    #[serde(default = "earned")]
+    target: String,
     estimator: BTreeMap<String, Value>,
     label_horizon_trading_days: usize,
     refit_cadence_trading_days: usize,
-    training_window: Window,
+    training_window: Value,
     #[serde(default = "a_tenth")]
     max_incomplete_row_ratio: f64,
     /// How recipes are compared. That is no matter of a day's scores.
     #[serde(rename = "cpcv")]
     _compared: Option<Value>,
+}
+
+fn earned() -> String {
+    "forward_return".into()
 }
 
 fn a_tenth() -> f64 {
@@ -105,16 +109,8 @@ fn a_tenth() -> f64 {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Window {
-    #[serde(rename = "kind")]
-    _kind: Expanding,
+    kind: String,
     min_trading_days: usize,
-}
-
-/// Everything since the first day. No recipe in use has another window.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Expanding {
-    Expanding,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +121,16 @@ struct Formula {
     weights: BTreeMap<String, f64>,
     intercept: f64,
 }
+
+/// Serde would also take the bare values in the right order, and then nobody has said which is which. The library's own words
+/// can quote the file.
+fn named<T: DeserializeOwned>(said: Value) -> Result<T, Fault> {
+    let known = said.is_object().then(|| serde_json::from_value(said).ok()).flatten();
+    known.ok_or_else(|| fault("a recipe says something that isn't built, or doesn't say what it is"))
+}
+
+/// More recipes than this, one behind the other, are a mistake. Those in use are two deep.
+const DEEPEST: usize = 8;
 
 impl Recipe {
     /// Reads `NAME.yaml` in this folder, and those of the recipes that it learns from.
@@ -140,22 +146,33 @@ impl Recipe {
         if asking.iter().any(|other| other == name) {
             return Err(fault("a recipe learns from itself"));
         }
+        if asking.len() == DEEPEST {
+            return Err(fault("too many recipes learn one from the other"));
+        }
         let text = fs::read(folder.join(format!("{name}.yaml")))
             .map_err(|fault| Fault::Input(format!("a recipe can't be read: {:?}", fault.kind())))?;
-        // By way of a value, which refuses a key that is there twice. A library's own words can quote the file.
-        let text: serde_yaml_ng::Value =
-            serde_yaml_ng::from_slice(&text).map_err(|_| fault("a recipe isn't YAML, or says a thing twice"))?;
-        let file: File =
-            serde_yaml_ng::from_value(text).map_err(|_| fault("a recipe's file has something that isn't known"))?;
-        let spec: Spec =
-            serde_json::from_value(file.spec.clone()).map_err(|_| fault("a recipe says something that isn't built"))?;
+        // YAML's own value refuses a key that is there twice.
+        let text: Value = serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(&text)
+            .and_then(serde_yaml_ng::from_value)
+            .map_err(|_| fault("a recipe isn't YAML, or says a thing twice"))?;
+        let file: File = named(text)?;
+        let spec: Spec = named(file.spec.clone())?;
+        let window: Window = named(spec.training_window)?;
+        let target = match spec.target.as_str() {
+            "forward_return" => Target::ForwardReturn,
+            "abs_forward_return" => Target::AbsForwardReturn,
+            _ => return Err(fault("a recipe foresees something that isn't built")),
+        };
+        if window.kind != "expanding" {
+            return Err(fault("a recipe doesn't learn from everything since the first day"));
+        }
         if file.name != name {
             return Err(fault("a recipe has another name than its file"));
         }
         let gaps = spec.max_incomplete_row_ratio;
         if spec.label_horizon_trading_days == 0
             || spec.refit_cadence_trading_days == 0
-            || spec.training_window.min_trading_days == 0
+            || window.min_trading_days == 0
             || !(0.0..1.0).contains(&gaps)
         {
             return Err(fault("a recipe has a number that it can't have"));
@@ -175,18 +192,22 @@ impl Recipe {
         if columns.is_empty() || columns.iter().collect::<BTreeSet<_>>().len() != columns.len() {
             return Err(fault("a recipe has nothing to learn from, or a thing twice"));
         }
-        let behind: Vec<&str> = others.iter().map(|other| other.said.as_str()).collect();
+        let mut all = BTreeMap::from([(name.to_owned(), file.spec)]);
+        for other in &others {
+            all.extend(other.all.clone());
+        }
         Ok(Self {
-            said: json!({"name": name, "spec": file.spec, "learns from": behind}).to_string(),
+            said: json!({"name": name, "says": all}).to_string(),
+            all,
             estimator: estimator(spec.estimator, &columns)?,
             name: name.into(),
             columns,
             features,
             others,
-            target: spec.target,
+            target,
             ahead: spec.label_horizon_trading_days,
             anew: spec.refit_cadence_trading_days,
-            days: spec.training_window.min_trading_days,
+            days: window.min_trading_days,
             gaps,
         })
     }
@@ -194,9 +215,7 @@ impl Recipe {
 
 fn estimator(mut said: BTreeMap<String, Value>, columns: &[String]) -> Result<Estimator, Fault> {
     if said.get("kind").and_then(Value::as_str) == Some("fixed_linear") {
-        let formula: Formula = serde_json::to_value(said)
-            .and_then(serde_json::from_value)
-            .map_err(|_| fault("a formula is weights and an intercept"))?;
+        let formula: Formula = named(said.into_iter().collect())?;
         let weights: Option<Vec<f64>> = columns.iter().map(|name| formula.weights.get(name).copied()).collect();
         return match weights {
             Some(weights) if formula.weights.len() == columns.len() => {
@@ -278,6 +297,9 @@ mod tests {
             ("cadence_trading_days: 5", "cadence_trading_days: 0"),
             ("min_trading_days: 504", "min_trading_days: 0"),
             ("kind: ridge, ", ""),
+            // The right values in the right order, but nobody says which is which.
+            ("{kind: expanding, min_trading_days: 504}", "[expanding, 504]"),
+            ("kind: expanding", "kind: {expanding: null}"),
             ("alpha: 1.0", "alpha: 1.0, alpha: 2.0"),
             // A setting that isn't in `spec` would be passed over.
             ("504}}", "504}}\ntarget: abs_forward_return"),
@@ -287,6 +309,17 @@ mod tests {
                 "{to}"
             );
         }
+        // A list of the same values, in the right order, is no recipe, and a file that is one neither.
+        let values =
+            "[[size], [], forward_return, {kind: ridge}, 21, 5, {kind: expanding, min_trading_days: 5}, 0.1, 1]";
+        assert!(read(&[("line", values)]).is_err());
+        let file = std::env::temp_dir().join(format!("r{}.yaml", uuid::Uuid::new_v4().simple()));
+        let name = file.file_stem().unwrap().to_str().unwrap();
+        fs::write(&file, format!("[{name}, {LINE}, 1, 1, 1, 1, 1]")).unwrap();
+        assert!(Recipe::read(&std::env::temp_dir(), name).is_err());
+        fs::write(&file, format!("{{name: {name}, spec: {LINE}}}")).unwrap();
+        assert!(Recipe::read(&std::env::temp_dir(), name).is_ok());
+        fs::remove_file(&file).unwrap();
         for (from, to) in [
             ("age: 0.5, ", ""),
             ("age: 0.5", "age: 0.5, year: 1.0"),
@@ -306,6 +339,22 @@ mod tests {
         assert_ne!(said(FORMULA), said(&FORMULA.replace("2.0", "3.0")));
         // The same under another name is another one, because each has its own past.
         assert_ne!(read(&[("a", LINE)]).unwrap().said, read(&[("b", LINE)]).unwrap().said);
+    }
+
+    #[test]
+    fn a_long_chain_of_recipes_has_no_end_of_text() {
+        let names: Vec<String> = (0..=DEEPEST).map(|n| format!("r{n}")).collect();
+        let spec = |n: usize| names.get(n + 1).map_or(LINE.to_owned(), |next| on(next));
+        let specs: Vec<String> = (0..names.len()).map(spec).collect();
+        let files: Vec<(&str, &str)> = names
+            .iter()
+            .zip(&specs)
+            .map(|(n, s)| (n.as_str(), s.as_str()))
+            .collect();
+        assert!(read(&files).is_err());
+        // Each recipe is in the text once, so it is hardly longer than the files.
+        let long = read(&files[1..]).unwrap().said.len();
+        assert!(long < 2 * specs.concat().len(), "{long}");
     }
 
     #[test]

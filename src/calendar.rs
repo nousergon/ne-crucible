@@ -172,6 +172,8 @@ impl Date {
 
     /// The number of trading days since the calendar begins, with this one.
     pub fn sessions(self) -> Result<usize, Fault> {
+        // A day before the calendar begins is refused, and doesn't count as none.
+        self.is_trading_day()?;
         let mut count = 0;
         let mut day = Self::from_civil(FIRST_YEAR, 1, 1);
         while day <= self {
@@ -238,6 +240,9 @@ mod tests {
             ("2025-12-31", 502),
         ] {
             assert_eq!(Date::parse(day).unwrap().sessions().unwrap(), sessions, "{day}");
+        }
+        for unknown in ["2023-12-29", "2033-01-03"] {
+            assert!(Date::parse(unknown).unwrap().sessions().is_err(), "{unknown}");
         }
     }
 
