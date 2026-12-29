@@ -104,7 +104,7 @@ fn json<T: DeserializeOwned>(file: &Path) -> Result<T, Fault> {
 /// One table row: its text cells, then its number cells.
 type Cells = (Vec<String>, Vec<f64>);
 
-pub(crate) fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fault> {
+fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fault> {
     let wrong = |what: &str| Fault::Input(format!("{} has no usable {what}", file.display()));
     let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(file)?)?;
     let wanted = texts.iter().chain(numbers).copied();
