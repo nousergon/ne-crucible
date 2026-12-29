@@ -1,5 +1,7 @@
 //! NYSE trading days, from a fixed table of holidays, as the engine's calendar has them.
 
+use serde::Deserialize;
+
 use crate::Fault;
 
 /// The exchange's full-day closures from 2025 to 2032. A date outside those years is refused, never guessed.
@@ -89,8 +91,17 @@ const FIRST_YEAR: i64 = 2025;
 const LAST_YEAR: i64 = 2032;
 
 /// A calendar date, as days since 1970-01-01.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(try_from = "String")]
 pub struct Date(i64);
+
+impl TryFrom<String> for Date {
+    type Error = Fault;
+
+    fn try_from(text: String) -> Result<Self, Fault> {
+        Self::parse(&text)
+    }
+}
 
 impl Date {
     pub fn parse(text: &str) -> Result<Self, Fault> {

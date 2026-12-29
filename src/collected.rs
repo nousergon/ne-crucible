@@ -2,7 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    fs, io,
+    fs,
+    io::{self, ErrorKind},
     path::{Component, Path, PathBuf},
 };
 
@@ -11,6 +12,7 @@ use serde::Deserialize;
 use crate::{
     Fault,
     calendar::Date,
+    company::{self, Fact, Split},
     features::{Bar, Company},
     recorded,
 };
@@ -23,12 +25,15 @@ pub struct Published {
     pub day: String,
     pub prices: PathBuf,
     pub members: Option<PathBuf>,
+    /// Its splits and dividends.
+    pub adjustments: PathBuf,
 }
 
 #[derive(Deserialize)]
 struct Record {
     day: String,
     prices: PathBuf,
+    adjustments: PathBuf,
     // An explicit null says there is no index list. An omitted field says nothing.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     members: Option<PathBuf>,
@@ -98,6 +103,7 @@ pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
             .map_err(|_| Fault::Input("collected publication decode: serde_json::Error".into()))?;
         let on = date(&record.day)?;
         relative(&record.prices)?;
+        relative(&record.adjustments)?;
         if let Some(path) = &record.members {
             relative(path)?;
         }
@@ -116,6 +122,7 @@ pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
     Ok(Published {
         day: record.day,
         prices: resolve(record.prices)?,
+        adjustments: resolve(record.adjustments)?,
         members: record.members.map(resolve).transpose()?,
     })
 }
@@ -123,15 +130,7 @@ pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
 /// The listed names' price history, including the publication day. Raw nulls remain unknown (NaN).
 pub fn bars(published: &Published) -> Result<Vec<Bar>, Fault> {
     let last = date(&published.day)?;
-    let rows = recorded::panel_rows(&published.prices, Some("listed")).map_err(|fault| {
-        let kind = match fault {
-            Fault::File(_) => "io::Error",
-            Fault::Parquet(_) => "ParquetError",
-            Fault::Arrow(_) => "ArrowError",
-            _ => "Input",
-        };
-        Fault::Input(format!("collected prices read: {kind}"))
-    })?;
+    let rows = recorded::panel_rows(&published.prices, Some("listed")).map_err(unreadable("prices"))?;
     let mut found = false;
     let mut seen = BTreeSet::new();
     let mut bars = Vec::new();
@@ -254,8 +253,157 @@ pub fn companies(members: &[Member]) -> Result<BTreeMap<String, Company>, Fault>
     Ok(companies)
 }
 
+/// The splits of each stock.
+fn splits(published: &Published) -> Result<BTreeMap<String, Vec<Split>>, Fault> {
+    let wrong = |what: &str| Fault::Input(format!("collected adjustments: a row without a usable {what}"));
+    let mut all: BTreeMap<String, Vec<Split>> = BTreeMap::new();
+    let rows = recorded::rows(&published.adjustments, &["ticker", "day", "kind", "state"], &["volume"]);
+    for (words, volume) in rows.map_err(unreadable("adjustments"))? {
+        let ([ticker, day, kind, state], [shares]) = (words.as_slice(), volume.as_slice()) else {
+            return Err(Fault::Input("collected adjustments: five columns".into()));
+        };
+        match (kind.as_str(), state.as_str()) {
+            _ if ticker.is_empty() => return Err(wrong("ticker")),
+            ("split", "applied") if shares.is_finite() && *shares > 0.0 => (),
+            ("split", "applied") => return Err(wrong("split")),
+            ("split" | "dividend", "applied" | "unseen" | "withdrawn") => continue,
+            _ => return Err(wrong("kind or state")),
+        }
+        let split = Split {
+            day: date(day)?,
+            shares: *shares,
+        };
+        all.entry(ticker.clone()).or_default().push(split);
+    }
+    Ok(all)
+}
+
+/// The last entry until a day of what a stock had since when.
+fn at<T>(of: &BTreeMap<Date, T>, day: Date) -> Option<(&Date, &T)> {
+    of.range(..=day).next_back()
+}
+
+/// Which company each ticker is a share of on a day, by the SEC's number. A fund has none.
+fn numbers(store: &Path, day: Date) -> Result<BTreeMap<String, Option<u64>>, Fault> {
+    #[derive(Deserialize)]
+    struct Security {
+        /// Each by the day since which it is so.
+        tickers: BTreeMap<Date, String>,
+        companies: BTreeMap<Date, u64>,
+    }
+    let path = inside(store, &store.join("securities.json"), false)?;
+    let bytes = fs::read(path).map_err(io_fault("collected securities read"))?;
+    let all: Vec<Security> = serde_json::from_slice(&bytes)
+        .map_err(|_| Fault::Input("collected securities decode: serde_json::Error".into()))?;
+    // Each ticker's stocks, by the day since which they have it.
+    let mut by_ticker: BTreeMap<&String, BTreeMap<&Date, Option<u64>>> = BTreeMap::new();
+    for of in &all {
+        let Some((since, ticker)) = at(&of.tickers, day) else {
+            continue;
+        };
+        let number = at(&of.companies, day).map(|(_, number)| *number);
+        if by_ticker.entry(ticker).or_default().insert(since, number).is_some() {
+            return Err(Fault::Input(
+                "collected securities: two have one ticker since the same day".into(),
+            ));
+        }
+    }
+    // The last one has it now.
+    let last = |(ticker, stocks): (&String, BTreeMap<&Date, Option<u64>>)| {
+        Some((ticker.clone(), stocks.into_values().last()?))
+    };
+    Ok(by_ticker.into_iter().filter_map(last).collect())
+}
+
+/// The numbers of a company's reports, or `None` if the store has nothing of it. Other filings, such as those about an
+/// offering, say less checked things.
+fn facts(store: &Path, number: u64) -> Result<Option<Vec<Fact>>, Fault> {
+    let file = store.join(format!("filings/{number:010}.parquet"));
+    // A link to nothing is a file that can't be read, not a company without filings.
+    match file.symlink_metadata() {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        found => found.map_err(io_fault("collected filings lookup"))?,
+    };
+    let file = inside(store, &file, false)?;
+    let texts = ["concept", "unit", "start", "end", "filed", "accession", "form"];
+    let mut facts = Vec::new();
+    for (words, value) in recorded::rows(&file, &texts, &["value"]).map_err(unreadable("filings"))? {
+        let (Ok([concept, unit, start, end, filed, accession, form]), [value]) =
+            (<[String; 7]>::try_from(words), value.as_slice())
+        else {
+            return Err(Fault::Input("collected filings: eight columns".into()));
+        };
+        // Only a balance has no start.
+        if [&concept, &unit, &end, &filed, &accession, &form]
+            .iter()
+            .any(|of| of.is_empty())
+        {
+            return Err(Fault::Input("collected filings: a row with an empty field".into()));
+        }
+        let report = form.strip_suffix("/A").unwrap_or(&form);
+        if !matches!(report, "10-K" | "10-Q" | "10-KT" | "10-QT" | "10-K405") {
+            continue;
+        }
+        if !company::reads(&concept) {
+            continue;
+        }
+        facts.push(Fact {
+            concept,
+            unit,
+            start: (!start.is_empty()).then(|| date(&start)).transpose()?,
+            end: date(&end)?,
+            value: *value,
+            filed: date(&filed)?,
+            accession,
+        });
+    }
+    Ok(Some(facts))
+}
+
+/// The company inputs at the end of the published day of each stock in `bars`. A stock without filings isn't there.
+/// `bars` are those of index members: ne-data's register has each of them, but not the funds and other symbols on the list.
+pub fn figures(
+    store: &Path,
+    published: &Published,
+    bars: &[Bar],
+) -> Result<BTreeMap<String, BTreeMap<&'static str, f64>>, Fault> {
+    let store = store.canonicalize().map_err(io_fault("collected store resolution"))?;
+    let on = date(&published.day)?;
+    let (numbers, splits) = (numbers(&store, on)?, splits(published)?);
+    let mut all = BTreeMap::new();
+    for bar in bars.iter().filter(|bar| bar.day == published.day) {
+        let number = numbers
+            .get(&bar.ticker)
+            .ok_or_else(|| Fault::Input("collected securities: an index member is missing".into()))?;
+        let Some(number) = *number else { continue };
+        let Some(facts) = facts(&store, number)? else {
+            continue;
+        };
+        // The adjustments have the newest ticker on all days, as the prices do.
+        let splits = splits.get(&bar.ticker).map_or(&[][..], Vec::as_slice);
+        let figures = company::figures(&facts, on, bar.close, splits);
+        all.insert(bar.ticker.clone(), figures);
+    }
+    Ok(all)
+}
+
+/// Without the reader's own words, which can hold a path.
+fn unreadable(what: &'static str) -> impl FnOnce(Fault) -> Fault {
+    move |fault| {
+        let kind = match fault {
+            Fault::File(_) => "io::Error",
+            Fault::Parquet(_) => "ParquetError",
+            Fault::Arrow(_) => "ArrowError",
+            _ => "Input",
+        };
+        Fault::Input(format!("collected {what} read: {kind}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::symlink;
+
     use super::*;
     use arrow::{
         array::{ArrayRef, BooleanArray, Float64Array, RecordBatch, StringArray},
@@ -273,6 +421,7 @@ mod tests {
     const UNLISTED: &str = "invented-symbol-2";
     const PRICES: &str = "prices.parquet";
     const MEMBERS: &str = "index.json";
+    const ADJUSTMENTS: &str = "adjustments.parquet";
 
     struct Store(PathBuf);
 
@@ -280,6 +429,7 @@ mod tests {
         fn new() -> Self {
             let path = std::env::temp_dir().join(Uuid::new_v4().to_string());
             fs::create_dir_all(path.join(PUBLICATIONS)).unwrap();
+            File::create(path.join(ADJUSTMENTS)).unwrap();
             Self(path)
         }
 
@@ -292,13 +442,19 @@ mod tests {
         }
 
         fn publish(&self, number: &str, day: &str, prices: &str) {
-            self.record(number, json!({"day": day, "prices": prices, "members": null}));
+            self.record(
+                number,
+                json!({"day": day, "adjustments": ADJUSTMENTS, "prices": prices, "members": null}),
+            );
         }
 
         fn member_file(&self, contents: &str) -> Published {
             fs::write(self.0.join(MEMBERS), contents).unwrap();
             File::create(self.0.join(PRICES)).unwrap();
-            self.record("00000001", json!({"day": DAY, "prices": PRICES, "members": MEMBERS}));
+            self.record(
+                "00000001",
+                json!({"day": DAY, "adjustments": ADJUSTMENTS, "prices": PRICES, "members": MEMBERS}),
+            );
             newest(&self.0, DAY).unwrap()
         }
 
@@ -328,15 +484,27 @@ mod tests {
             if let Some(extra) = extra {
                 columns.push((extra, numbers(Some(10.0))));
             }
+            self.write(PRICES, columns);
+        }
+
+        fn write(&self, file: &str, columns: Vec<(&str, ArrayRef)>) {
             let (fields, arrays): (Vec<_>, Vec<_>) = columns
                 .into_iter()
                 .map(|(name, array)| (Field::new(name, array.data_type().clone(), true), array))
                 .unzip();
             let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap();
             let mut writer =
-                ArrowWriter::try_new(File::create(self.0.join(PRICES)).unwrap(), batch.schema(), None).unwrap();
+                ArrowWriter::try_new(File::create(self.0.join(file)).unwrap(), batch.schema(), None).unwrap();
             writer.write(&batch).unwrap();
             writer.close().unwrap();
+        }
+
+        fn securities(&self, value: Value) {
+            fs::write(self.0.join("securities.json"), value.to_string()).unwrap();
+        }
+
+        fn figures(&self) -> Result<BTreeMap<String, BTreeMap<&'static str, f64>>, Fault> {
+            figures(&self.0, &newest(&self.0, DAY)?, &self.bars()?)
         }
 
         fn bars(&self) -> Result<Vec<Bar>, Fault> {
@@ -353,7 +521,10 @@ mod tests {
     #[test]
     fn a_higher_publication_for_another_day_does_not_replace_the_requested_day() {
         let store = Store::new();
-        store.record("00000012", json!({"day": DAY, "prices": PRICES, "members": MEMBERS}));
+        store.record(
+            "00000012",
+            json!({"day": DAY, "adjustments": ADJUSTMENTS, "prices": PRICES, "members": MEMBERS}),
+        );
         store.publish("00000002", DAY, "previous.parquet");
         store.publish("00000013", OTHER, "other.parquet");
         for file in [PRICES, MEMBERS] {
@@ -387,9 +558,9 @@ mod tests {
         let store = Store::new();
         store.publish("00000001", DAY, PRICES);
         for bad in [
-            json!({"day": DAY, "prices": PRICES}),
-            json!({"day": 9123456, "prices": PRICES, "members": null}),
-            json!({"day": "invalid-day", "prices": PRICES, "members": null}),
+            json!({"day": DAY, "adjustments": ADJUSTMENTS, "prices": PRICES}),
+            json!({"day": 9123456, "adjustments": ADJUSTMENTS, "prices": PRICES, "members": null}),
+            json!({"day": "invalid-day", "adjustments": ADJUSTMENTS, "prices": PRICES, "members": null}),
         ] {
             store.record("00000002", bad);
             let fault = newest(&store.0, DAY).unwrap_err().to_string();
@@ -409,8 +580,8 @@ mod tests {
             Path::new("."),
         ] {
             for record in [
-                json!({"day": DAY, "prices": bad, "members": null}),
-                json!({"day": DAY, "prices": PRICES, "members": bad}),
+                json!({"day": DAY, "adjustments": ADJUSTMENTS, "prices": bad, "members": null}),
+                json!({"day": DAY, "adjustments": ADJUSTMENTS, "prices": PRICES, "members": bad}),
             ] {
                 store.record("00000001", record);
                 let fault = newest(&store.0, DAY).unwrap_err().to_string();
@@ -422,8 +593,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlinks_cannot_take_publications_or_their_files_outside_the_store() {
-        use std::os::unix::fs::symlink;
-
         let store = Store::new();
         let outside = Store::new();
         let published = store.0.join(PUBLICATIONS);
@@ -633,5 +802,139 @@ mod tests {
             store.bars().unwrap_err().to_string(),
             "collected prices read: ParquetError"
         );
+    }
+
+    /// A store with one stock whose company has 100 shares, earned 40 in its year and has an equity of 80.
+    fn reported() -> Store {
+        let store = Store::new();
+        store.publish("00000001", DAY, PRICES);
+        store.table(vec![Some(DAY)], vec![Some(NAME)], vec![Some(true)], 4.0, None);
+        let words = |words: &[&str]| Arc::new(StringArray::from(words.to_vec())) as ArrayRef;
+        let numbers = |numbers: &[f64]| Arc::new(Float64Array::from(numbers.to_vec())) as ArrayRef;
+        store.write(
+            ADJUSTMENTS,
+            vec![
+                ("ticker", words(&[NAME, NAME, NAME, UNLISTED])),
+                ("day", words(&[DAY; 4])),
+                ("kind", words(&["split", "dividend", "split", "split"])),
+                ("state", words(&["applied", "applied", "withdrawn", "applied"])),
+                ("volume", numbers(&[2.0, 3.0, 5.0, 7.0])),
+            ],
+        );
+        fs::create_dir(store.0.join("filings")).unwrap();
+        store.write(
+            "filings/0000000007.parquet",
+            vec![
+                (
+                    "concept",
+                    words(&[
+                        "us-gaap:NetIncomeLoss",
+                        "us-gaap:StockholdersEquity",
+                        "dei:EntityCommonStockSharesOutstanding",
+                        "us-gaap:StockholdersEquity",
+                        "us-gaap:Goodwill",
+                        "us-gaap:Assets",
+                    ]),
+                ),
+                ("unit", words(&["USD", "USD", "shares", "USD", "USD", "USD"])),
+                (
+                    "start",
+                    Arc::new(StringArray::from(vec![
+                        Some("2025-01-01"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ])),
+                ),
+                ("end", words(&["2025-12-31"; 6])),
+                ("filed", words(&["2026-02-02"; 6])),
+                ("accession", words(&["1", "1", "1", "2", "1", "1"])),
+                // The last equity is of an offering, and nobody checked it.
+                ("form", words(&["10-K", "10-K", "10-K/A", "S-1", "10-K", "10-K"])),
+                ("value", numbers(&[40.0, 80.0, 100.0, 1.0, f64::NAN, 900.0])),
+            ],
+        );
+        store.securities(json!([
+            {"tickers": {"2025-01-01": "OLD", "2026-01-01": NAME}, "companies": {"2025-01-01": 7}},
+            {"tickers": {"2020-01-01": NAME}, "companies": {"2020-01-01": 8}},
+            {"tickers": {"2026-01-01": "FUND"}, "companies": {}},
+        ]));
+        store
+    }
+
+    #[test]
+    fn figures_of_another_company_of_an_offering_or_in_shares_from_before_a_split() {
+        let store = reported();
+        let all = store.figures().unwrap();
+        assert_eq!(all.keys().collect::<Vec<_>>(), [NAME]);
+        let figures = &all[NAME];
+        assert_eq!(figures["roe_ratio"], 0.5);
+        // 3 for each of 200 shares, for a company that earns 40.
+        assert_eq!(figures["pe_div30_ratio"], 0.5);
+        // Who has a ticker or a company only since after the day.
+        let later = json!([
+            {"tickers": {"2025-01-01": NAME, "2026-02-12": "NEW"}, "companies": {"2025-01-01": 7, "2026-02-12": 9}},
+            {"tickers": {"2025-01-01": "OTHER", "2026-02-12": NAME}, "companies": {"2025-01-01": 8}},
+        ]);
+        store.securities(later);
+        assert_eq!(store.figures().unwrap()[NAME]["roe_ratio"], 0.5);
+        for nobody in [
+            // A fund has the ticker now.
+            json!([
+                {"tickers": {"2025-01-01": NAME}, "companies": {"2025-01-01": 7}},
+                {"tickers": {"2026-01-01": NAME}, "companies": {}},
+            ]),
+            json!([{"tickers": {"2025-01-01": NAME}, "companies": {"2026-02-12": 7}}]),
+            // The store has no filings of the company.
+            json!([{"tickers": {"2026-01-01": NAME}, "companies": {"2026-01-01": 9}}]),
+        ] {
+            store.securities(nobody);
+            assert!(store.figures().unwrap().is_empty());
+        }
+        let twice = json!({"tickers": {"2025-01-01": NAME}, "companies": {"2025-01-01": 7}});
+        let newer = json!({"tickers": {"2026-01-01": NAME}, "companies": {"2026-01-01": 7}});
+        for unclear in [json!([]), json!([newer, twice, twice]), json!([twice, twice, newer])] {
+            store.securities(unclear);
+            assert!(store.figures().is_err());
+        }
+    }
+
+    #[test]
+    fn unreadable_filings_are_a_fault_and_not_a_company_without_any() {
+        let store = reported();
+        fs::write(store.0.join("filings/0000000007.parquet"), "not parquet").unwrap();
+        let fault = store.figures().unwrap_err().to_string();
+        assert_eq!(fault, "collected filings read: ParquetError");
+        fs::remove_file(store.0.join("filings/0000000007.parquet")).unwrap();
+        symlink("nothing", store.0.join("filings/0000000007.parquet")).unwrap();
+        assert!(store.figures().is_err());
+    }
+
+    #[test]
+    fn a_split_that_misses_a_word_is_passed_over() {
+        let store = reported();
+        let row = |words: [Option<&str>; 3], shares: f64| {
+            let column = |word: Option<&str>| Arc::new(StringArray::from(vec![word])) as ArrayRef;
+            let [ticker, kind, state] = words.map(column);
+            let volume = Arc::new(Float64Array::from(vec![shares])) as ArrayRef;
+            let columns = [
+                ("ticker", ticker),
+                ("day", column(Some(DAY))),
+                ("kind", kind),
+                ("state", state),
+            ];
+            store.write(ADJUSTMENTS, columns.into_iter().chain([("volume", volume)]).collect());
+            store.figures()
+        };
+        let whole = [Some(NAME), Some("split"), Some("applied")];
+        assert!(row(whole, 2.0).is_ok());
+        assert!(row(whole, f64::NAN).is_err());
+        for missing in 0..3 {
+            let mut words = whole;
+            words[missing] = None;
+            assert!(row(words, 2.0).is_err(), "{missing}");
+        }
     }
 }
