@@ -27,6 +27,9 @@ const EPS: f64 = 1e-8;
 /// Fewer funds moving than this is noise: the accumulation is 0.
 const MOVING_FUNDS: f64 = 3.0;
 
+/// Dollars traded in a day, over the last 20 days. It limits how much of a name may trade.
+pub const VOLUME: &str = "dollar_volume_20d_raw";
+
 /// One row of the daily price panel.
 #[derive(Clone, Debug)]
 pub struct Bar {
@@ -88,6 +91,16 @@ pub struct Features {
     pub day: String,
     pub tickers: Vec<String>,
     pub columns: BTreeMap<&'static str, Vec<f64>>,
+}
+
+impl Features {
+    /// The dollars traded in a day of each name.
+    pub fn volumes(&self) -> Result<BTreeMap<String, f64>, Fault> {
+        let of = self.columns.get(VOLUME);
+        let of = of.filter(|column| column.len() == self.tickers.len());
+        let of = of.ok_or_else(|| Fault::Input(format!("the built features have no {VOLUME} for every name")))?;
+        Ok(self.tickers.iter().cloned().zip(of.iter().copied()).collect())
+    }
 }
 
 /// The pillars, as weighted within-sector percentiles of their components. `true` ranks low as better.
@@ -369,7 +382,7 @@ fn price_series(bars: &[&Bar]) -> Series {
     );
     columns.insert("dist_from_52w_high_ratio", distance(&high));
     columns.insert("dist_from_52w_low_ratio", distance(&low));
-    columns.insert("dollar_volume_20d_raw", rolling(&notional, 20, mean));
+    columns.insert(VOLUME, rolling(&notional, 20, mean));
     columns.insert(
         "momentum_change_21d_log_return",
         recent
@@ -494,7 +507,7 @@ pub fn build(
                 .push(values.last().copied().unwrap_or(NAN));
         }
     }
-    let liquidity: Vec<f64> = columns["dollar_volume_20d_raw"]
+    let liquidity: Vec<f64> = columns[VOLUME]
         .iter()
         .map(|d| {
             if d.is_nan() {
