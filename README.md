@@ -132,7 +132,11 @@ moments:                # when an order goes; the times are seconds since midnig
 
 What splits over night counts in new shares in the morning, as at a real broker. ne-data's `splits.json` says so before the
 day. If that list is older than five days, no name is sold because it fell. ne-data keeps only the newest list, so a dry run
-of an older day also knows what was corrected since then. Dividends aren't paid.
+of an older day also knows what was corrected since then.
+
+A dividend is paid in cash before the session from which a buyer no longer gets it, though a real one comes weeks later. For a
+spin-off the holder gets its worth in cash instead of the other company's shares. `paid_out` in `OUT_FILE` is the sum of both, with what
+is left of a share after a split.
 
 How the day ended is in `OUT_FILE`: the account with the cost and the stop of each holding, the notes for the next session,
 each order, and what somebody must look at. The log repeats that with `look at this day`.

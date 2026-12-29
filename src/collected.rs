@@ -279,32 +279,66 @@ fn whole(
     Ok(rows)
 }
 
-/// The splits of each stock.
-fn splits(published: &Published) -> Result<BTreeMap<String, Vec<Split>>, Fault> {
+/// A split, a spin-off or a dividend that is in the prices.
+struct Adjusted {
+    ticker: String,
+    day: Date,
+    split: bool,
+    /// So many shares one became.
+    shares: f64,
+    /// What it made of a price of 1.
+    price: f64,
+}
+
+fn adjusted(published: &Published) -> Result<Vec<Adjusted>, Fault> {
     let wrong = || Fault::Input("collected adjustments: a row that can't be".into());
-    let mut all: BTreeMap<String, Vec<Split>> = BTreeMap::new();
+    let mut all = Vec::new();
+    let mut seen = BTreeSet::new();
     let texts = ["ticker", "day", "kind", "state"];
-    for (words, shares) in whole(&published.adjustments, "adjustments", &texts, &[], &["volume"])? {
-        let (Ok([ticker, day, kind, state]), [shares]) = (<[String; 4]>::try_from(words), shares.as_slice()) else {
+    let rows = whole(&published.adjustments, "adjustments", &texts, &[], &["price", "volume"])?;
+    for (words, numbers) in rows {
+        let (Ok([ticker, day, kind, state]), [price, volume]) = (<[String; 4]>::try_from(words), numbers.as_slice())
+        else {
             return Err(wrong());
         };
-        let split = Split {
-            day: date(&day)?,
-            shares: *shares,
-        };
-        match (kind.as_str(), state.as_str()) {
-            ("split", "applied") if *shares > 0.0 => {
-                let of_it = all.entry(ticker).or_default();
-                if of_it.iter().any(|other| other.day == split.day) {
-                    return Err(Fault::Input(
-                        "collected adjustments: a stock splits twice in a day".into(),
-                    ));
-                }
-                of_it.push(split);
-            }
-            ("split", "unseen" | "withdrawn") | ("dividend", "applied" | "unseen" | "withdrawn") => (),
+        let day = date(&day)?;
+        let split = match (kind.as_str(), state.as_str()) {
+            ("split", "applied") if *price > 0.0 && *volume > 0.0 => true,
+            ("dividend", "applied") if *price > 0.0 && *price <= 1.0 && *volume == 1.0 => false,
+            ("split" | "dividend", "unseen" | "withdrawn") => continue,
             _ => return Err(wrong()),
+        };
+        // The vendor's volumes don't show every change of the number. A stock isn't worth more for it, so a higher price
+        // means fewer shares.
+        let shares = match split {
+            true => volume.min(1.0 / price),
+            false => 1.0,
+        };
+        if !seen.insert((ticker.clone(), day, split)) {
+            return Err(Fault::Input(
+                "collected adjustments: a stock splits or pays twice in a day".into(),
+            ));
         }
+        all.push(Adjusted {
+            ticker,
+            day,
+            split,
+            shares,
+            price: *price,
+        });
+    }
+    Ok(all)
+}
+
+/// The splits of each stock.
+fn splits(published: &Published) -> Result<BTreeMap<String, Vec<Split>>, Fault> {
+    let mut all: BTreeMap<String, Vec<Split>> = BTreeMap::new();
+    for row in adjusted(published)?.into_iter().filter(|row| row.split) {
+        let split = Split {
+            day: row.day,
+            shares: row.shares,
+        };
+        all.entry(row.ticker).or_default().push(split);
     }
     Ok(all)
 }
@@ -363,14 +397,43 @@ pub fn in_shares_of(store: &Path, day: Date, bars: &mut [Bar]) -> Result<bool, F
     Ok(true)
 }
 
-/// So many shares of a day became of one from the day before, for each stock that split between them. A list of that day
-/// says it, so nobody knew all of it before. In a spin-off nothing happens to the shares.
-pub fn became(published: &Published, day: Date) -> Result<BTreeMap<String, f64>, Fault> {
-    let splits = splits(published)?.into_iter();
-    let of_the_day = |splits: Vec<Split>| splits.into_iter().find(|split| split.day == day);
-    Ok(splits
-        .filter_map(|(ticker, splits)| Some((ticker, of_the_day(splits)?.shares)))
-        .collect())
+/// What a share of the session before is on the day.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Night {
+    /// So many shares.
+    pub shares: f64,
+    /// What a split or a spin-off made of a price of 1.
+    pub split: f64,
+    /// What a dividend then made of it.
+    pub dividend: f64,
+}
+
+impl Night {
+    /// Nothing happened.
+    pub const QUIET: Self = Self {
+        shares: 1.0,
+        split: 1.0,
+        dividend: 1.0,
+    };
+
+    /// The part of a holding's worth that went to who held it, as money or as shares of another company.
+    pub fn paid(&self) -> f64 {
+        (1.0 - self.shares * self.split * self.dividend).max(0.0)
+    }
+}
+
+/// What happened to each stock in the night before `day`. A list of that day says it, so nobody knew all of it before.
+pub fn over_night(published: &Published, day: Date) -> Result<BTreeMap<String, Night>, Fault> {
+    let mut all = BTreeMap::new();
+    for row in adjusted(published)?.into_iter().filter(|row| row.day == day) {
+        let night = all.entry(row.ticker).or_insert(Night::QUIET);
+        if row.split {
+            (night.shares, night.split) = (row.shares, row.price);
+        } else {
+            night.dividend = row.price;
+        }
+    }
+    Ok(all)
 }
 
 /// JSON lets a key be there twice, and then nobody knows which one is right.
@@ -1180,7 +1243,8 @@ mod tests {
                 ("day", words(&[DAY; 4])),
                 ("kind", words(&["split", "dividend", "split", "split"])),
                 ("state", words(&["applied", "applied", "withdrawn", "applied"])),
-                ("volume", numbers(&[2.0, 3.0, 5.0, 7.0])),
+                ("price", numbers(&[0.5, 0.25, 0.2, 1.0 / 7.0])),
+                ("volume", numbers(&[2.0, 1.0, 5.0, 7.0])),
             ],
         );
         fs::create_dir(store.0.join("filings")).unwrap();
@@ -1322,43 +1386,75 @@ mod tests {
         assert_eq!(of(bare), None);
     }
 
+    /// Writes the adjustments: ticker, day, kind and state, then price and volume.
+    fn adjust(store: &Store, rows: &[([Option<&str>; 4], f64, f64)]) {
+        let column = |at: usize| Arc::new(StringArray::from_iter(rows.iter().map(|row| row.0[at]))) as ArrayRef;
+        let words = ["ticker", "day", "kind", "state"].into_iter().enumerate();
+        let mut columns: Vec<_> = words.map(|(at, name)| (name, column(at))).collect();
+        for (name, number) in [("price", 1), ("volume", 2)] {
+            let of = |row: &([Option<&str>; 4], f64, f64)| if number == 1 { row.1 } else { row.2 };
+            columns.push((name, Arc::new(Float64Array::from_iter_values(rows.iter().map(of)))));
+        }
+        store.write(ADJUSTMENTS, columns);
+    }
+
     #[test]
     fn a_split_with_a_gap_is_passed_over() {
         let store = reported();
-        let row = |words: [Option<&str>; 4], shares: f64| {
-            let column = |word: Option<&str>| Arc::new(StringArray::from(vec![word])) as ArrayRef;
-            let volume = ("volume", Arc::new(Float64Array::from(vec![shares])) as ArrayRef);
-            let words = ["ticker", "day", "kind", "state"].into_iter().zip(words.map(column));
-            store.write(ADJUSTMENTS, words.chain([volume]).collect());
+        let row = |words: [Option<&str>; 4], price: f64, volume: f64| {
+            adjust(&store, &[(words, price, volume)]);
             store.figures()
         };
         let split = [Some(NAME), Some(DAY), Some("split"), Some("applied")];
         let dividend = [Some(NAME), Some(DAY), Some("dividend"), Some("withdrawn")];
         for whole in [split, dividend] {
-            assert!(row(whole, 2.0).is_ok());
-            assert!(row(whole, f64::NAN).is_err());
+            assert!(row(whole, 0.5, 2.0).is_ok());
+            assert!(row(whole, f64::NAN, 2.0).is_err() && row(whole, 0.5, f64::NAN).is_err());
             // The last one is a day or a word that can't be.
             let blank = (0..4).flat_map(|gap| [(gap, None), (gap, Some(" "))]);
             for (gap, word) in blank.chain((1..4).map(|gap| (gap, Some("2026-02-30")))) {
                 let mut words = whole;
                 words[gap] = word;
-                assert!(row(words, 2.0).is_err(), "{words:?}");
+                assert!(row(words, 0.5, 2.0).is_err(), "{words:?}");
             }
         }
-        assert!(row(split, 0.0).is_err());
+        assert!(row(split, 0.5, 0.0).is_err() && row(split, 0.0, 2.0).is_err());
+        let pays = [Some(NAME), Some(DAY), Some("dividend"), Some("applied")];
+        assert!(row(pays, 0.0, 1.0).is_err() && row(pays, 1.1, 1.0).is_err() && row(pays, 0.9, 2.0).is_err());
 
         // Twice on a day, on whichever one.
-        let two = |day: &str| Arc::new(StringArray::from(vec![day; 2])) as ArrayRef;
-        let words = [
-            ("ticker", NAME),
-            ("day", PRIOR),
-            ("kind", "split"),
-            ("state", "applied"),
-        ];
-        let volume = Arc::new(Float64Array::from(vec![2.0; 2])) as ArrayRef;
-        let rows = words.map(|(name, word)| (name, two(word)));
-        store.write(ADJUSTMENTS, rows.into_iter().chain([("volume", volume)]).collect());
-        assert!(store.figures().is_err());
+        for kind in ["split", "dividend"] {
+            let once = ([Some(NAME), Some(PRIOR), Some(kind), Some("applied")], 0.5, 1.0);
+            adjust(&store, &[once]);
+            assert!(store.figures().is_ok());
+            adjust(&store, &[once, once]);
+            assert!(store.figures().is_err());
+        }
+    }
+
+    #[test]
+    fn a_spin_off_pays_nothing_or_a_reverse_split_makes_rich() {
+        let store = reported();
+        let day = Date::parse(DAY).unwrap();
+        let night = |rows: &[(&str, &str, f64, f64)]| {
+            let row =
+                |&(day, kind, price, volume)| ([Some(NAME), Some(day), Some(kind), Some("applied")], price, volume);
+            adjust(&store, &rows.iter().map(row).collect::<Vec<_>>());
+            let of = over_night(&newest(&store.0, DAY).unwrap(), day)
+                .unwrap()
+                .get(NAME)
+                .copied()?;
+            Some((of.shares, (of.paid() * 1e6).round() / 1e6))
+        };
+        assert_eq!(night(&[(DAY, "split", 0.5, 2.0)]), Some((2.0, 0.0)));
+        assert_eq!(night(&[(DAY, "split", 0.8, 1.0)]), Some((1.0, 0.2)));
+        // The vendor's volume doesn't show that the number changed.
+        assert_eq!(night(&[(DAY, "split", 4.0, 1.0)]), Some((0.25, 0.0)));
+        assert_eq!(
+            night(&[(DAY, "split", 0.5, 2.0), (DAY, "dividend", 0.9, 1.0)]),
+            Some((2.0, 0.1))
+        );
+        assert_eq!(night(&[(PRIOR, "split", 0.5, 2.0)]), None);
     }
 
     /// Holders, report, amendment, quarter, CUSIP and shares.
