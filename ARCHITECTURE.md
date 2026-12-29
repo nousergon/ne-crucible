@@ -6,6 +6,7 @@ One row per module. A new module adds its row.
 | --- | --- |
 | `src/main.rs` | Start the program, log one JSON line per key step with the run id, and exit 1 on failure |
 | `src/lib.rs` | The program's name and its error type |
+| `src/better.rs` | An anytime confidence sequence for paired daily model differences. Nothing calls it yet; the monthly choice between models will |
 | `src/portfolio.rs` | The rules that turn alphas and the book held into the next book |
 | `src/rankings.rs` | The universe cut: which names the book may hold, ranked from the features |
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
