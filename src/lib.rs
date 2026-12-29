@@ -38,11 +38,25 @@ pub enum Fault {
     #[error(transparent)]
     File(#[from] std::io::Error),
     #[error(transparent)]
-    Json(#[from] serde_json::Error),
-    #[error(transparent)]
-    Yaml(#[from] serde_yaml_ng::Error),
-    #[error(transparent)]
     Parquet(#[from] parquet::errors::ParquetError),
     #[error(transparent)]
     Arrow(#[from] arrow::error::ArrowError),
+}
+
+/// Only where it is. The readers' own words quote what is there, and settings and holdings don't belong in a log.
+fn unread(place: Option<(usize, usize)>) -> Fault {
+    let place = place.map(|(line, column)| format!(" at line {line}, column {column}"));
+    Fault::Input(format!("a text can't be read{}", place.unwrap_or_default()))
+}
+
+impl From<serde_json::Error> for Fault {
+    fn from(error: serde_json::Error) -> Self {
+        unread(Some((error.line(), error.column())))
+    }
+}
+
+impl From<serde_yaml_ng::Error> for Fault {
+    fn from(error: serde_yaml_ng::Error) -> Self {
+        unread(error.location().map(|at| (at.line(), at.column())))
+    }
 }
