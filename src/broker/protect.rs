@@ -296,6 +296,7 @@ mod tests {
             filled: 0,
             average: 0.0,
             open: true,
+            confirmed: true,
         });
         assert!(protected(&mut broker)?.is_empty());
         assert_eq!(open(&mut broker)?, stop(DAY, 1, 6));
@@ -369,6 +370,7 @@ mod tests {
                 filled,
                 average: 80.0,
                 open: true,
+                confirmed: true,
             });
             assert!(protected(&mut broker).is_err());
             assert!(broker.ending.is_empty() && open(&mut broker)?.is_empty());

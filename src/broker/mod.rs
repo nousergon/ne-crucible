@@ -148,6 +148,8 @@ pub struct Known {
     pub average: f64,
     /// Whether it can still be filled. One that isn't open and not whole was refused or ended early.
     pub open: bool,
+    /// False if only we know of it: it may have gone or not, and a person must look.
+    pub confirmed: bool,
 }
 
 impl Known {
