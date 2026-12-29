@@ -208,8 +208,10 @@ impl Archive {
         let said = json!({"kind": kind, "params": params}).to_string();
         let table = table(recipe, &said, known, rows).map_err(|_| fault("the model's table can't be formed"))?;
         let broken = |fault: std::io::Error| Fault::Input(format!("the model program: {:?}", fault.kind()));
+        // Isolated, and without our environment, so that no setting of the machine changes a score or makes Python talk.
         let mut program = Command::new(&self.python)
-            .args(["-c", PROGRAM])
+            .args(["-I", "-c", PROGRAM])
+            .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -221,10 +223,7 @@ impl Archive {
         if !ended.status.success() {
             // Only with 3 it ends in its own words, which hold no value from the table.
             return Err(match ended.status.code() {
-                Some(3) => Fault::Input(format!(
-                    "the model program says: {}",
-                    String::from_utf8_lossy(&ended.stderr).trim_end()
-                )),
+                Some(3) => own_words(&ended.stderr),
                 _ => fault("the model program broke off"),
             });
         }
@@ -245,6 +244,15 @@ impl Archive {
             spread: unsure.then(|| of(1)),
         })
     }
+}
+
+/// The last line, with which the model program ends. What Python itself may have written before that can quote anything.
+fn own_words(said: &[u8]) -> Fault {
+    let said = String::from_utf8_lossy(said);
+    Fault::Input(format!(
+        "the model program says: {}",
+        said.lines().last().unwrap_or_default()
+    ))
 }
 
 fn missing(day: Date) -> Fault {
@@ -692,6 +700,12 @@ mod tests {
         let line = LINE.replace("{features", "{max_incomplete_row_ratio: 0.29, features");
         let line = recipe(&[("line", &line)]);
         assert!(enough(29, 100, &line).is_ok() && enough(30, 100, &line).is_err());
+    }
+
+    #[test]
+    fn a_warning_of_python_itself_gets_into_the_log() {
+        let said = own_words(b"Invalid -W option ignored: 'secret'\nthe recipe has no kind\n").to_string();
+        assert_eq!(said, "the model program says: the recipe has no kind");
     }
 
     #[test]
