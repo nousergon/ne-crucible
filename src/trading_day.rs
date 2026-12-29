@@ -4,6 +4,8 @@
 //! question, so nothing here can differ from the broker. Orders have no limit price, so what isn't filled is counted at
 //! the last price seen.
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     Fault,
     orders::{ByName, Order, ROUNDING, Side, is_price, price},
@@ -11,7 +13,7 @@ use crate::{
 };
 
 /// An order that waits for a good moment.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Waiting {
     pub order: Order,
     /// The price at which its shares were counted.

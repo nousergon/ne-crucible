@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     Fault,
     broker::Account,
@@ -21,7 +23,7 @@ pub struct Position {
 }
 
 /// What a session writes down for the next one.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Notes {
     pub day: Date,
     /// The most that the account was ever worth.

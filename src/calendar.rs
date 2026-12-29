@@ -1,6 +1,6 @@
 //! NYSE trading days, from a fixed table of holidays, as the engine's calendar has them.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Fault;
 
@@ -91,8 +91,8 @@ const FIRST_YEAR: i64 = 2025;
 const LAST_YEAR: i64 = 2032;
 
 /// A calendar date, as days since 1970-01-01.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(try_from = "String")]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Date(i64);
 
 impl TryFrom<String> for Date {
@@ -100,6 +100,12 @@ impl TryFrom<String> for Date {
 
     fn try_from(text: String) -> Result<Self, Fault> {
         Self::parse(&text)
+    }
+}
+
+impl From<Date> for String {
+    fn from(date: Date) -> Self {
+        date.to_string()
     }
 }
 
