@@ -5,8 +5,8 @@
 //! - `features/DAY.parquet`: the table of `write-features`, one file for each trading day
 //! - `scores/NAME/DAY.json`: what a recipe scored for that day, and the recipe as it was
 //!
-//! A run makes nothing else. A model and the table it learned from can be made again from the archive at any time, so
-//! neither is kept, and no run depends on what an earlier one left behind.
+//! A model and the table it learned from can be made again from the archive at any time, so neither is kept. A run that is
+//! killed while it writes can leave a `.partial-` file beside the scores. No run reads it, and it can be deleted.
 
 use std::{
     collections::BTreeMap,
@@ -31,15 +31,14 @@ use parquet::{
 use serde_json::{Value, json};
 
 use crate::{
-    Fault,
+    Fault, alone,
     calendar::Date,
+    features::MOVED,
     model::{self, Scores},
     recipe::{Estimator, Recipe, Target},
     recorded,
 };
 
-/// How each stock moved in a session, in logarithms, with splits and dividends taken out.
-const MOVED: &str = "return_1d_log_return";
 const LABEL: &str = "label";
 /// The model program is part of this one, so both are always of one release.
 const PROGRAM: &str = include_str!("../model/model.py");
@@ -74,6 +73,8 @@ impl Archive {
         if !day.is_trading_day()? {
             return Err(fault("scores are for a trading day"));
         }
+        // Another run could add scores of an earlier day while this one learns, which would then have them only in part.
+        let _alone = alone(&self.folder)?;
         let mut done = Vec::new();
         self.score_after(recipe, day, &mut done)?;
         Ok(done)
@@ -516,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn a_recipe_is_scored_before_the_one_it_learns_from_or_differently_the_second_time() {
+    fn a_recipe_is_scored_before_the_one_it_learns_from_or_twice_at_once_or_differently_the_second_time() {
         let files = Files::new(1);
         let second = FORMULA.replace("features: [size]", "inputs: ['predictions[first]']");
         let second = second.replace("{size:", "{'predictions[first]':");
@@ -526,6 +527,9 @@ mod tests {
         let scores = files.archive().scores(&second, day(1)).unwrap().unwrap();
         // 2 * (2 * 3 + 1) + 1
         assert!(close(scores.alpha["S3"], 15.0));
+        let other = alone(&files.0).unwrap();
+        assert!(score().unwrap_err().to_string().contains("another run"));
+        drop(other);
         assert!(score().is_ok());
         files.features(1, &[1], |n| moved(n, 1));
         assert!(score().unwrap_err().to_string().contains("other scores"));

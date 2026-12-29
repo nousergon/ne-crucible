@@ -84,7 +84,8 @@ from others also put their past scores there. Score one day first: its file show
 - **Gaps are counted, not filled.** If more rows are missing than the recipe allows, nothing is scored.
 - **A file that is there must be right.** One of another day or from another recipe is a fault and not a gap.
 - **Nothing is kept but the scores.** The same archive always gives the same ones, so a second run on a day checks the
-  first.
+  first. A run that is killed while it writes can leave a `.partial-` file, which nothing reads.
+- **One run at a time** has the archive. A second one ends at once and says so.
 
 A recorded day is a folder of Crucible's files for one day: `input_panel.parquet`, `input_features.parquet`,
 `input_coverage.json` (the names that left the universe), `input_universe_members.json`, `input_u_arm.yaml`,

@@ -22,7 +22,7 @@ use crate::{
     calendar::Date,
     collected::once,
     company,
-    features::{Company, Features},
+    features::{Company, Features, MOVED},
 };
 
 /// The features file's columns after `trading_day` and `ticker`, in order. `sector_raw` is text; every
@@ -31,7 +31,7 @@ use crate::{
 const FRONT: [&str; 29] = [
     "close_raw",
     "dollar_volume_20d_raw",
-    "return_1d_log_return",
+    MOVED,
     "momentum_20d_log_return",
     "return_60d_log_return",
     "mom_12_1_log_return",
