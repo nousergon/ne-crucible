@@ -29,6 +29,7 @@ One row per module. A new module adds its row.
 | `src/broker/logged.rs` | A broker that writes each order down first, and counts one that may have gone as open |
 | `src/broker/pretend.rs` | A broker that is only pretended, for tests and for days on which nothing may be sent |
 | `src/broker/protect.rs` | Ending the stops of a holding before it is sold, and keeping one on what is held |
+| `src/broker/run.rs` | A whole trading day: which order goes when, and what is there at the end |
 | `src/broker/summary.rs` | What each of the day's orders became, and what waiting for a good moment cost or saved |
 | `src/stops.rs` | Which stops at the broker to cancel and to place |
 | `src/recorded.rs` | Reading a recorded day of Crucible, sharing the Parquet price-row mapping, and comparing a book built here with its recorded one |
