@@ -25,9 +25,14 @@ One row per module. A new module adds its row.
 | `src/broker/mod.rs` | What a trading day needs of a broker, and the key that tells our orders apart |
 | `src/broker/ib.rs` | An account at Interactive Brokers, read through its gateway |
 | `src/broker/pretend.rs` | A broker that is only pretended, for tests and for days on which nothing may be sent |
+| `src/broker/protect.rs` | Ending our stops before a sell and carrying out the new stop plan against the broker |
 | `src/broker/summary.rs` | What each of the day's orders became, and what waiting for a good moment cost or saved |
 | `src/stops.rs` | Which stops at the broker to cancel and to place |
 | `src/recorded.rs` | Reading a recorded day of Crucible, sharing the Parquet price-row mapping, and comparing a book built here with its recorded one |
 
 The next collected-input change will wire `collected::newest` and `collected::bars` into the feature builder once
 company inputs from ne-data are available. The recorded-day commands still use recorded inputs.
+
+The trading-runner change will call `broker::protect::free` before sending a sell and `broker::protect::protect`
+to restore protection afterwards. That runner must acquire the exclusive account access required by `Broker` and
+report protection faults and names still needing a stop. The account command remains read-only.

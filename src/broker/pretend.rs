@@ -20,6 +20,8 @@ pub struct Pretend {
     pub slow: BTreeSet<String>,
     /// Orders for these names are refused.
     pub refused: BTreeSet<String>,
+    /// Stops for these names stay open when asked to end.
+    pub slow_cancel: BTreeSet<String>,
     /// While it is set, nothing answers.
     pub down: bool,
     orders: Vec<Known>,
@@ -148,6 +150,20 @@ impl Broker for Pretend {
         Ok(self.orders.clone())
     }
 
+    fn stop_numbers(&mut self, day: &str) -> Result<ByName<u32>, Fault> {
+        self.up()?;
+        let mut numbers = ByName::<u32>::new();
+        for key in self.came.iter().filter_map(|text| Key::read(text)) {
+            if let Kind::Stop(number) = key.kind
+                && key.day == day
+            {
+                let last = numbers.entry(key.name).or_default();
+                *last = (*last).max(number);
+            }
+        }
+        Ok(numbers)
+    }
+
     fn place(&mut self, ticket: &Ticket) -> Result<(), Fault> {
         self.up()?;
         let key = ticket.key.text();
@@ -197,9 +213,13 @@ impl Broker for Pretend {
 
     fn cancel(&mut self, key: &Key) -> Result<(), Fault> {
         self.up()?;
+        let waits = matches!(key.kind, Kind::Stop(_)) && self.slow_cancel.contains(&key.name);
         let key = key.text();
         let known = self.orders.iter_mut().find(|known| known.key == key);
-        known.ok_or_else(|| Fault::Input(format!("{key} is unknown")))?.open = false;
+        let known = known.ok_or_else(|| Fault::Input(format!("{key} is unknown")))?;
+        if !waits {
+            known.open = false;
+        }
         Ok(())
     }
 }

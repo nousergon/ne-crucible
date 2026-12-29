@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-use super::{Key, Kind, Known};
+use super::{Key, Known};
 use crate::{
     Fault,
     orders::{ByName, Side, price},
@@ -44,12 +44,7 @@ pub fn rows(day: &str, known: &[Known], sized: &ByName<f64>) -> Result<Vec<Row>,
         if key.day != day {
             continue;
         }
-        let fits = match key.kind {
-            Kind::Buy => of.order.side == Side::Buy && of.stop.is_none(),
-            Kind::Sell => of.order.side == Side::Sell && of.stop.is_none(),
-            Kind::Stop(_) => of.order.side == Side::Sell && of.stop.is_some(),
-        };
-        if key.name != of.order.name || !fits {
+        if !key.matches(of) {
             return Err(Fault::Input(format!("{} doesn't match its order", of.key)));
         }
         if of.filled > of.order.shares {
@@ -118,7 +113,7 @@ pub fn total(rows: &[Row]) -> Total {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::orders::Order;
+    use crate::{broker::Kind, orders::Order};
 
     fn known(
         day: &str,
@@ -138,10 +133,7 @@ mod tests {
             .text(),
             order: Order {
                 name: name.into(),
-                side: match kind {
-                    Kind::Buy => Side::Buy,
-                    Kind::Sell | Kind::Stop(_) => Side::Sell,
-                },
+                side: kind.side(),
                 shares: shares.0,
             },
             stop,

@@ -2,6 +2,7 @@
 
 pub mod ib;
 pub mod pretend;
+pub mod protect;
 pub mod summary;
 
 use std::collections::BTreeSet;
@@ -27,6 +28,15 @@ pub enum Kind {
     Sell,
     /// Sells once the price has fallen to it. The number tells the stops of one name and day apart.
     Stop(u32),
+}
+
+impl Kind {
+    fn side(self) -> Side {
+        match self {
+            Kind::Buy => Side::Buy,
+            Kind::Sell | Kind::Stop(_) => Side::Sell,
+        }
+    }
 }
 
 /// The name of an order of ours, which the broker keeps with it. The same order always has the same one, so after a
@@ -80,6 +90,12 @@ impl Key {
         // A second way to write the same key would let one order go twice.
         (key.text() == text).then_some(key)
     }
+
+    fn matches(&self, known: &Known) -> bool {
+        self.name == known.order.name
+            && self.kind.side() == known.order.side
+            && matches!(self.kind, Kind::Stop(_)) == known.stop.is_some()
+    }
 }
 
 /// An order on its way to the broker. Without `stop` it goes at whatever the market pays.
@@ -92,10 +108,7 @@ pub struct Ticket {
 
 impl Ticket {
     pub fn side(&self) -> Side {
-        match self.key.kind {
-            Kind::Buy => Side::Buy,
-            Kind::Sell | Kind::Stop(_) => Side::Sell,
-        }
+        self.key.kind.side()
     }
 }
 
@@ -114,14 +127,20 @@ pub struct Known {
 }
 
 /// Every answer is about this moment. An answer that isn't whole is a fault, never a shorter list.
+/// The trading runner must have exclusive order-writing access to the account, including across sessions, from
+/// before freeing any stops until the sells and their protection are in place. The broker can still fill orders.
 pub trait Broker {
     fn account(&mut self) -> Result<Account, Fault>;
     /// Whole shares. A name sold short or a part of a share is a fault.
     fn held(&mut self) -> Result<ByName<u64>, Fault>;
     /// The last prices. A name without one is missing.
     fn prices(&mut self, names: &BTreeSet<String>) -> Result<ByName<f64>, Fault>;
-    /// All orders that are open, and all that ended today, also those of others.
+    /// All orders that are open, and all that ended today, also those of others. Fills are reflected in the holdings
+    /// and in the remaining shares of open orders; neither answer may use a stale view.
     fn orders(&mut self) -> Result<Vec<Known>, Fault>;
+    /// The highest stop number of ours for each name on `day`, including refused and ended orders, even after
+    /// they leave `orders`. A broker that can't answer for that day must return a fault.
+    fn stop_numbers(&mut self, day: &str) -> Result<ByName<u32>, Fault>;
     /// Returns once the broker has the order. After a fault nobody knows whether it has: ask for `orders`.
     fn place(&mut self, ticket: &Ticket) -> Result<(), Fault>;
     /// Asks for the end of an order. `orders` says when it has ended, and it can still be filled until then.
