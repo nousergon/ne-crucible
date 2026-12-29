@@ -10,6 +10,7 @@ standard deviation of its error, where the model knows one. No file is ever writ
 
 import io
 import json
+import math
 import os
 import sys
 import uuid
@@ -23,30 +24,41 @@ import pyarrow.parquet as pq
 from sklearn.linear_model import BayesianRidge, LinearRegression, Ridge
 
 LABEL = "label"
-# What a recipe may set. LightGBM passes over a name that it doesn't know, and then the recipe is of another model.
-SETTINGS = {
-    "ols": set(),
-    "ridge": {"alpha"},
-    "bayesian_ridge": {"max_iter", "tol", "alpha_1", "alpha_2", "lambda_1", "lambda_2"},
+# What a recipe may set, and as what. LightGBM passes over a name that it doesn't know, takes `null` for "not set" and
+# reads more settings out of a text, and then the recipe is of another model.
+SETTINGS: dict[str, dict[str, Any]] = {
+    "ols": {},
+    "ridge": {"alpha": float},
+    "bayesian_ridge": {
+        "max_iter": int,
+        "tol": float,
+        "alpha_1": float,
+        "alpha_2": float,
+        "lambda_1": float,
+        "lambda_2": float,
+    },
     "lightgbm": {
-        "num_boost_round",
-        "seed",
-        "objective",
-        "num_leaves",
-        "max_depth",
-        "min_child_samples",
-        "learning_rate",
-        "feature_fraction",
-        "bagging_fraction",
-        "bagging_freq",
-        "lambda_l1",
-        "lambda_l2",
-        "min_split_gain",
-        "max_bin",
+        "num_boost_round": int,
+        "seed": int,
+        "objective": {"regression", "regression_l1", "huber"},
+        "num_leaves": int,
+        "max_depth": int,
+        "min_child_samples": int,
+        "learning_rate": float,
+        "feature_fraction": float,
+        "bagging_fraction": float,
+        "bagging_freq": int,
+        "lambda_l1": float,
+        "lambda_l2": float,
+        "min_split_gain": float,
+        "max_bin": int,
     },
 }
 NEEDED = {"lightgbm": {"num_boost_round", "seed"}}
-OBJECTIVES = {"regression", "regression_l1", "huber"}
+LINES = {"ols": LinearRegression, "ridge": Ridge, "bayesian_ridge": BayesianRidge}
+# What the library's own `predict` works with, and its shape: one number for each letter `n` and column.
+LEARNED = {"coef_": "n", "intercept_": ""}
+UNSURE = {"alpha_": "", "sigma_": "nn", "X_offset_": "n"}
 
 
 class Fault(Exception):
@@ -72,35 +84,43 @@ def numbers(path: Path, columns: list[str]) -> np.ndarray:
     return read
 
 
+def allowed(value: Any, kind: Any) -> bool:
+    if isinstance(kind, set):
+        return isinstance(value, str) and value in kind
+    # A whole number is also a number, but `true` is none.
+    return type(value) is int or (kind is float and type(value) is float and math.isfinite(value))
+
+
 def fit(recipe: dict[str, Any], table: Path) -> dict[str, Any]:
     if set(recipe) != {"kind", "params", "columns"}:
         raise Fault("a recipe is a kind, params and columns")
     kind, params, columns = recipe["kind"], recipe["params"], recipe["columns"]
     if kind not in SETTINGS:
         raise Fault("there is no such kind of model")
-    if not (NEEDED.get(kind, set()) <= set(params) <= SETTINGS[kind]):
+    if not (NEEDED.get(kind, set()) <= set(params) <= set(SETTINGS[kind])):
         raise Fault("the recipe lacks a setting, or has one that this kind doesn't know")
+    if not all(allowed(value, SETTINGS[kind][name]) for name, value in params.items()):
+        raise Fault("a setting has a value that it can't have")
     read = numbers(table, [*columns, LABEL])
     rows, labels = read[:, :-1], read[:, -1]
-    made = {"kind": kind, "columns": columns}
     if kind == "lightgbm":
-        return made | {"trees": trees(params, rows, labels)}
-    if kind == "bayesian_ridge":
-        model = BayesianRidge(**params).fit(rows, labels)
-        if model.n_iter_ >= model.max_iter:
+        return {"kind": kind, "columns": columns, "learned": trees(params, rows, labels)}
+    model = LINES[kind](**params).fit(rows, labels)
+    # At its last allowed step it may just have settled. Then one more step changes nothing.
+    if kind == "bayesian_ridge" and model.n_iter_ == model.max_iter:
+        longer = BayesianRidge(**params | {"max_iter": model.max_iter + 1}).fit(rows, labels)
+        if longer.n_iter_ > model.n_iter_:
             raise Fault("the model didn't settle")
-        # What `BayesianRidge.predict(return_std=True)` works with.
-        spread = {"noise": 1.0 / model.alpha_, "weights": model.sigma_.tolist(), "center": model.X_offset_.tolist()}
-        made["spread"] = spread
-    else:
-        model = (LinearRegression() if kind == "ols" else Ridge(**params)).fit(rows, labels)
-    return made | {"weights": model.coef_.tolist(), "start": float(model.intercept_)}
+    learned = {name: np.asarray(getattr(model, name)).tolist() for name in shapes(kind)}
+    return {"kind": kind, "columns": columns, "learned": learned}
+
+
+def shapes(kind: str) -> dict[str, str]:
+    return LEARNED | UNSURE if kind == "bayesian_ridge" else LEARNED
 
 
 def trees(params: dict[str, Any], rows: np.ndarray, labels: np.ndarray) -> str:
     """Grow the same trees each time: in one thread, and with one number that all choices by chance come from."""
-    if params.get("objective", "regression") not in OBJECTIVES:
-        raise Fault("the objective isn't one that this slot compares")
     params = {"objective": "regression", **params}
     rounds, seed = params.pop("num_boost_round"), params["seed"]
     names = ["bagging", "feature_fraction", "data_random", "drop", "extra", "objective"]
@@ -111,21 +131,35 @@ def trees(params: dict[str, Any], rows: np.ndarray, labels: np.ndarray) -> str:
 
 
 def score(model: dict[str, Any], table: Path) -> pa.Table:
-    rows = numbers(table, model["columns"])
-    if model["kind"] == "lightgbm":
-        found = lightgbm.Booster(model_str=model["trees"]).predict(rows, num_threads=1)
-        return pa.table({"score": np.asarray(found)})
-    scores = {"score": rows @ np.array(model["weights"]) + model["start"]}
-    if spread := model.get("spread"):
-        off = rows - np.array(spread["center"])
-        unsure = ((off @ np.array(spread["weights"])) * off).sum(axis=1)
-        scores["spread"] = np.sqrt(unsure.clip(0.0) + spread["noise"])
-    return pa.table(scores)
+    if set(model) != {"kind", "columns", "learned"} or model["kind"] not in SETTINGS:
+        raise Fault("this is no model")
+    kind, columns, learned = model["kind"], model["columns"], model["learned"]
+    rows = numbers(table, columns)
+    if kind == "lightgbm":
+        return pa.table({"score": np.asarray(lightgbm.Booster(model_str=learned).predict(rows, num_threads=1))})
+    if set(learned) != set(shapes(kind)):
+        raise Fault("the model lacks something that it learned")
+    made = LINES[kind]()
+    for name, shape in shapes(kind).items():
+        value = np.array(learned[name], dtype="float64")
+        if value.shape != (len(columns),) * len(shape):
+            raise Fault("what the model learned doesn't fit its columns")
+        setattr(made, name, value)
+    if kind == "bayesian_ridge":
+        found, spread = made.predict(rows, return_std=True)
+        return pa.table({"score": found, "spread": spread})
+    return pa.table({"score": made.predict(rows)})
+
+
+def once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    if len(dict(pairs)) != len(pairs):
+        raise Fault("the recipe or the model says a thing twice")
+    return dict(pairs)
 
 
 def described(path: Path) -> dict[str, Any]:
     try:
-        return json.loads(path.read_text())
+        return json.loads(path.read_text(), object_pairs_hook=once)
     except (OSError, ValueError) as fault:
         raise Fault(f"the recipe or the model can't be read: {type(fault).__name__}") from None
 
@@ -158,9 +192,15 @@ def main(args: list[str]) -> None:
 
 
 if __name__ == "__main__":
+    # LightGBM itself writes what it was given to both outputs, past Python. Only this program's own words get out.
+    words = os.fdopen(os.dup(2), "w")
+    for output in [1, 2]:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), output)
     try:
         main(sys.argv[1:])
     except Fault as fault:
-        sys.exit(str(fault))
+        print(fault, file=words, flush=True)
+        sys.exit(1)
     except Exception as fault:  # noqa: BLE001 - a library's own words can quote what it was given
-        sys.exit(f"the model failed: {type(fault).__name__}")
+        print(f"the model failed: {type(fault).__name__}", file=words, flush=True)
+        sys.exit(1)

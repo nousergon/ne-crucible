@@ -1,6 +1,9 @@
 import json
+import subprocess
+import sys
 from pathlib import Path
 
+import lightgbm
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -56,6 +59,9 @@ def test_the_same_table_grows_other_trees(tmp_path: Path) -> None:
         ("lightgbm", {"seed": 3}),
         ("lightgbm", TREES | {"num_leafs": 3}),
         ("lightgbm", TREES | {"objective": "binary"}),
+        ("lightgbm", TREES | {"seed": None}),
+        ("lightgbm", TREES | {"num_leaves": "3 max_bin=7"}),
+        ("ridge", {"alpha": True}),
         ("bayesian_ridge", {"max_iter": 1}),
     ],
 )
@@ -82,3 +88,41 @@ def test_a_model_that_decided_something_is_written_over(tmp_path: Path) -> None:
         model.main(["fit", *(str(tmp_path / name) for name in ["recipe", "table", "model"])])
     assert (tmp_path / "model").read_bytes() == before
     assert len(list(tmp_path.iterdir())) == 5
+
+
+def test_a_model_that_settled_at_its_last_allowed_step_is_turned_down(tmp_path: Path) -> None:
+    steps = BayesianRidge().fit(ROWS, LABELS).n_iter_
+    run(tmp_path, "bayesian_ridge", {"max_iter": steps})
+    with pytest.raises(model.Fault, match="settle"):
+        run(tmp_path, "bayesian_ridge", {"max_iter": steps - 1})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"kind": "forest"}, {"alpha_": None}, {"intercept_": [1.0, 2.0]}, {"sigma_": [[1.0]]}, {"coef_": [1.0]}],
+)
+def test_a_damaged_model_still_scores(tmp_path: Path, change: dict) -> None:
+    run(tmp_path, "bayesian_ridge", {})
+    made = json.loads((tmp_path / "model").read_text())
+    for name, value in change.items():
+        (made if name == "kind" else made["learned"])[name] = value
+        if value is None:
+            del made["learned"][name]
+    (tmp_path / "damaged").write_text(json.dumps(made))
+    with pytest.raises(model.Fault):
+        model.main(["score", *(str(tmp_path / name) for name in ["damaged", "asked", "other"])])
+
+
+def test_a_setting_given_twice_makes_a_model_of_the_last_one(tmp_path: Path) -> None:
+    (tmp_path / "recipe").write_text('{"kind": "ridge", "params": {"alpha": 1.0, "alpha": 2.0}, "columns": ["a"]}')
+    with pytest.raises(model.Fault, match="twice"):
+        model.described(tmp_path / "recipe")
+
+
+def test_a_library_writes_what_it_was_given_past_the_program(tmp_path: Path) -> None:
+    with pytest.raises(lightgbm.basic.LightGBMError):
+        run(tmp_path, "lightgbm", TREES | {"learning_rate": -7.0})
+    given = [str(tmp_path / name) for name in ["recipe", "table", "model"]]
+    command = [sys.executable, model.__file__, "fit", *given]
+    ended = subprocess.run(command, check=False, capture_output=True, text=True)  # noqa: S603 - this program itself
+    assert (ended.returncode, ended.stdout, ended.stderr) == (1, "", "the model failed: LightGBMError\n")
