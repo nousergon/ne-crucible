@@ -510,10 +510,7 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
 
 /// Every number column of a recorded features file.
 fn recorded_columns() -> Vec<&'static str> {
-    crate::model::COLUMNS
-        .into_iter()
-        .filter(|c| *c != crate::model::SECTOR)
-        .collect()
+    crate::model::columns().filter(|c| *c != crate::model::SECTOR).collect()
 }
 
 /// How each feature built here compares with the recorded one: the largest difference, relative to the value

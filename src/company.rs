@@ -13,8 +13,9 @@ pub const INVESTMENT_GROWTH: &str = "capex_growth_5y_ratio";
 pub const PAYOUT: &str = "payout_ratio";
 pub const SECTOR_AGE: &str = "sector_earliest_snapshot_backfill_raw";
 
-/// They are passed through as they are.
+/// They are passed through as they are, in this order.
 pub const ALL: [&str; 12] = [
+    SECTOR_AGE,
     RETURN_ON_EQUITY,
     DEBT_TO_EQUITY,
     GROSS_MARGIN,
@@ -26,5 +27,4 @@ pub const ALL: [&str; 12] = [
     EARNINGS_GROWTH,
     INVESTMENT_GROWTH,
     PAYOUT,
-    SECTOR_AGE,
 ];

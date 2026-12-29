@@ -42,7 +42,7 @@ pub struct Bar {
 #[derive(Clone, Debug, Default)]
 pub struct Company {
     pub sector: Option<String>,
-    /// The other inputs read as they are, by their feature names (roe_ratio, payout_ratio, ...).
+    /// The other inputs read as they are, by the names in `company::ALL`.
     pub values: BTreeMap<String, f64>,
     pub funds: Funds,
 }
