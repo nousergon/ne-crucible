@@ -22,6 +22,7 @@ One row per module. A new module adds its row.
 | `src/timing.rs` | Whether now is a good moment for an order, and why |
 | `src/trading_day.rs` | The orders of a day, minute by minute, and the money that buys may spend |
 | `src/broker/mod.rs` | What a trading day needs of a broker, and the key that tells our orders apart |
+| `src/broker/journal.rs` | Each order written down before it goes, and which written orders the broker does not know |
 | `src/broker/pretend.rs` | A broker that is only pretended, for tests and for days on which nothing may be sent |
 | `src/broker/protect.rs` | Taking the stops off a holding before it is sold, and putting back what is left |
 | `src/broker/summary.rs` | What each of the day's orders became, and what waiting for a good moment cost or saved |
