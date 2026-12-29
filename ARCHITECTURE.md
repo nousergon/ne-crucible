@@ -27,6 +27,7 @@ One row per module. A new module adds its row.
 | `src/broker/ib.rs` | An account at Interactive Brokers, read through its gateway |
 | `src/broker/journal.rs` | Each order written down before it goes, and which of them the broker doesn't know. One run at a time |
 | `src/broker/logged.rs` | A broker that writes each order down first, and counts one that may have gone as open |
+| `src/broker/look.rs` | Cash, holdings and orders of one moment, and what the orders take of the money and of the day's limit |
 | `src/broker/pretend.rs` | A broker that is only pretended, for tests and for days on which nothing may be sent |
 | `src/broker/protect.rs` | Ending the stops of a holding before it is sold, and keeping one on what is held |
 | `src/broker/summary.rs` | What each of the day's orders became, and what waiting for a good moment cost or saved |

@@ -11,7 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{Key, Known, Ticket};
-use crate::{Fault, calendar::Date};
+use crate::{Fault, calendar::Date, orders::ByName};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Written {
@@ -110,6 +110,13 @@ impl Journal {
         Ok(all)
     }
 
+    /// The price at which each buy or sell of the day was sized. A name has one of them a day.
+    pub fn sized(&self) -> Result<ByName<f64>, Fault> {
+        let written = self.read()?.into_iter().map(|of| of.ticket);
+        let traded = written.filter(|of| !of.key.kind.is_stop());
+        Ok(traded.map(|of| (of.key.name, of.sized)).collect())
+    }
+
     /// The written orders that the broker doesn't have. An order of ours that it has and that isn't written down with
     /// the same shares is a fault.
     pub fn unknown(&self, known: &[Known]) -> Result<Vec<Written>, Fault> {
@@ -157,10 +164,7 @@ fn unusable(fault: &io::Error) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        broker::{Broker, Kind, pretend::Pretend},
-        orders::ByName,
-    };
+    use crate::broker::{Broker, Kind, pretend::Pretend};
 
     const DAY: &str = "2026-03-06";
 
@@ -191,6 +195,7 @@ mod tests {
         let all = journal.read()?;
         assert_eq!(fs::read_dir(&journal.around)?.count(), 1, "a draft was left behind");
         assert_eq!((all.len(), all[0].ticket.shares, all[0].run.as_str()), (1, 5, "first"));
+        assert_eq!(journal.sized()?, [("AAA".to_owned(), 1.0)].into());
         Ok(())
     }
 
