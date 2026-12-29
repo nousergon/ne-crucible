@@ -104,10 +104,21 @@ const CURRENT_ASSETS: &[&str] = &["AssetsCurrent"];
 const CURRENT_LIABILITIES: &[&str] = &["LiabilitiesCurrent"];
 const SHARES: &[&str] = &["dei:EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding"];
 const AVERAGE_SHARES: &[&str] = &["WeightedAverageNumberOfDilutedSharesOutstanding"];
+const ALL_DEBT: &[&str] = &["DebtLongtermAndShorttermCombinedAmount"];
+/// Long-term debt with the part of it that is due within a year.
+const LONG_DEBT: &[&str] = &["LongTermDebt"];
+/// Long-term debt without that part, and that part.
+const LONG_DEBT_LATER: &[&str] = &["LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations"];
+const LONG_DEBT_SOON: &[&str] = &["LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent"];
+/// All that is due within a year: that part and short-term debt.
+const DEBT_SOON: &[&str] = &["DebtCurrent"];
+const SHORT_DEBT: &[&str] = &["ShortTermBorrowings"];
+/// A part of short-term debt, and all of it for those who name no other.
+const PAPER: &[&str] = &["CommercialPaper"];
 /// Every balance sheet has it.
 const ASSETS: &[&str] = &["Assets"];
 
-const READ: [&[&str]; 14] = [
+const READ: [&[&str]; 21] = [
     INCOME,
     REVENUE,
     GROSS_PROFIT,
@@ -121,6 +132,13 @@ const READ: [&[&str]; 14] = [
     CURRENT_LIABILITIES,
     SHARES,
     AVERAGE_SHARES,
+    ALL_DEBT,
+    LONG_DEBT,
+    LONG_DEBT_LATER,
+    LONG_DEBT_SOON,
+    DEBT_SOON,
+    SHORT_DEBT,
+    PAPER,
     ASSETS,
 ];
 
@@ -249,6 +267,48 @@ impl Known<'_> {
         self.year(DIVIDENDS).or_else(none)
     }
 
+    /// All that it borrowed: what is due later, and what is due within a year. The second is the part of the long-term debt
+    /// that is due soon, and short-term debt.
+    ///
+    /// A company without short-term debt, or with none due soon, doesn't say so. So what isn't named counts as none, but
+    /// long-term debt must be named. If totals overlap and nothing says by how much, a total is less than its parts,
+    /// or a number is there that can't be used, nobody knows.
+    fn debt(&self) -> Option<f64> {
+        let day = self.day?;
+        let of = |names| self.balance(names);
+        let parts = [
+            LONG_DEBT,
+            LONG_DEBT_LATER,
+            LONG_DEBT_SOON,
+            DEBT_SOON,
+            SHORT_DEBT,
+            PAPER,
+            ALL_DEBT,
+        ];
+        if parts
+            .iter()
+            .any(|names| of(names).is_none() && !self.silent(names, day))
+        {
+            return None;
+        }
+        if let Some(all) = of(ALL_DEBT) {
+            return Some(all);
+        }
+        let (long, later) = (of(LONG_DEBT), of(LONG_DEBT_LATER));
+        let (due, short) = (of(DEBT_SOON), of(SHORT_DEBT));
+        let soon = of(LONG_DEBT_SOON).or_else(|| Some((due? - short?).max(0.0)));
+        let least_soon = soon.unwrap_or(0.0);
+        let least = short.or_else(|| of(PAPER)).unwrap_or(0.0);
+        let less = |total: Option<f64>, parts: f64| total.is_some_and(|total| total < parts);
+        if less(due, least_soon + least) || less(long, later.unwrap_or(0.0) + least_soon) {
+            return None;
+        }
+        match due {
+            Some(due) => Some(due + later.or_else(|| Some(long? - soon?))?),
+            None => Some(least + long.or_else(|| Some(later? + least_soon))?),
+        }
+    }
+
     /// By how much the newest whole year is above the one so many years before, for each year between.
     fn growth(&self, names: &[&str], unit: &str, between: i32, splits: &[Split]) -> Option<f64> {
         let (newest, _) = self.years(names, unit).pop_last()?;
@@ -332,9 +392,12 @@ fn over(value: f64, of: f64) -> Option<f64> {
 type Figure = fn(&Known<'_>) -> Option<f64>;
 
 /// How each input that comes from filings is computed.
-const FIGURES: [(&str, Figure); 10] = [
+const FIGURES: [(&str, Figure); 11] = [
     (RETURN_ON_EQUITY, |of| {
         Some(over(of.year(INCOME)?, of.balance(EQUITY)?)?.clamp(-1.0, 1.0))
+    }),
+    (DEBT_TO_EQUITY, |of| {
+        Some((over(of.debt()?, of.balance(EQUITY)?)? / 2.0).clamp(-3.0, 3.0))
     }),
     (GROSS_MARGIN, |of| {
         Some(over(of.gross_profit()?, of.year(REVENUE)?)?.clamp(0.0, 1.0))
@@ -454,6 +517,7 @@ mod tests {
         facts.extend([
             at("Assets", 1000.0),
             at("StockholdersEquity", 100.0),
+            at("LongTermDebt", 50.0),
             at("AssetsCurrent", 90.0),
             at("LiabilitiesCurrent", 60.0),
             count(SHARES[0], None, "2026-09-30", 100.0),
@@ -483,6 +547,7 @@ mod tests {
     fn a_figure_that_is_never_computed_or_wrong() {
         let expected = [
             (RETURN_ON_EQUITY, 0.2),
+            (DEBT_TO_EQUITY, 0.25),
             (GROSS_MARGIN, 0.4),
             (CURRENT_RATIO, 0.5),
             (PRICE_TO_EARNINGS, 50.0 / 30.0),
@@ -731,6 +796,70 @@ mod tests {
     }
 
     #[test]
+    fn a_debt_that_counts_twice_or_not() {
+        // It has 100 that is due later, 10 of its long-term debt that is due soon, and 5 of short-term debt, 3 of them paper.
+        let all = [
+            (LONG_DEBT[0], 110.0),
+            (LONG_DEBT_LATER[0], 100.0),
+            (LONG_DEBT_SOON[0], 10.0),
+            (DEBT_SOON[0], 15.0),
+            (SHORT_DEBT[0], 5.0),
+            (PAPER[0], 3.0),
+        ];
+        let debt = |parts: &[(&str, f64)]| {
+            let mut facts = without(LONG_DEBT[0]);
+            facts.extend(parts.iter().map(|(name, value)| at(name, *value)));
+            let ratio = figure(&facts, DEBT_TO_EQUITY);
+            (!ratio.is_nan()).then_some((ratio * 200.0).round())
+        };
+        for named in 0..64 {
+            let parts: Vec<_> = (0..6).filter(|i| named >> i & 1 == 1).map(|i| all[i]).collect();
+            let has = |i: usize| named >> i & 1 == 1;
+            let (long, later, soon, due, short, paper) = (has(0), has(1), has(2), has(3), has(4), has(5));
+            // Only if nothing else tells them does what isn't named count as none.
+            let short_term = if due || short {
+                5.0
+            } else if paper {
+                3.0
+            } else {
+                0.0
+            };
+            let expected = match (long, later) {
+                (false, false) => None,
+                (true, false) if due && !soon && !short => None,
+                (false, true) if !due && !soon => Some(100.0 + short_term),
+                _ => Some(110.0 + short_term),
+            };
+            assert_eq!(debt(&parts), expected, "{parts:?}");
+        }
+        // A number that can't be used is no sign that there is none.
+        for (name, value) in all.into_iter().chain([(ALL_DEBT[0], 115.0)]) {
+            let of = at(name, value);
+            let foreign = Fact {
+                unit: "EUR".into(),
+                ..of.clone()
+            };
+            for of in [foreign, Fact { value: f64::NAN, ..of }] {
+                let facts: Vec<Fact> = without(name).into_iter().chain([of]).collect();
+                assert!(figure(&facts, DEBT_TO_EQUITY).is_nan(), "{name}");
+            }
+        }
+        assert_eq!(debt(&[(ALL_DEBT[0], 115.0), all[1]]), Some(115.0));
+        // A total that is less than its parts.
+        let less = (DEBT_SOON[0], 9.0);
+        for parts in [
+            [all[1], all[2], less],
+            [all[0], all[2], less],
+            [all[1], (SHORT_DEBT[0], 10.0), less],
+            [all[1], (LONG_DEBT[0], 99.0), all[4]],
+            [(LONG_DEBT[0], 9.0), all[2], all[4]],
+            [(LONG_DEBT[0], 9.0), all[3], all[4]],
+        ] {
+            assert_eq!(debt(&parts), None, "{parts:?}");
+        }
+    }
+
+    #[test]
     fn a_ratio_to_nothing_or_less_that_looks_like_a_number() {
         let of = |concept: &str, value: f64| {
             let mut facts = whole();
@@ -739,7 +868,7 @@ mod tests {
             facts
         };
         let less = of("StockholdersEquity", -100.0);
-        assert!(figure(&less, RETURN_ON_EQUITY).is_nan());
+        assert!(figure(&less, RETURN_ON_EQUITY).is_nan() && figure(&less, DEBT_TO_EQUITY).is_nan());
         assert!(figure(&of("Revenues", 0.0), GROSS_MARGIN).is_nan());
         assert!(figure(&of("NetIncomeLoss", 0.0), PRICE_TO_EARNINGS).is_nan());
         assert!(figure(&of("StockholdersEquity", 0.0), PRICE_TO_BOOK).is_nan());
