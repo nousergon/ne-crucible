@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub type ByName<T> = BTreeMap<String, T>;
 
@@ -14,7 +14,7 @@ pub(crate) const SHARE_ROUNDING: f64 = 1e-9;
 /// A stop nearer to the price than this is a mistake: it would sell on any day.
 pub(crate) const NEAREST_STOP: f64 = 1e-3;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     Buy,
