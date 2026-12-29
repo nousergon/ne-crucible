@@ -131,7 +131,8 @@ moments:                # when an order goes; the times are seconds since midnig
 ```
 
 What splits over night counts in new shares in the morning, as at a real broker. ne-data's `splits.json` says so before the
-day. If that list is older than five days, no name is sold because it fell. Dividends aren't paid.
+day. If that list is older than five days, no name is sold because it fell. ne-data keeps only the newest list, so a dry run
+of an older day also knows what was corrected since then. Dividends aren't paid.
 
 How the day ended is in `OUT_FILE`: the account with the cost and the stop of each holding, the notes for the next session,
 each order, and what somebody must look at. The log repeats that with `look at this day`.

@@ -138,7 +138,9 @@ impl Done {
 struct Known<'a> {
     day: Date,
     session: &'a Session,
-    /// Until the session before.
+    /// Until the session before, as the vendor wrote them then.
+    went: &'a [Bar],
+    /// The same in shares of the day, as far as the morning knows what splits.
     bars: &'a [Bar],
     splits_known: bool,
     volumes: &'a ByName<f64>,
@@ -206,7 +208,8 @@ pub fn dry_run(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
     let session = session::build(&scores, &members, &built.bars, &features, &known);
     let volumes = features.volumes()?;
     // Also of what is in no index, such as the benchmark and a holding that has left.
-    let mut bars = collected::bars(&collected::newest(files.store, &known)?)?;
+    let went = collected::bars(&collected::newest(files.store, &known)?)?;
+    let mut bars = went.clone();
     let splits_known = collected::in_shares_of(files.store, on, &mut bars)?;
     let published = collected::newest(files.store, day)?;
     let mut prices = collected::bars(&published)?;
@@ -215,6 +218,7 @@ pub fn dry_run(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
     let known = Known {
         day: on,
         session: &session,
+        went: &went,
         bars: &bars,
         splits_known,
         volumes: &volumes,
@@ -504,10 +508,11 @@ fn prices(of: &Known, last: Option<&Done>) -> Prices {
     let held = last.into_iter().flat_map(|last| &last.held);
     let newest = held.map(|(name, held)| (name.clone(), (&*since, of.in_new_shares(name, held.price))));
     let mut newest: ByName<(&str, f64)> = newest.collect();
-    for bar in of.bars.iter().filter(|bar| is_price(bar.close)) {
-        let newest = newest.entry(bar.ticker.clone()).or_insert((&bar.day, bar.close));
+    for bar in of.went.iter().filter(|bar| is_price(bar.close)) {
+        let close = of.in_new_shares(&bar.ticker, bar.close);
+        let newest = newest.entry(bar.ticker.clone()).or_insert((&bar.day, close));
         if *bar.day >= *newest.0 {
-            *newest = (&bar.day, bar.close);
+            *newest = (&bar.day, close);
         }
     }
     let mut closes: ByName<f64> = newest.into_iter().map(|(name, (_, at))| (name, at)).collect();
@@ -566,12 +571,13 @@ mod tests {
 
     /// Trades a day on which each of these names had these prices, and every other one 10 all day.
     fn traded(day: &str, last: Option<&Done>, bars: &[Bar], prices: &[(&str, [f64; 3])]) -> Result<Done, Fault> {
-        traded_after(&[], day, last, bars, prices)
+        traded_after(&[], true, day, last, bars, prices)
     }
 
-    /// So many shares one became over night.
+    /// So many shares one became over night, and whether the vendor announced it.
     fn traded_after(
         became: &[(&str, f64)],
+        announced: bool,
         day: &str,
         last: Option<&Done>,
         bars: &[Bar],
@@ -590,15 +596,27 @@ mod tests {
             least_small: limits.least_small,
         };
         let names = ["AAA", "BBB", "CCC"].map(str::to_owned);
-        let mut went: ByName<Bar> = names
+        let mut today: ByName<Bar> = names
             .iter()
             .map(|name| (name.clone(), bar(day, name, [10.0; 3])))
             .collect();
-        went.extend(
+        today.extend(
             prices
                 .iter()
                 .map(|(name, of)| ((*name).to_owned(), bar(day, name, *of))),
         );
+        let became: ByName<f64> = became
+            .iter()
+            .map(|(name, shares)| ((*name).to_owned(), *shares))
+            .collect();
+        let went = bars;
+        let mut bars = went.to_vec();
+        for bar in bars.iter_mut().filter(|_| announced) {
+            let shares = became.get(&bar.ticker).unwrap_or(&1.0);
+            for price in [&mut bar.high, &mut bar.low, &mut bar.close] {
+                *price /= shares;
+            }
+        }
         let known = Known {
             day: Date::parse(day)?,
             session: &Session {
@@ -608,14 +626,12 @@ mod tests {
                 eligible: vec![true; 3],
                 stance_cap: vec![1.0; 3],
             },
-            bars,
-            splits_known: true,
-            became: &became
-                .iter()
-                .map(|(name, shares)| ((*name).to_owned(), *shares))
-                .collect(),
+            went,
+            bars: &bars,
+            splits_known: announced,
+            became: &became,
             volumes: &names.into_iter().map(|name| (name, 1.0)).collect(),
-            prices: &went.into_values().collect::<Vec<_>>(),
+            prices: &today.into_values().collect::<Vec<_>>(),
         };
         let journal = std::env::temp_dir().join(format!("ne-crucible-{}", Uuid::new_v4()));
         fs::create_dir(&journal)?;
@@ -687,15 +703,9 @@ mod tests {
         for name in ["AAA", "BBB", "CCC", "FUND"] {
             bars.push(bar(FIRST, name, [10.0; 3]));
         }
-        for bar in bars.iter_mut().filter(|bar| bar.ticker == "AAA" || bar.ticker == "BBB") {
-            let shares = if bar.ticker == "AAA" { 2.0 } else { 1.0 / 16.0 };
-            for price in [&mut bar.high, &mut bar.low, &mut bar.close] {
-                *price /= shares;
-            }
-        }
         let split = [("AAA", 2.0), ("BBB", 1.0 / 16.0)];
         let went = [("AAA", [5.0; 3]), ("BBB", [160.0; 3])];
-        let second = traded_after(&split, SECOND, Some(&first), &bars, &went)?;
+        let second = traded_after(&split, true, SECOND, Some(&first), &bars, &went)?;
         let now = second.held["AAA"];
         assert_eq!((now.shares, now.cost, now.price), (100, 5.0, 5.0));
         assert_eq!(second.held["BBB"].shares, 2);
@@ -704,8 +714,13 @@ mod tests {
 
         // On a day without orders for the book the stop of 9 for 50 shares goes on too.
         let went = [("AAA", [5.0, 4.9, f64::NAN]), ("BBB", [160.0; 3])];
-        let still = traded_after(&split, SECOND, Some(&first), &bars, &went)?.held["AAA"];
+        let still = traded_after(&split, true, SECOND, Some(&first), &bars, &went)?.held["AAA"];
         assert_eq!((still.shares, still.stop.unwrap().price), (100, 4.5));
+
+        // Nobody announced it, and the day has no price of it. It is worth as much as before.
+        let went = [("AAA", [f64::NAN; 3]), ("BBB", [160.0; 3])];
+        let still = traded_after(&split, false, SECOND, Some(&first), &bars, &went)?.held["AAA"];
+        assert_eq!((still.shares, still.price, still.stop.unwrap().price), (100, 5.0, 4.5));
         Ok(())
     }
 

@@ -288,7 +288,15 @@ fn splits(published: &Published) -> Result<BTreeMap<String, Vec<Split>>, Fault> 
             shares: *shares,
         };
         match (kind.as_str(), state.as_str()) {
-            ("split", "applied") if *shares > 0.0 => all.entry(ticker).or_default().push(split),
+            ("split", "applied") if *shares > 0.0 => {
+                let of_it = all.entry(ticker).or_default();
+                if of_it.iter().any(|other| other.day == split.day) {
+                    return Err(Fault::Input(
+                        "collected adjustments: a stock splits twice in a day".into(),
+                    ));
+                }
+                of_it.push(split);
+            }
             ("split", "unseen" | "withdrawn") | ("dividend", "applied" | "unseen" | "withdrawn") => (),
             _ => return Err(wrong()),
         }
@@ -320,22 +328,25 @@ enum List {
 
 /// Puts prices from before `day` into shares of that day, for what splits over night. A broker does the same with a holding
 /// before the session. The volume stays, because the vendor also writes a spin-off this way. It is false if the list is too
-/// old to say what splits, and then nothing is changed.
+/// old to say what splits, and then nothing is changed. ne-data keeps only the newest list, so for a day that is over this
+/// knows it as it is now.
 pub fn in_shares_of(store: &Path, day: Date, bars: &mut [Bar]) -> Result<bool, Fault> {
     let List::Object { through, by_symbol } = json(store, "splits.json", "splits")?;
-    // ne-data says so itself when its list is older than that.
-    if through.is_none_or(|asked| asked < day.days_later(-5)) {
-        return Ok(false);
-    }
     let mut today = BTreeMap::new();
     for (ticker, Days(days)) in &by_symbol {
-        if let Some(Announced::Object { from, to }) = days.get(&day) {
+        for (on, Announced::Object { from, to }) in days {
             let shares = to / from;
             if !(is_price(*from) && is_price(*to) && is_price(shares)) {
                 return Err(Fault::Input("collected splits: one that can't be".into()));
             }
-            today.insert(ticker, shares);
+            if *on == day {
+                today.insert(ticker, shares);
+            }
         }
+    }
+    // ne-data says so itself when its list is older than that.
+    if through.is_none_or(|asked| asked < day.days_later(-5)) {
+        return Ok(false);
     }
     for bar in bars {
         if let Some(shares) = today.get(&bar.ticker) {
@@ -350,17 +361,11 @@ pub fn in_shares_of(store: &Path, day: Date, bars: &mut [Bar]) -> Result<bool, F
 /// So many shares of a day became of one from the day before, for each stock that split between them. A list of that day
 /// says it, so nobody knew all of it before. In a spin-off nothing happens to the shares.
 pub fn became(published: &Published, day: Date) -> Result<BTreeMap<String, f64>, Fault> {
-    let mut became = BTreeMap::new();
-    for (ticker, splits) in splits(published)? {
-        for split in splits.iter().filter(|split| split.day == day) {
-            if became.insert(ticker.clone(), split.shares).is_some() {
-                return Err(Fault::Input(
-                    "collected adjustments: a stock splits twice in a day".into(),
-                ));
-            }
-        }
-    }
-    Ok(became)
+    let splits = splits(published)?.into_iter();
+    let of_the_day = |splits: Vec<Split>| splits.into_iter().find(|split| split.day == day);
+    Ok(splits
+        .filter_map(|(ticker, splits)| Some((ticker, of_the_day(splits)?.shares)))
+        .collect())
 }
 
 /// JSON lets a key be there twice, and then nobody knows which one is right.
@@ -1302,7 +1307,10 @@ mod tests {
         }
         assert_eq!(of(&list("2026-02-05", DAY, 2.0)), Some((false, same)));
         assert_eq!(of(r#"{"by_symbol": {}}"#), Some((false, same)));
-        assert_eq!(of(&list(PRIOR, DAY, 0.0)), None);
+        // One that can't be, also on another day or in an old list.
+        for (through, on) in [(PRIOR, DAY), (PRIOR, OTHER), ("2026-02-05", DAY)] {
+            assert_eq!(of(&list(through, on, 0.0)), None);
+        }
         let twice = r#"{"through": "2026-02-10", "by_symbol": {"A": {}, "A": {}}}"#;
         assert_eq!(of(twice), None);
         // Nobody has said which of the two is the old number.
@@ -1334,6 +1342,19 @@ mod tests {
             }
         }
         assert!(row(split, 0.0).is_err());
+
+        // Twice on a day, on whichever one.
+        let two = |day: &str| Arc::new(StringArray::from(vec![day; 2])) as ArrayRef;
+        let words = [
+            ("ticker", NAME),
+            ("day", PRIOR),
+            ("kind", "split"),
+            ("state", "applied"),
+        ];
+        let volume = Arc::new(Float64Array::from(vec![2.0; 2])) as ArrayRef;
+        let rows = words.map(|(name, word)| (name, two(word)));
+        store.write(ADJUSTMENTS, rows.into_iter().chain([("volume", volume)]).collect());
+        assert!(store.figures().is_err());
     }
 
     /// Holders, report, amendment, quarter, CUSIP and shares.
