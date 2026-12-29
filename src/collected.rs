@@ -1,4 +1,5 @@
 //! Reads a day's prices from a local copy of ne-data's store: its published record and the table it names.
+//! The next change, reading the feature builder's inputs from that store, calls `newest` and `bars`.
 
 use std::{
     fs,
@@ -25,12 +26,11 @@ struct Record {
 }
 
 /// A path from the store's root, refused if it is absolute or climbs out with `..`.
-fn inside(store: &Path, path: &str) -> Result<PathBuf, Fault> {
+fn inside(store: &Path, what: &str, path: &str) -> Result<PathBuf, Fault> {
     let path = Path::new(path);
     if path.is_absolute() || path.components().any(|part| matches!(part, Component::ParentDir)) {
         return Err(Fault::Input(format!(
-            "the published path {} is not inside the store",
-            path.display()
+            "the published {what} path is not inside the store"
         )));
     }
     Ok(store.join(path))
@@ -73,8 +73,12 @@ pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
             "there is no published record for {day}; the newest day is {newest_day}"
         )));
     };
-    let prices = inside(store, &record.prices)?;
-    let members = record.members.as_deref().map(|path| inside(store, path)).transpose()?;
+    let prices = inside(store, "prices", &record.prices)?;
+    let members = record
+        .members
+        .as_deref()
+        .map(|path| inside(store, "members", path))
+        .transpose()?;
     Ok(Published {
         day: record.day,
         prices,
@@ -95,10 +99,24 @@ pub fn bars(published: &Published) -> Result<Vec<Bar>, Fault> {
             <[String; 2]>::try_from(words).map_err(|_| Fault::Input("two text columns".into()))?,
             <[f64; 5]>::try_from(values).map_err(|_| Fault::Input("five number columns".into()))?,
         );
+        if on.is_empty() || ticker.is_empty() {
+            return Err(Fault::Input(
+                "the prices table has a row with a missing trading_day or ticker".into(),
+            ));
+        }
         if on == published.day {
             has_day = true;
         }
-        if listed == 1.0 {
+        let listed = if listed == 1.0 {
+            true
+        } else if listed == 0.0 {
+            false
+        } else {
+            return Err(Fault::Input(
+                "the prices table has a row with an unknown listed value".into(),
+            ));
+        };
+        if listed {
             bars.push(Bar {
                 day: on,
                 ticker,
@@ -111,8 +129,7 @@ pub fn bars(published: &Published) -> Result<Vec<Bar>, Fault> {
     }
     if !has_day {
         return Err(Fault::Input(format!(
-            "the prices table {} has no row on {}",
-            published.prices.display(),
+            "the prices table has no row on {}",
             published.day
         )));
     }
@@ -172,6 +189,10 @@ mod tests {
             Arc::new(Float64Array::from(rows.iter().map(|row| row.5).collect::<Vec<_>>())),
             Arc::new(BooleanArray::from(rows.iter().map(|row| row.6).collect::<Vec<_>>())),
         ];
+        write_batch(path, fields, arrays);
+    }
+
+    fn write_batch(path: &Path, fields: Vec<Field>, arrays: Vec<ArrayRef>) {
         let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let file = File::create(path).unwrap();
@@ -244,10 +265,70 @@ mod tests {
     }
 
     #[test]
+    fn a_row_with_an_unknown_listed_value_is_a_fault() {
+        let store = store("unknown-listed");
+        let day = "2025-01-02";
+        publish(&store, 1, day, "prices.parquet", None);
+        let fields = vec![
+            Field::new("trading_day", DataType::Utf8, false),
+            Field::new("ticker", DataType::Utf8, false),
+            Field::new("high_raw", DataType::Float64, true),
+            Field::new("low_raw", DataType::Float64, true),
+            Field::new("close_raw", DataType::Float64, true),
+            Field::new("volume_raw", DataType::Float64, true),
+            Field::new("listed", DataType::Float64, true),
+        ];
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec![day])),
+            Arc::new(StringArray::from(vec!["AAA"])),
+            Arc::new(Float64Array::from(vec![11.0])),
+            Arc::new(Float64Array::from(vec![9.0])),
+            Arc::new(Float64Array::from(vec![10.0])),
+            Arc::new(Float64Array::from(vec![1000.0])),
+            Arc::new(Float64Array::from(vec![None::<f64>])),
+        ];
+        write_batch(&store.join("prices.parquet"), fields, arrays);
+        let published = newest(&store, day).unwrap();
+        assert!(bars(&published).is_err());
+        fs::remove_dir_all(&store).unwrap();
+    }
+
+    #[test]
+    fn a_row_without_a_ticker_is_a_fault() {
+        let store = store("missing-ticker");
+        let day = "2025-01-02";
+        publish(&store, 1, day, "prices.parquet", None);
+        let fields = vec![
+            Field::new("trading_day", DataType::Utf8, false),
+            Field::new("ticker", DataType::Utf8, true),
+            Field::new("high_raw", DataType::Float64, true),
+            Field::new("low_raw", DataType::Float64, true),
+            Field::new("close_raw", DataType::Float64, true),
+            Field::new("volume_raw", DataType::Float64, true),
+            Field::new("listed", DataType::Float64, true),
+        ];
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec![day])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+            Arc::new(Float64Array::from(vec![11.0])),
+            Arc::new(Float64Array::from(vec![9.0])),
+            Arc::new(Float64Array::from(vec![10.0])),
+            Arc::new(Float64Array::from(vec![1000.0])),
+            Arc::new(Float64Array::from(vec![1.0])),
+        ];
+        write_batch(&store.join("prices.parquet"), fields, arrays);
+        let published = newest(&store, day).unwrap();
+        assert!(bars(&published).is_err());
+        fs::remove_dir_all(&store).unwrap();
+    }
+
+    #[test]
     fn a_path_with_parent_directories_is_a_fault() {
         let store = store("path");
         publish(&store, 1, "2025-01-02", "panel/../prices.parquet", None);
-        assert!(newest(&store, "2025-01-02").is_err());
+        let error = newest(&store, "2025-01-02").unwrap_err().to_string();
+        assert!(!error.contains("panel"), "{error}");
+        assert!(!error.contains("prices.parquet"), "{error}");
         fs::remove_dir_all(&store).unwrap();
     }
 
