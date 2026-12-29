@@ -10,6 +10,7 @@ use ne_crucible::{
     PRODUCT,
     broker::ib::{Holding, Reader},
     collected,
+    dry_run::dry_run,
     features::{self, Bar, Company},
     model,
     portfolio::Day,
@@ -21,7 +22,7 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | account";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES FOLDER | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// Where the broker's gateway listens, the number of this program there, and the account. Operator configuration.
@@ -370,6 +371,11 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
         [command, store, day, out] if command == "write-features" => {
             let of = collected::day(Path::new(store), day)?;
             write_features(day, &of.bars, &of.companies, Path::new(out))?;
+            return Ok(Outcome::Same);
+        }
+        [command, store, day, scores, folder] if command == "dry-run" => {
+            let of = [store, scores, folder].map(Path::new);
+            dry_run(of[0], day, of[1], of[2], liquidity_floor()?)?;
             return Ok(Outcome::Same);
         }
         _ => (),

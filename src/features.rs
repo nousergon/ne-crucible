@@ -27,6 +27,9 @@ const EPS: f64 = 1e-8;
 /// Fewer funds moving than this is noise: the accumulation is 0.
 const MOVING_FUNDS: f64 = 3.0;
 
+/// Dollars traded in a day, over the last 20 days. It limits how much of a name may trade.
+pub const VOLUME: &str = "dollar_volume_20d_raw";
+
 /// One row of the daily price panel.
 #[derive(Clone, Debug)]
 pub struct Bar {
@@ -369,7 +372,7 @@ fn price_series(bars: &[&Bar]) -> Series {
     );
     columns.insert("dist_from_52w_high_ratio", distance(&high));
     columns.insert("dist_from_52w_low_ratio", distance(&low));
-    columns.insert("dollar_volume_20d_raw", rolling(&notional, 20, mean));
+    columns.insert(VOLUME, rolling(&notional, 20, mean));
     columns.insert(
         "momentum_change_21d_log_return",
         recent
@@ -494,7 +497,7 @@ pub fn build(
                 .push(values.last().copied().unwrap_or(NAN));
         }
     }
-    let liquidity: Vec<f64> = columns["dollar_volume_20d_raw"]
+    let liquidity: Vec<f64> = columns[VOLUME]
         .iter()
         .map(|d| {
             if d.is_nan() {

@@ -16,7 +16,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
     Fault, company,
-    features::{Bar, Company, Features, Funds},
+    features::{Bar, Company, Features, Funds, VOLUME},
     lineup::{Known, Lineup, lineup},
     orders::shares,
     portfolio::{Book, Stock},
@@ -219,9 +219,6 @@ pub fn read_built(folder: &Path, built: &crate::session::Session, features: &Fea
     let volumes = features.tickers.iter().cloned().zip(volume.iter().copied()).collect();
     assemble(folder, built, &volumes)
 }
-
-/// The feature that limits how much of a name may trade in a day.
-const VOLUME: &str = "dollar_volume_20d_raw";
 
 /// A recorded day around a session and the day's volumes.
 fn assemble(

@@ -33,16 +33,41 @@ pub struct Beginning {
     pub run: String,
 }
 
-/// Of the file itself, so a link is no file, and a pipe isn't waited for.
-fn text(path: &Path) -> Option<Vec<u8>> {
-    let file = fs::symlink_metadata(path).is_ok_and(|of| of.is_file());
-    file.then(|| fs::read(path).ok()).flatten()
-}
-
 /// What we wrote, or nothing if a single character of it is another. So a field that is gone can't pass for an empty one.
 fn whole<T: DeserializeOwned + Serialize>(text: &[u8]) -> Option<T> {
     let read = serde_json::from_slice(text).ok()?;
     (serde_json::to_vec(&read).ok()? == text).then_some(read)
+}
+
+/// What `once` wrote there. The file itself, so a link is no file, and a pipe isn't waited for.
+pub(crate) fn read<T: DeserializeOwned + Serialize>(path: &Path) -> Option<T> {
+    let file = fs::symlink_metadata(path).is_ok_and(|of| of.is_file());
+    file.then(|| fs::read(path).ok())
+        .flatten()
+        .and_then(|text| whole(&text))
+}
+
+/// Writes a file that can be written only once, and only as something that can be read back. It is made whole in `around`
+/// first. So a run that dies here leaves no half file, and what it was going to do never happened. A link, unlike a
+/// rename, never replaces a file.
+pub(crate) fn once<T: DeserializeOwned + PartialEq + Serialize>(
+    around: &Path,
+    what: &T,
+    path: &Path,
+) -> Result<(), Fault> {
+    let bad = || Fault::Input("this can't be written down and read back".into());
+    let text = serde_json::to_vec(what).map_err(|_| bad())?;
+    // A number that isn't one would be written as nothing.
+    if whole(&text).as_ref() != Some(what) {
+        return Err(bad());
+    }
+    let draft = around.join(format!("{}.draft", uuid::Uuid::new_v4()));
+    let mut file = File::create_new(&draft).map_err(|e| unusable(&e))?;
+    file.write_all(&text).map_err(|e| unusable(&e))?;
+    file.sync_all().map_err(|e| unusable(&e))?;
+    let linked = fs::hard_link(&draft, path);
+    fs::remove_file(&draft).map_err(|e| unusable(&e))?;
+    linked.map_err(|e| unusable(&e))
 }
 
 /// One file for each order, because a file can be made only once: the disk itself refuses the same order twice.
@@ -103,7 +128,7 @@ impl Journal {
                 .as_secs(),
         };
         self.check(&written)?;
-        self.once(&written, &self.path(&ticket.key))?;
+        once(&self.around, &written, &self.path(&ticket.key))?;
         sync(&self.folder)
     }
 
@@ -114,11 +139,7 @@ impl Journal {
                 "a day begins with its own notes, a run and no order".into(),
             ));
         }
-        // A number that isn't one would be written as nothing, and then the day couldn't go on.
-        if whole(&serde_json::to_vec(with)?).as_ref() != Some(with) {
-            return Err(Fault::Input("what the day begins with can't be read back".into()));
-        }
-        self.once(with, &self.beginning_of(self.date))?;
+        once(&self.around, with, &self.beginning_of(self.date))?;
         sync(&self.around)
     }
 
@@ -148,26 +169,13 @@ impl Journal {
     }
 
     fn beginning(&self, day: Date) -> Result<Beginning, Fault> {
-        let read = text(&self.beginning_of(day)).and_then(|text| whole(&text));
+        let read = read(&self.beginning_of(day));
         let right = read.filter(|of: &Beginning| of.notes.day == day && !of.run.is_empty());
         right.ok_or_else(|| Fault::Input(format!("nobody can read what {day} began with")))
     }
 
     fn beginning_of(&self, day: Date) -> PathBuf {
         self.around.join(format!("{day}.json"))
-    }
-
-    /// Whole in the folder around the day's first. So a run that dies here leaves no half file, and what it was going to do
-    /// never happened. A link, unlike a rename, never replaces a file.
-    fn once(&self, what: &impl Serialize, path: &Path) -> Result<(), Fault> {
-        let text = serde_json::to_vec(what).map_err(|_| Fault::Input("this can't be written down".into()))?;
-        let draft = self.around.join(format!("{}.draft", uuid::Uuid::new_v4()));
-        let mut file = File::create_new(&draft).map_err(|e| unusable(&e))?;
-        file.write_all(&text).map_err(|e| unusable(&e))?;
-        file.sync_all().map_err(|e| unusable(&e))?;
-        let linked = fs::hard_link(&draft, path);
-        fs::remove_file(&draft).map_err(|e| unusable(&e))?;
-        linked.map_err(|e| unusable(&e))
     }
 
     /// All orders of the day. A file that isn't one is a fault that names it, never a shorter list.
@@ -181,7 +189,7 @@ impl Journal {
             };
             let name = entry.file_name().into_string().ok().filter(|name| known(name));
             let name = name.ok_or_else(|| Fault::Input("a file in the journal is no order".into()))?;
-            let written = text(&entry.path()).and_then(|text| whole(&text));
+            let written = read(&entry.path());
             let right = |of: &Written| self.check(of).is_ok() && file_name(&of.ticket.key) == name;
             let bad = || Fault::Input(format!("{name} in the journal is no whole order"));
             all.push(written.filter(right).ok_or_else(bad)?);
@@ -236,7 +244,7 @@ fn sync(folder: &Path) -> Result<(), Fault> {
     synced.map_err(|e| unusable(&e))
 }
 
-fn unusable(fault: &io::Error) -> Fault {
+pub(crate) fn unusable(fault: &io::Error) -> Fault {
     Fault::Input(format!("the journal can't be used: {:?}", fault.kind()))
 }
 

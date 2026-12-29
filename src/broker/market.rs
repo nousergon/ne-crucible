@@ -102,6 +102,16 @@ impl<'a> Market<'a> {
         })
     }
 
+    /// Lets the rest of the day go by, minute by minute, for the stops that are open.
+    pub fn rest(&mut self) -> Result<(), Fault> {
+        let mut clock = self.clock;
+        while clock.time().is_some() {
+            clock.minute();
+            self.now()?;
+        }
+        Ok(())
+    }
+
     /// The broker, once it knows the prices of now. Between two turns a price only rises or only falls, so with each turn
     /// since the last time no stop is missed that the price has passed.
     fn now(&mut self) -> Result<&mut Pretend, Fault> {

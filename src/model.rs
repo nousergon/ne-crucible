@@ -165,7 +165,9 @@ pub fn read_scores(path: &Path, day: &str) -> Result<Scores, Fault> {
         predicted_alpha: BTreeMap<String, f64>,
         predicted_alpha_std: Option<BTreeMap<String, f64>>,
     }
-    let file: File = serde_json::from_slice(&std::fs::read(path)?)?;
+    let text = std::fs::read(path);
+    let text = text.map_err(|e| Fault::Input(format!("the scores can't be read: {:?}", e.kind())))?;
+    let file: File = serde_json::from_slice(&text)?;
     if file.schema_version != "arm_predictions.v1" {
         return Err(Fault::Input("the scores are not arm_predictions.v1".into()));
     }
