@@ -11,5 +11,6 @@
 {"name": "a stop without a holding is cancelled", "held": {}, "stops": [{"id": "AAA-2026-03-06-100", "name": "AAA", "day": "2026-03-06", "shares": 100}], "expected": {"cancel": ["AAA-2026-03-06-100"], "place": [], "without": []}},
 {"name": "a name without a price is named, and the others get theirs", "held": {"AAA": 100, "ZZZ": 5}, "expected": {"cancel": [], "place": [["AAA", 100, 80.0]], "without": ["ZZZ"]}},
 {"name": "a stop that would be at zero is named", "held": {"AAA": 100, "CCC": 5}, "expected": {"cancel": [], "place": [["AAA", 100, 80.0]], "without": ["CCC"]}},
-{"name": "today's stop stays without a price", "stops": [{"id": "AAA-2026-03-06-100", "name": "AAA", "day": "2026-03-06", "shares": 100}], "prices": {}, "expected": {"cancel": [], "place": [], "without": []}}
+{"name": "today's stop stays without a price", "stops": [{"id": "AAA-2026-03-06-100", "name": "AAA", "day": "2026-03-06", "shares": 100}], "prices": {}, "expected": {"cancel": [], "place": [], "without": []}},
+{"name": "an old stop stays where there is no price for a new one", "stops": [{"id": "AAA-2026-03-05-100", "name": "AAA", "day": "2026-03-05", "shares": 100}], "prices": {}, "expected": {"cancel": [], "place": [], "without": ["AAA"]}}
 ]}

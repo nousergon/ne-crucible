@@ -42,7 +42,8 @@ pub struct Place {
 pub struct Changes {
     pub cancel: Vec<String>,
     pub place: Vec<Place>,
-    /// Held without a stop, because there is no price for one. This must be reported.
+    /// Held without the stop that it should have, because there is no price for one. An old one stays. This must be
+    /// reported.
     pub without: Vec<String>,
 }
 
@@ -68,20 +69,20 @@ pub fn stops(of: &Holdings) -> Result<Changes, Fault> {
         {
             continue;
         }
-        changes.cancel.extend(open.iter().map(|stop| stop.id.clone()));
-        if shares == 0 {
-            continue;
-        }
-        // Down to the cent, so that it is never nearer to the price than it should be.
-        let at = price(&of.prices, name).map(|price| (price * (1.0 - of.below) * 100.0 + ROUNDING).floor() / 100.0);
-        match at.filter(|at| is_price(*at)) {
-            Some(price) => changes.place.push(Place {
+        if shares > 0 {
+            // Down to the cent, so that it is never nearer to the price than it should be.
+            let at = price(&of.prices, name).map(|price| (price * (1.0 - of.below) * 100.0 + ROUNDING).floor() / 100.0);
+            let Some(price) = at.filter(|at| is_price(*at)) else {
+                changes.without.push(name.clone());
+                continue;
+            };
+            changes.place.push(Place {
                 name: name.clone(),
                 shares,
                 price,
-            }),
-            None => changes.without.push(name.clone()),
+            });
         }
+        changes.cancel.extend(open.iter().map(|stop| stop.id.clone()));
     }
     Ok(changes)
 }
