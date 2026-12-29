@@ -138,6 +138,7 @@ mod tests {
             average,
             open,
             confirmed: true,
+            ending: false,
         }
     }
 

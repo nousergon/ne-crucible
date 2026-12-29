@@ -46,6 +46,7 @@ impl Broker for Logged<'_> {
             average: 0.0,
             open: true,
             confirmed: false,
+            ending: false,
         }));
         Ok(orders)
     }

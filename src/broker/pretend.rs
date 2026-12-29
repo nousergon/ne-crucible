@@ -166,6 +166,7 @@ impl Broker for Pretend {
             average: 0.0,
             open: !refused,
             confirmed: true,
+            ending: false,
         });
         let at = match ticket.stop {
             _ if refused => return Ok(()),
