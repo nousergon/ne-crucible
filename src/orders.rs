@@ -21,7 +21,7 @@ pub enum Side {
     Sell,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Order {
     pub name: String,
     pub side: Side,

@@ -1,17 +1,19 @@
-//! A write-ahead log of the orders of one day: each is on the disk before it goes. So after a restart nobody has to
-//! guess: an order that is written down and that the broker doesn't know may have gone, and a person must look.
+//! A write-ahead log: what a day was going to do, and then each order before it goes. So after a restart nobody has to
+//! guess: the day goes on with the plan that it began with, and an order that is written down and that the broker doesn't
+//! know may have gone, and a person must look.
 
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::{self, ErrorKind, Write as _},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{Key, Known, Ticket};
-use crate::{Fault, calendar::Date, orders::ByName};
+use crate::{Fault, calendar::Date, opening::Notes, orders::ByName, trading_day::Waiting};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Written {
@@ -20,6 +22,27 @@ pub struct Written {
     pub run: String,
     /// Seconds since 1970, in UTC.
     pub at: u64,
+}
+
+/// What a day began with. A second start of the same day goes on with it, because by then the account has changed.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Beginning {
+    /// For the next session.
+    pub notes: Notes,
+    pub orders: Vec<Waiting>,
+    pub run: String,
+}
+
+/// Of the file itself, so a link is no file, and a pipe isn't waited for.
+fn text(path: &Path) -> Option<Vec<u8>> {
+    let file = fs::symlink_metadata(path).is_ok_and(|of| of.is_file());
+    file.then(|| fs::read(path).ok()).flatten()
+}
+
+/// What we wrote, or nothing if a single character of it is another. So a field that is gone can't pass for an empty one.
+fn whole<T: DeserializeOwned + Serialize>(text: &[u8]) -> Option<T> {
+    let read = serde_json::from_slice(text).ok()?;
+    (serde_json::to_vec(&read).ok()? == text).then_some(read)
 }
 
 /// One file for each order, because a file can be made only once: the disk itself refuses the same order twice.
@@ -33,12 +56,13 @@ pub struct Journal {
     _locked: File,
     folder: PathBuf,
     day: String,
+    date: Date,
 }
 
 impl Journal {
     /// `folder` must be there. The day gets a folder of its own in it.
     pub fn open(folder: &Path, day: &str) -> Result<Self, Fault> {
-        Date::parse(day)?;
+        let date = Date::parse(day)?;
         let locked = File::open(folder).map_err(|e| unusable(&e))?;
         locked
             .try_lock()
@@ -60,6 +84,7 @@ impl Journal {
             _locked: locked,
             folder: of_day,
             day: day.to_owned(),
+            date,
         })
     }
 
@@ -78,17 +103,71 @@ impl Journal {
                 .as_secs(),
         };
         self.check(&written)?;
-        let text = serde_json::to_vec(&written).map_err(|_| Fault::Input("an order can't be written down".into()))?;
-        // Whole in the folder around the day's first. So a run that dies here leaves no half order in the journal, and
-        // its order never went. A link, unlike a rename, never replaces a file.
+        self.once(&written, &self.path(&ticket.key))?;
+        sync(&self.folder)
+    }
+
+    /// Writes down what the day is going to do, before its first order. A day begins once.
+    pub fn begin(&self, with: &Beginning) -> Result<(), Fault> {
+        if with.notes.day != self.date || with.run.is_empty() || !self.read()?.is_empty() {
+            return Err(Fault::Input(
+                "a day begins with its own notes, a run and no order".into(),
+            ));
+        }
+        // A number that isn't one would be written as nothing, and then the day couldn't go on.
+        if whole(&serde_json::to_vec(with)?).as_ref() != Some(with) {
+            return Err(Fault::Input("what the day begins with can't be read back".into()));
+        }
+        self.once(with, &self.beginning_of(self.date))?;
+        sync(&self.around)
+    }
+
+    /// What this day began with, if it did, and the last day before it.
+    pub fn beginnings(&self) -> Result<(Option<Beginning>, Option<Beginning>), Fault> {
+        let mut days = BTreeSet::new();
+        for entry in fs::read_dir(&self.around).map_err(|e| unusable(&e))? {
+            let entry = entry.map_err(|e| unusable(&e))?;
+            let name = entry.file_name().into_string().unwrap_or_default();
+            let day = match name.strip_suffix(".json") {
+                Some(day) => day,
+                None if name.ends_with(".draft") => continue,
+                // A day that never began has an empty folder. One with orders did, or the notes of that day would be missed.
+                None if fs::read_dir(entry.path()).map_err(|e| unusable(&e))?.next().is_none() => continue,
+                None => &name,
+            };
+            days.insert(Date::parse(day)?);
+        }
+        if days.last().is_some_and(|last| *last > self.date) {
+            return Err(Fault::Rule("the journal has a later day already".into()));
+        }
+        // Each of them, because a day that nobody can read is a journal that somebody has touched.
+        let all = days.into_iter().map(|day| self.beginning(day));
+        let mut all = all.collect::<Result<Vec<_>, _>>()?;
+        let today = all.pop_if(|of| of.notes.day == self.date);
+        Ok((today, all.pop()))
+    }
+
+    fn beginning(&self, day: Date) -> Result<Beginning, Fault> {
+        let read = text(&self.beginning_of(day)).and_then(|text| whole(&text));
+        let right = read.filter(|of: &Beginning| of.notes.day == day && !of.run.is_empty());
+        right.ok_or_else(|| Fault::Input(format!("nobody can read what {day} began with")))
+    }
+
+    fn beginning_of(&self, day: Date) -> PathBuf {
+        self.around.join(format!("{day}.json"))
+    }
+
+    /// Whole in the folder around the day's first. So a run that dies here leaves no half file, and what it was going to do
+    /// never happened. A link, unlike a rename, never replaces a file.
+    fn once(&self, what: &impl Serialize, path: &Path) -> Result<(), Fault> {
+        let text = serde_json::to_vec(what).map_err(|_| Fault::Input("this can't be written down".into()))?;
         let draft = self.around.join(format!("{}.draft", uuid::Uuid::new_v4()));
         let mut file = File::create_new(&draft).map_err(|e| unusable(&e))?;
         file.write_all(&text).map_err(|e| unusable(&e))?;
         file.sync_all().map_err(|e| unusable(&e))?;
-        let linked = fs::hard_link(&draft, self.path(&ticket.key));
+        let linked = fs::hard_link(&draft, path);
         fs::remove_file(&draft).map_err(|e| unusable(&e))?;
-        linked.map_err(|e| unusable(&e))?;
-        sync(&self.folder)
+        linked.map_err(|e| unusable(&e))
     }
 
     /// All orders of the day. A file that isn't one is a fault that names it, never a shorter list.
@@ -96,17 +175,13 @@ impl Journal {
         let mut all = Vec::new();
         for entry in fs::read_dir(&self.folder).map_err(|e| unusable(&e))? {
             let entry = entry.map_err(|e| unusable(&e))?;
-            let path = entry.path();
             let known = |name: &str| {
                 name.strip_suffix(".json")
                     .is_some_and(|hex| hex.bytes().all(|of| of.is_ascii_hexdigit()))
             };
             let name = entry.file_name().into_string().ok().filter(|name| known(name));
             let name = name.ok_or_else(|| Fault::Input("a file in the journal is no order".into()))?;
-            // Of the entry itself, so a link is no file, and a pipe isn't waited for.
-            let file = entry.file_type().is_ok_and(|of| of.is_file());
-            let text = file.then(|| fs::read(&path).ok()).flatten();
-            let written = text.and_then(|text| serde_json::from_slice(&text).ok());
+            let written = text(&entry.path()).and_then(|text| whole(&text));
             let right = |of: &Written| self.check(of).is_ok() && file_name(&of.ticket.key) == name;
             let bad = || Fault::Input(format!("{name} in the journal is no whole order"));
             all.push(written.filter(right).ok_or_else(bad)?);
@@ -167,8 +242,13 @@ fn unusable(fault: &io::Error) -> Fault {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
-    use crate::broker::{Broker, Kind, pretend::Pretend};
+    use crate::{
+        broker::{Broker, Kind, pretend::Pretend},
+        orders::{Order, Side},
+    };
 
     const DAY: &str = "2026-03-06";
 
@@ -189,6 +269,87 @@ mod tests {
             stop: None,
             sized: 1.0,
         }
+    }
+
+    fn beginning(day: &str, peak: f64) -> Result<Beginning, Fault> {
+        Ok(Beginning {
+            notes: Notes {
+                day: Date::parse(day)?,
+                peak,
+                lockouts: BTreeMap::new(),
+                since: [("AAA".to_owned(), None), ("BBB".to_owned(), Some(Date::parse(day)?))].into(),
+            },
+            orders: vec![Waiting {
+                order: Order {
+                    name: "AAA".into(),
+                    side: Side::Buy,
+                    shares: 5,
+                },
+                sized: 0.1 + 0.2,
+                support: None,
+                at_once: true,
+            }],
+            run: "run".into(),
+        })
+    }
+
+    #[test]
+    fn a_second_start_or_the_next_day_forgets_what_a_day_began_with() -> Result<(), Fault> {
+        let first = journal()?;
+        assert_eq!(first.beginnings()?, (None, None));
+        let of = beginning(DAY, 1000.0)?;
+        assert!(first.begin(&beginning(DAY, f64::NAN)?).is_err());
+        assert_eq!(first.beginnings()?, (None, None));
+        first.begin(&of)?;
+        assert!(first.begin(&beginning(DAY, 2000.0)?).is_err(), "a day begins once");
+        assert_eq!(first.beginnings()?, (Some(of.clone()), None));
+        let around = first.around.clone();
+        drop(first);
+        // The next one was opened and never began.
+        drop(Journal::open(&around, "2026-03-09")?);
+        let third = Journal::open(&around, "2026-03-10")?;
+        assert_eq!(third.beginnings()?, (None, Some(of)));
+        assert!(third.begin(&beginning(DAY, 1.0)?).is_err(), "notes of another day");
+        drop(third);
+        assert!(
+            Journal::open(&around, "2026-03-05")?.beginnings().is_err(),
+            "a later day began"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_day_whose_notes_are_lost_or_damaged_is_passed_over() -> Result<(), Fault> {
+        let first = journal()?;
+        first.write(&ticket("AAA", 5), "run")?;
+        assert!(first.begin(&beginning(DAY, 1000.0)?).is_err(), "after an order");
+        assert!(first.beginnings().is_err());
+        let around = first.around.clone();
+        drop(first);
+        let next = Journal::open(&around, "2026-03-09")?;
+        assert!(next.beginnings().is_err());
+        let path = around.join(format!("{DAY}.json"));
+        let text = serde_json::to_string(&beginning(DAY, 1000.0)?)?;
+        fs::write(&path, &text)?;
+        assert!(next.beginnings()?.1.is_some());
+        let lost = text.replace(r#","support":null"#, "");
+        assert_ne!(lost, text);
+        for bad in [&text[..text.len() / 2], &text.replace(DAY, "2026-03-05"), &lost] {
+            fs::write(&path, bad)?;
+            assert!(next.beginnings().is_err(), "{bad}");
+        }
+        // Whole, but somewhere else.
+        let elsewhere = around.join("elsewhere.draft");
+        fs::write(&elsewhere, &text)?;
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(&elsewhere, &path)?;
+        assert!(next.beginnings().is_err());
+        // Nor does a newer day that began hide it.
+        next.begin(&beginning("2026-03-09", 1000.0)?)?;
+        assert!(next.beginnings().is_err());
+        fs::rename(&elsewhere, &path)?;
+        assert!(next.beginnings()?.1.is_some_and(|of| of.notes.day.to_string() == DAY));
+        Ok(())
     }
 
     #[test]
