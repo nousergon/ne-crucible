@@ -20,6 +20,7 @@ One row per module. A new module adds its row.
 | `src/calendar.rs` | NYSE trading days, from a fixed table of holidays |
 | `src/risk.rs` | How the names' returns move together (Ledoit-Wolf shrunk covariance) |
 | `src/settings.rs` | Reading the strategy's settings and cost model; refusing a value that isn't built |
+| `src/opening.rs` | From the account before a session and the notes of the last one to what the day's book is made from |
 | `src/orders.rs` | From weights to whole shares: what to sell and buy, in which order, and when to refuse |
 | `src/small_order.rs` | The one small order on a day without any |
 | `src/timing.rs` | Whether now is a good moment for an order, and why |
