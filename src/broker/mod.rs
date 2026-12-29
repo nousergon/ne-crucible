@@ -114,6 +114,27 @@ pub struct Known {
     pub open: bool,
 }
 
+impl Known {
+    /// Our key, or `None` for an order of somebody else. An order that can't be as the broker says is a fault.
+    pub fn ours(&self) -> Result<Option<Key>, Fault> {
+        if self.filled > self.order.shares {
+            return Err(Fault::Input(format!("{} has more filled than ordered", self.key)));
+        }
+        let Some(key) = Key::read(&self.key) else {
+            return Ok(None);
+        };
+        let side = match key.kind {
+            Kind::Buy => Side::Buy,
+            Kind::Sell | Kind::Stop(_) => Side::Sell,
+        };
+        let stop = matches!(key.kind, Kind::Stop(_));
+        if key.name != self.order.name || side != self.order.side || stop != self.stop.is_some() {
+            return Err(Fault::Input(format!("{} doesn't match its order", self.key)));
+        }
+        Ok(Some(key))
+    }
+}
+
 /// Every answer is about this moment. An answer that isn't whole is a fault, never a shorter list.
 pub trait Broker {
     fn account(&mut self) -> Result<Account, Fault>;

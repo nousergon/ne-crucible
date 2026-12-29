@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-use super::{Key, Kind, Known};
+use super::Known;
 use crate::{
     Fault,
     orders::{ByName, Side, price},
@@ -40,21 +40,9 @@ pub struct Total {
 pub fn rows(day: &str, known: &[Known], sized: &ByName<f64>) -> Result<Vec<Row>, Fault> {
     let mut rows = Vec::new();
     for of in known {
-        let Some(key) = Key::read(&of.key) else { continue };
-        if key.day != day {
+        let Some(key) = of.ours()?.filter(|key| key.day == day) else {
             continue;
-        }
-        let fits = match key.kind {
-            Kind::Buy => of.order.side == Side::Buy && of.stop.is_none(),
-            Kind::Sell => of.order.side == Side::Sell && of.stop.is_none(),
-            Kind::Stop(_) => of.order.side == Side::Sell && of.stop.is_some(),
         };
-        if key.name != of.order.name || !fits {
-            return Err(Fault::Input(format!("{} doesn't match its order", of.key)));
-        }
-        if of.filled > of.order.shares {
-            return Err(Fault::Input(format!("{} has more filled than ordered", of.key)));
-        }
         if of.filled > 0 && !(of.average.is_finite() && of.average > 0.0) {
             return Err(Fault::Input(format!("{} has no usable average price", of.key)));
         }
@@ -118,7 +106,10 @@ pub fn total(rows: &[Row]) -> Total {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::orders::Order;
+    use crate::{
+        broker::{Key, Kind},
+        orders::Order,
+    };
 
     fn known(
         day: &str,
