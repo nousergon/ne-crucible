@@ -5,7 +5,7 @@ One row per module. A new module adds its row.
 | Module | The one thing it owns |
 | --- | --- |
 | `src/main.rs` | Start the program, log one JSON line per key step with the run id, and exit 1 on failure |
-| `src/lib.rs` | The program's name and its error type |
+| `src/lib.rs` | The program's name, its error type and the lock that keeps two runs out of one folder |
 | `src/portfolio.rs` | The rules that turn alphas and the book held into the next book |
 | `src/rankings.rs` | The universe cut: which names the book may hold, ranked from the features |
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
@@ -37,6 +37,7 @@ One row per module. A new module adds its row.
 | `src/broker/protect.rs` | Ending the stops of a holding before it is sold, and keeping one on what is held |
 | `src/broker/run.rs` | A whole trading day: which order goes when, and what is there at the end |
 | `src/broker/summary.rs` | What each of the day's orders became, and what waiting for a good moment cost or saved |
+| `src/learn.rs` | What a model may learn from: which days, stocks and results were known. Then the day's scores |
 | `src/recipe.rs` | Reading what a model learns, from what and how often, with the recipes behind it |
 | `src/stops.rs` | Which stops at the broker to cancel and to place |
 | `src/recorded.rs` | Reading a recorded day of Crucible, sharing the Parquet price-row mapping, and comparing a book built here with its recorded one |
