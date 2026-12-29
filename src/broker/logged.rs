@@ -4,10 +4,7 @@ use std::collections::BTreeSet;
 
 use tracing::warn;
 
-use super::{
-    Account, Broker, Key, Known, Ticket,
-    journal::{Journal, Written},
-};
+use super::{Account, Broker, Key, Known, Ticket, journal::Journal};
 use crate::{
     Fault,
     orders::{ByName, Order},
@@ -19,14 +16,6 @@ pub struct Logged<'a> {
     pub broker: &'a mut dyn Broker,
     pub journal: &'a Journal,
     pub run: &'a str,
-}
-
-impl Logged<'_> {
-    /// The orders that may have gone or not. A person must look.
-    pub fn unknown(&mut self) -> Result<Vec<Written>, Fault> {
-        let known = self.broker.orders()?;
-        self.journal.unknown(&known)
-    }
 }
 
 impl Broker for Logged<'_> {
@@ -56,6 +45,7 @@ impl Broker for Logged<'_> {
             filled: 0,
             average: 0.0,
             open: true,
+            confirmed: false,
         }));
         Ok(orders)
     }
@@ -114,11 +104,10 @@ mod tests {
             run: "next",
         };
         assert!(logged.place(&ticket).is_err(), "it goes twice");
-        assert_eq!(logged.unknown()?[0].ticket, ticket);
         let orders = logged.orders()?;
-        let open = |of: &Known| (of.key.clone(), of.order.shares, of.stop, of.open);
+        let seen = |of: &Known| (of.key.clone(), of.order.shares, of.stop, of.open, of.confirmed);
         assert_eq!(orders.len(), 1);
-        assert_eq!(open(&orders[0]), (ticket.key.text(), 5, Some(8.0), true));
+        assert_eq!(seen(&orders[0]), (ticket.key.text(), 5, Some(8.0), true, false));
         assert_eq!(orders[0].ours()?, Some(ticket.key.clone()));
         // The broker did get it, and says so late.
         broker.place(&ticket)?;
@@ -127,8 +116,8 @@ mod tests {
             journal: &journal,
             run: "next",
         };
-        assert!(logged.unknown()?.is_empty());
-        assert_eq!(logged.orders()?.len(), 1);
+        let orders = logged.orders()?;
+        assert!(orders.len() == 1 && orders[0].confirmed);
         Ok(())
     }
 }

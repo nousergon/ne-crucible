@@ -36,11 +36,12 @@ pub struct Total {
     pub cost_bps: f64,
 }
 
-/// One row for each order of ours on `day`, sorted by key. Orders of others and of other days are left out.
+/// One row for each order of ours on `day`, sorted by key. Orders of others, of other days and those that may never have
+/// gone are left out.
 pub fn rows(day: &str, known: &[Known], sized: &ByName<f64>) -> Result<Vec<Row>, Fault> {
     let mut rows = Vec::new();
     for of in known {
-        let Some(key) = of.ours()?.filter(|key| key.day == day) else {
+        let Some(key) = of.ours()?.filter(|key| key.day == day && of.confirmed) else {
             continue;
         };
         if of.filled > 0 && !is_price(of.average) {
@@ -136,6 +137,7 @@ mod tests {
             filled: shares.1,
             average,
             open,
+            confirmed: true,
         }
     }
 
@@ -148,6 +150,10 @@ mod tests {
             known(day, "CCC", Kind::Stop(1), Some(18.0), (4, 4), 17.5, false),
             known(day, "DDD", Kind::Buy, None, (10, 0), 0.0, true),
             known("2026-03-07", "EEE", Kind::Buy, None, (3, 3), 5.0, false),
+            Known {
+                confirmed: false,
+                ..known(day, "GGG", Kind::Buy, None, (1, 0), 0.0, true)
+            },
             Known {
                 key: "someone-else/2026-03-06/FFF/buy".into(),
                 ..known(day, "FFF", Kind::Buy, None, (1, 1), 5.0, false)
