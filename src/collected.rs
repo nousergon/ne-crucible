@@ -147,7 +147,7 @@ pub fn bars(published: &Published) -> Result<Vec<Bar>, Fault> {
         }
         // A vendor gives 0 for a money fund or a stock without a trade. One such value may not stop the whole day.
         for price in [&mut bar.high, &mut bar.low, &mut bar.close] {
-            if !(price.is_finite() && *price > 0.0) {
+            if !is_price(*price) {
                 *price = f64::NAN;
             }
         }
