@@ -37,6 +37,3 @@ One row per module. A new module adds its row.
 | `src/broker/summary.rs` | What each of the day's orders became, and what waiting for a good moment cost or saved |
 | `src/stops.rs` | Which stops at the broker to cancel and to place |
 | `src/recorded.rs` | Reading a recorded day of Crucible, sharing the Parquet price-row mapping, and comparing a book built here with its recorded one |
-
-The next collected-input change will wire `collected::newest` and `collected::bars` into the feature builder once
-company inputs from ne-data are available. The recorded-day commands still use recorded inputs.

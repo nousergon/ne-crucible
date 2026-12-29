@@ -1,6 +1,12 @@
 //! The two files shared with the Python model: the features it reads and the scores it writes back.
 
-use std::{collections::BTreeMap, fs::File, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{self, Write},
+    path::Path,
+    sync::Arc,
+};
 
 use arrow::{
     array::{ArrayRef, Date32Array, Float64Array, StringArray},
@@ -107,30 +113,39 @@ pub fn write_features(path: &Path, features: &Features, companies: &BTreeMap<Str
         arrays.push(Arc::new(Float64Array::from(values)));
     }
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
-        .map_err(|e| Fault::Input(format!("the features table can't be formed: {e}")))?;
+        .map_err(|_| Fault::Input("the features table can't be formed".into()))?;
+    // Made in memory, so that only the disk can fail below, and its error says which kind it is.
+    let properties = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
+    let table = || {
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties))?;
+        writer.write(&batch)?;
+        writer.into_inner()
+    };
+    let table = table().map_err(|_| Fault::Input("the features can't be written as Parquet".into()))?;
     // Written beside the target first and linked in whole, so a failed write leaves nothing that blocks a retry,
     // and a file already at the target is still never replaced.
     let mut partial = path.as_os_str().to_owned();
     partial.push(format!(".partial-{}", std::process::id()));
     let partial = std::path::PathBuf::from(partial);
     // Only a partial file this call created is ever removed.
-    let file = File::create_new(&partial)?;
-    let written = (|| -> Result<(), Fault> {
-        let properties = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
-        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties))?;
-        writer.write(&batch)?;
-        writer.close()?;
-        std::fs::hard_link(&partial, path)?;
-        Ok(())
-    })();
+    let unwritten = |fault: io::Error| Fault::Input(format!("the features can't be written: {:?}", fault.kind()));
+    let file = File::create_new(&partial).map_err(unwritten)?;
+    let written = put(file, &table)
+        .and_then(|()| std::fs::hard_link(&partial, path))
+        .map_err(unwritten);
     match (written, std::fs::remove_file(&partial)) {
-        (Ok(()), removed) => Ok(removed?),
+        (Ok(()), removed) => removed.map_err(unwritten),
         (Err(fault), Ok(())) => Err(fault),
         (Err(fault), Err(left)) => Err(Fault::Input(format!(
-            "{fault}; and the partial file {} is left behind: {left}",
-            partial.display()
+            "{fault}; and a partial file beside them is left behind: {:?}",
+            left.kind()
         ))),
     }
+}
+
+fn put(mut file: File, table: &[u8]) -> io::Result<()> {
+    file.write_all(table)?;
+    file.sync_all()
 }
 
 /// What the model scored for one day: each name's alpha, and the spread of its error where it gives one.
@@ -171,4 +186,17 @@ pub fn read_scores(path: &Path, day: &str) -> Result<Scores, Fault> {
         alpha: file.predicted_alpha,
         spread: file.predicted_alpha_std,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_disk_passes_for_a_written_file_or_for_any_other_error() -> io::Result<()> {
+        let full = File::options().write(true).open("/dev/full")?;
+        let fault = put(full, b"x").map_err(|fault| fault.kind());
+        assert_eq!(fault, Err(io::ErrorKind::StorageFull));
+        Ok(())
+    }
 }
