@@ -104,10 +104,22 @@ fn json<T: DeserializeOwned>(file: &Path) -> Result<T, Fault> {
 /// One table row: its text cells, then its number cells.
 type Cells = (Vec<String>, Vec<f64>);
 
-fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fault> {
-    let wrong = |what: &str| Fault::Input(format!("{} has no usable {what}", file.display()));
+pub(crate) fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fault> {
+    let wrong = |what: &str| Fault::Input(format!("{} has no unambiguous usable {what}", file.display()));
     let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(file)?)?;
     let wanted = texts.iter().chain(numbers).copied();
+    for name in wanted.clone() {
+        if reader
+            .schema()
+            .fields()
+            .iter()
+            .filter(|field| field.name() == name)
+            .count()
+            != 1
+        {
+            return Err(wrong(name));
+        }
+    }
     let columns = ProjectionMask::columns(reader.parquet_schema(), wanted);
     let mut rows = Vec::new();
     for batch in reader.with_projection(columns).build()? {
@@ -424,6 +436,32 @@ pub struct FeatureDay {
     pub recorded: BTreeMap<String, BTreeMap<String, f64>>,
 }
 
+/// Price panel rows, with one extra numeric column if requested.
+pub(crate) fn panel_rows(file: &Path, extra: Option<&str>) -> Result<Vec<(Bar, Option<f64>)>, Fault> {
+    let mut numbers = vec!["high_raw", "low_raw", "close_raw", "volume_raw"];
+    numbers.extend(extra);
+    rows(file, &["trading_day", "ticker"], &numbers)?
+        .into_iter()
+        .map(|(words, mut values)| {
+            let extra = extra.and_then(|_| values.pop());
+            let [day, ticker] = <[String; 2]>::try_from(words).map_err(|_| Fault::Input("two text columns".into()))?;
+            let [high, low, close, volume] =
+                <[f64; 4]>::try_from(values).map_err(|_| Fault::Input("four price columns".into()))?;
+            Ok((
+                Bar {
+                    day,
+                    ticker,
+                    high,
+                    low,
+                    close,
+                    volume,
+                },
+                extra,
+            ))
+        })
+        .collect()
+}
+
 pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
     let day = folder
         .file_name()
@@ -438,27 +476,11 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
     }
     let coverage: Coverage = json(&folder.join("input_coverage.json"))?;
     let departed: BTreeSet<String> = coverage.departed_tickers.into_iter().collect();
-    let mut bars = Vec::new();
-    for (words, values) in rows(
-        &folder.join("input_panel.parquet"),
-        &["trading_day", "ticker"],
-        &["high_raw", "low_raw", "close_raw", "volume_raw"],
-    )? {
-        let ([on, ticker], [high, low, close, volume]) = (
-            <[String; 2]>::try_from(words).map_err(|_| Fault::Input("two text columns".into()))?,
-            <[f64; 4]>::try_from(values).map_err(|_| Fault::Input("four number columns".into()))?,
-        );
-        if !departed.contains(&ticker) {
-            bars.push(Bar {
-                day: on,
-                ticker,
-                high,
-                low,
-                close,
-                volume,
-            });
-        }
-    }
+    let bars = panel_rows(&folder.join("input_panel.parquet"), None)?
+        .into_iter()
+        .map(|(bar, _)| bar)
+        .filter(|bar| !departed.contains(&bar.ticker))
+        .collect();
     let file = folder.join("input_features.parquet");
     let names: Vec<&str> = recorded_columns();
     let mut companies = BTreeMap::new();
