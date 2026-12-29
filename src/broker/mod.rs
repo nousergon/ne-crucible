@@ -90,7 +90,21 @@ pub struct Ticket {
     pub stop: Option<f64>,
 }
 
+fn usable(price: f64) -> bool {
+    price.is_finite() && price > 0.0
+}
+
 impl Ticket {
+    fn validate(&self) -> Result<(), Fault> {
+        if self.shares == 0
+            || matches!(self.key.kind, Kind::Stop(_)) != self.stop.is_some()
+            || self.stop.is_some_and(|stop| !usable(stop))
+        {
+            return Err(Fault::Input("invalid shares or stop for this order".into()));
+        }
+        Ok(())
+    }
+
     pub fn side(&self) -> Side {
         match self.key.kind {
             Kind::Buy => Side::Buy,
