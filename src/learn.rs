@@ -181,11 +181,12 @@ impl Archive {
         let wrong = |what: &str| Fault::Input(format!("the features of {day} {what}"));
         let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
         let table = fs::File::open(&file).map_err(|fault| unusable(&fault))?;
-        let right = |name: &str, kind: &DataType| match name {
-            _ if columns.contains(&name) => kind.is_numeric(),
-            "ticker" => kind.is_string(),
-            // It is compared as a text, and only a day looks like one.
-            _ => kind.is_string() || *kind == DataType::Date32,
+        // A recipe that takes one of the first two for a feature is refused, because no kind is right for both.
+        let right = |name: &str, kind: &DataType| {
+            (name != "ticker" || kind.is_string())
+                // It is compared as a text, and only a day looks like one.
+                && (name != "trading_day" || kind.is_string() || *kind == DataType::Date32)
+                && (!columns.contains(&name) || kind.is_numeric())
         };
         let read = recorded::rows_of(table, &["ticker", "trading_day"], &columns, right)
             .map_err(|_| wrong("can't be read, or lack a column"))?;
@@ -386,7 +387,8 @@ fn files(folder: &Path, kind: &str) -> Result<BTreeSet<Date>, Fault> {
     if folder.try_exists().map_err(|fault| unusable(&fault))? {
         for entry in fs::read_dir(folder).map_err(|fault| unusable(&fault))? {
             let name = entry.map_err(|fault| unusable(&fault))?.file_name();
-            if let Some(name) = name.to_str().and_then(|name| name.strip_suffix(kind)) {
+            // A name that is no text becomes one that is no day.
+            if let Some(name) = name.to_string_lossy().strip_suffix(kind) {
                 days.insert(Date::parse(name)?);
             }
         }
@@ -458,6 +460,8 @@ fn enough(gaps: usize, all: usize, recipe: &Recipe) -> Result<(), Fault> {
 
 #[cfg(test)]
 mod tests {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
     use arrow::array::{Date32Array, StringArray};
 
     use super::*;
@@ -722,6 +726,10 @@ mod tests {
         assert!(files.archive().score(&line.others[0], day(5)).is_err());
         fs::write(files.features_of(0), "").unwrap();
         assert!(files.archive().score(&line.others[0], day(4)).is_err());
+        let other = files.0.join("no text");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join(OsStr::from_bytes(b"2026-03-0\xff.json")), "").unwrap();
+        assert!(super::files(&other, ".json").is_err());
     }
 
     #[test]
@@ -755,6 +763,7 @@ mod tests {
         };
         assert!(table(Arc::new(StringArray::from(vec!["S1"]))).is_ok());
         assert!(table(Arc::new(Float64Array::from(vec![1.0]))).is_err());
+        assert!(files.archive().features(day(1), &["ticker".into()]).is_err());
         let line = LINE.replace("{features", "{max_incomplete_row_ratio: 0.29, features");
         let line = recipe(&[("line", &line)]);
         assert!(enough(29, 100, &line).is_ok() && enough(30, 100, &line).is_err());
