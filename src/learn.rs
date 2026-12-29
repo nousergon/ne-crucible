@@ -23,7 +23,7 @@ use arrow::{
 };
 use bytes::Bytes;
 use parquet::{
-    arrow::ArrowWriter,
+    arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
     basic::Compression,
     errors::ParquetError,
     file::{metadata::KeyValue, properties::WriterProperties},
@@ -104,8 +104,12 @@ impl Archive {
     /// Reads all that these recipes may need, once and before anything is made of it. So they all see the same, whatever
     /// others do to the archive meanwhile, and nothing in it that is wrong stays unseen.
     fn past(&self, recipes: &[&Recipe], day: Date) -> Result<Past, Fault> {
-        let mut columns: Vec<String> = vec![MOVED.into()];
+        let mut columns: Vec<String> = Vec::new();
         for recipe in recipes {
+            // A result is made of the daily moves. A formula needs none.
+            if let Estimator::Learned { .. } = recipe.estimator {
+                columns.push(MOVED.into());
+            }
             columns.extend_from_slice(&recipe.columns[..recipe.features]);
         }
         columns.sort();
@@ -228,10 +232,13 @@ impl Archive {
             });
         }
         given.map_err(broken)?;
-        let unsure = kind == "bayesian_ridge";
+        let unread = || fault("the model program's scores can't be read");
+        let table = Bytes::from(ended.stdout);
+        // Which kinds of models know how sure they are, only the model program says.
+        let reader = ParquetRecordBatchReaderBuilder::try_new(table.clone()).map_err(|_| unread())?;
+        let unsure = reader.schema().field_with_name("spread").is_ok();
         let wanted: &[&str] = if unsure { &["score", "spread"] } else { &["score"] };
-        let scores = recorded::rows_of(Bytes::from(ended.stdout), &[], wanted, DataType::is_numeric)
-            .map_err(|_| fault("the model program's scores can't be read"))?;
+        let scores = recorded::rows_of(table, &[], wanted, DataType::is_numeric).map_err(|_| unread())?;
         if scores.len() != rows.len() {
             return Err(fault("the model gave another number of scores than it was asked for"));
         }
@@ -682,6 +689,11 @@ mod tests {
         lacks(&line.others[0], files.features_of(3), DAYS[3]);
         lacks(&line.others[0], files.features_of(5), DAYS[5]);
         assert!(files.archive().score(&line.others[0], day(5)).is_ok());
+        // Nor does it need the column that results are made of.
+        assert_eq!(
+            files.archive().past(&[&line.others[0]], day(5)).unwrap().columns,
+            ["size"]
+        );
         // The archive may have later days, and none that isn't a trading day.
         fs::copy(files.features_of(5), files.0.join("features/2026-03-07.parquet")).unwrap();
         assert!(files.archive().score(&line.others[0], day(4)).is_ok());
