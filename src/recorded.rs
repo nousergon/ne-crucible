@@ -15,8 +15,8 @@ use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuild
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
-    Fault,
-    features::{Bar, COMPANY_COLUMNS, Company, Features, Funds},
+    Fault, company,
+    features::{Bar, Company, Features, Funds},
     portfolio::Stock,
     settings::{self, Recipe, Settings},
 };
@@ -493,7 +493,7 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
             ticker.clone(),
             Company {
                 sector: (!sector.is_empty()).then_some(sector),
-                values: COMPANY_COLUMNS.iter().map(|n| ((*n).to_owned(), pick(n))).collect(),
+                values: company::ALL.iter().map(|n| ((*n).to_owned(), pick(n))).collect(),
                 // The recorded file carries the accumulation, not the fund counts behind it.
                 funds: Funds::Accumulation(pick(ACCUMULATION)),
             },
@@ -510,10 +510,7 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
 
 /// Every number column of a recorded features file.
 fn recorded_columns() -> Vec<&'static str> {
-    crate::model::COLUMNS
-        .into_iter()
-        .filter(|c| *c != crate::model::SECTOR)
-        .collect()
+    crate::model::columns().filter(|c| *c != crate::model::SECTOR).collect()
 }
 
 /// How each feature built here compares with the recorded one: the largest difference, relative to the value
@@ -524,7 +521,7 @@ const ACCUMULATION: &str = "institutional_accumulation_raw";
 /// The columns a replay of recorded days reads as inputs. They come back unchanged, so they prove nothing and
 /// are not compared.
 pub fn replay_inputs() -> Vec<&'static str> {
-    COMPANY_COLUMNS.iter().copied().chain([ACCUMULATION]).collect()
+    company::ALL.iter().copied().chain([ACCUMULATION]).collect()
 }
 
 pub fn compare_features(

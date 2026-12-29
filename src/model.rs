@@ -13,13 +13,14 @@ use serde::Deserialize;
 use crate::{
     Fault,
     calendar::Date,
+    company,
     features::{Company, Features},
 };
 
 /// The features file's columns after `trading_day` and `ticker`, in order. `sector_raw` is text; every
 /// other column is a number. The model reads columns by name, but the order is kept so the file matches
 /// the one the engine this replaces wrote.
-pub const COLUMNS: [&str; 51] = [
+const FRONT: [&str; 29] = [
     "close_raw",
     "dollar_volume_20d_raw",
     "return_1d_log_return",
@@ -49,18 +50,10 @@ pub const COLUMNS: [&str; 51] = [
     "dist_from_52w_high_ratio",
     "dist_from_52w_low_ratio",
     SECTOR,
-    "sector_earliest_snapshot_backfill_raw",
-    "roe_ratio",
-    "debt_to_equity_div2_ratio",
-    "gross_margin_ratio",
-    "current_ratio_div3_ratio",
-    "pe_div30_ratio",
-    "pb_div5_ratio",
-    "fcf_yield_ratio",
-    "revenue_growth_3y_ratio",
-    "eps_growth_3y_ratio",
-    "capex_growth_5y_ratio",
-    "payout_ratio",
+];
+
+/// The company inputs come between these two.
+const BACK: [&str; 10] = [
     "sustainable_growth_rate_ratio",
     "institutional_accumulation_raw",
     "return_120d_log_return",
@@ -72,6 +65,11 @@ pub const COLUMNS: [&str; 51] = [
     "defensiveness_pillar_pct",
     "momentum_12_1_pillar_pct",
 ];
+
+/// All columns after `trading_day` and `ticker`, in order.
+pub fn columns() -> impl Iterator<Item = &'static str> {
+    FRONT.into_iter().chain(company::ALL).chain(BACK)
+}
 
 /// The one text column.
 pub const SECTOR: &str = "sector_raw";
@@ -89,7 +87,7 @@ pub fn write_features(path: &Path, features: &Features, companies: &BTreeMap<Str
         Arc::new(Date32Array::from(vec![day; rows])),
         Arc::new(StringArray::from(features.tickers.clone())),
     ];
-    for name in COLUMNS {
+    for name in columns() {
         if name == SECTOR {
             let sectors: Vec<Option<&str>> = features
                 .tickers

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{
+    company,
     features::{Bar, Features},
     model::Scores,
 };
@@ -67,7 +68,7 @@ fn stance_caps(tickers: &[String], bars: &[Bar], features: &Features, day: &str)
     let wanted: BTreeSet<&str> = tickers.iter().map(String::as_str).collect();
     let debt: BTreeMap<&str, f64> = features
         .columns
-        .get("debt_to_equity_div2_ratio")
+        .get(company::DEBT_TO_EQUITY)
         .map(|ratios| {
             features
                 .tickers
