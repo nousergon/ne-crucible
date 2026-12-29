@@ -101,6 +101,9 @@ moments:                # when an order goes; the times are seconds since midnig
   {near_price_from: 50400, all_from: 54000, from_high: 0.03, above_support: 0.02, from_low: 0.03, near_price: 0.015}
 ```
 
+What splits over night counts in new shares in the morning, as at a real broker. ne-data's `splits.json` says so before the
+day. If that list is older than five days, no name is sold because it fell. Dividends aren't paid.
+
 How the day ended is in `OUT_FILE`: the account with the cost and the stop of each holding, the notes for the next session,
 each order, and what somebody must look at. The log says that too, with `look at this day`, just before the file is there.
 The next session takes that file as its `LAST_FILE`, and no other day does. Without one the book begins with cash alone.
