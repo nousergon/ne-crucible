@@ -126,9 +126,8 @@ pub struct Known {
     pub open: bool,
 }
 
-/// Every answer is about this moment. An answer that isn't whole is a fault, never a shorter list.
-/// The trading runner must have exclusive order-writing access to the account, including across sessions, from
-/// before freeing any stops until the sells and their protection are in place. The broker can still fill orders.
+/// Every answer is about this moment. An answer that isn't whole is a fault, never a shorter list. The broker can
+/// fill orders between any two calls.
 pub trait Broker {
     fn account(&mut self) -> Result<Account, Fault>;
     /// Whole shares. A name sold short or a part of a share is a fault.
@@ -141,7 +140,9 @@ pub trait Broker {
     /// The highest stop number of ours for each name on `day`, including refused and ended orders, even after
     /// they leave `orders`. A broker that can't answer for that day must return a fault.
     fn stop_numbers(&mut self, day: &str) -> Result<ByName<u32>, Fault>;
-    /// Returns once the broker has the order. After a fault nobody knows whether it has: ask for `orders`.
+    /// Places the order under its key. The broker must atomically refuse a key it has already accepted, before
+    /// placing anything, so two runs cannot both place one order. Returns once the broker has the order. After any
+    /// other fault nobody knows whether it has: ask for `orders`.
     fn place(&mut self, ticket: &Ticket) -> Result<(), Fault>;
     /// Asks for the end of an order. `orders` says when it has ended, and it can still be filled until then.
     fn cancel(&mut self, key: &Key) -> Result<(), Fault>;

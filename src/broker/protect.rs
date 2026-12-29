@@ -48,72 +48,100 @@ pub fn protect(
         other_sells: ByName::new(),
         stops: Vec::new(),
     };
-    let orders = open_orders(broker)?;
-    let orders = snapshot(broker, &mut holdings, orders, pause, tries)?;
-    let mut changes = stops(&holdings)?;
-    if changes.cancel.is_empty() && changes.place.is_empty() {
-        return Ok(changes.without);
-    }
-    // Ask before taking any protection away. The history includes keys no longer in the open-order book.
-    let numbers = broker.stop_numbers(day).map_err(|_| broker_fault("stop_numbers"))?;
-    if !changes.cancel.is_empty() {
-        let cancel = changes.cancel.into_iter().collect();
-        let orders = end(broker, orders, &cancel, pause, tries)?;
-        snapshot(broker, &mut holdings, orders, pause, tries)?;
-        changes = stops(&holdings)?;
+    let mut orders = open_orders(broker)?;
+    orders = snapshot(broker, &mut holdings, orders, pause, tries)?;
+    // Another protection run may place the key we chose first. Its refusal sends us back to the book for a new plan.
+    for attempt in 0..=tries {
+        let mut changes = stops(&holdings)?;
+        if changes.cancel.is_empty() && changes.place.is_empty() {
+            return Ok(changes.without);
+        }
+        // Ask before taking any protection away. The history includes keys no longer in the open-order book.
+        let numbers = broker.stop_numbers(day).map_err(|_| broker_fault("stop_numbers"))?;
         if !changes.cancel.is_empty() {
-            return Err(Fault::Rule(
-                "another stop needs to end before protection can be placed".into(),
-            ));
+            let cancel = changes.cancel.into_iter().collect();
+            orders = end(broker, orders, &cancel, pause, tries)?;
+            snapshot(broker, &mut holdings, orders, pause, tries)?;
+            changes = stops(&holdings)?;
+            if !changes.cancel.is_empty() {
+                return Err(Fault::Rule(
+                    "another stop needs to end before protection can be placed".into(),
+                ));
+            }
         }
-    }
-    if changes.place.is_empty() {
-        return Ok(changes.without);
-    }
-    let mut tickets = Vec::new();
-    for place in changes.place {
-        let last = numbers.get(&place.name).copied().unwrap_or(0);
-        let number = last
-            .checked_add(1)
-            .ok_or_else(|| Fault::Rule("stop numbers ran out".into()))?;
-        let key = Key {
-            day: day.into(),
-            name: place.name,
-            kind: Kind::Stop(number),
-        };
-        if key.name.is_empty() || Key::read(&key.text()).as_ref() != Some(&key) || !place.price.is_finite() {
-            return Err(Fault::Input("the new stop isn't usable".into()));
+        if changes.place.is_empty() {
+            return Ok(changes.without);
         }
-        tickets.push(Ticket {
-            key,
-            shares: place.shares,
-            stop: Some(place.price),
-        });
+        let mut tickets = Vec::new();
+        for place in changes.place {
+            let last = numbers.get(&place.name).copied().unwrap_or(0);
+            let number = last
+                .checked_add(1)
+                .ok_or_else(|| Fault::Rule("stop numbers ran out".into()))?;
+            let key = Key {
+                day: day.into(),
+                name: place.name,
+                kind: Kind::Stop(number),
+            };
+            if key.name.is_empty() || Key::read(&key.text()).as_ref() != Some(&key) || !place.price.is_finite() {
+                return Err(Fault::Input("the new stop isn't usable".into()));
+            }
+            tickets.push(Ticket {
+                key,
+                shares: place.shares,
+                stop: Some(place.price),
+            });
+        }
+        let mut refused = false;
+        for ticket in &tickets {
+            if broker.place(ticket).is_err() {
+                refused = true;
+                break;
+            }
+        }
+        // Having the ticket isn't the same as opening it. A stop may also have been refused or filled already.
+        orders = open_orders(broker)?;
+        orders = snapshot(broker, &mut holdings, orders, pause, tries)?;
+        if refused {
+            if attempt < tries {
+                pause();
+                continue;
+            }
+            return Err(broker_fault("place"));
+        }
+        let remaining = stops(&holdings)?;
+        let without: BTreeSet<_> = remaining
+            .without
+            .into_iter()
+            .chain(remaining.place.into_iter().map(|of| of.name))
+            .collect();
+        return Ok(without.into_iter().collect());
     }
-    for ticket in &tickets {
-        broker.place(ticket).map_err(|_| broker_fault("place"))?;
-    }
-    // Having the ticket isn't the same as opening it. A stop may also have filled already.
-    let orders = open_orders(broker)?;
-    snapshot(broker, &mut holdings, orders, pause, tries)?;
-    let remaining = stops(&holdings)?;
-    let without: BTreeSet<_> = remaining
-        .without
-        .into_iter()
-        .chain(remaining.place.into_iter().map(|of| of.name))
-        .collect();
-    Ok(without.into_iter().collect())
+    Err(Fault::Rule("protection didn't settle".into()))
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Row {
+    key: String,
+    name: String,
+    side: u8,
+    shares: u64,
+    stop: Option<u64>,
+    filled: u64,
+    average: u64,
+    open: bool,
 }
 
 #[derive(Default, PartialEq, Eq)]
-struct Open {
+struct Book {
+    rows: Vec<Row>,
     stops: BTreeMap<String, (Key, u64)>,
     other_sells: ByName<u64>,
 }
 
-fn open_orders(broker: &mut dyn Broker) -> Result<Open, Fault> {
+fn open_orders(broker: &mut dyn Broker) -> Result<Book, Fault> {
     let bad = || Fault::Input("the protection order book isn't consistent".into());
-    let mut open = Open::default();
+    let mut book = Book::default();
     let mut ours = BTreeSet::new();
     for known in broker.orders().map_err(|_| broker_fault("orders"))? {
         let key = Key::read(&known.key);
@@ -123,24 +151,44 @@ fn open_orders(broker: &mut dyn Broker) -> Result<Open, Fault> {
             return Err(bad());
         }
         let left = known.order.shares.checked_sub(known.filled).ok_or_else(bad)?;
+        let stop = match known.stop {
+            Some(price) if price.is_finite() && price > 0.0 => Some(price.to_bits()),
+            Some(_) => return Err(bad()),
+            None => None,
+        };
         if known.order.name.is_empty()
             || known.order.shares == 0
             || (known.open && left == 0)
-            || known.stop.is_some_and(|price| !price.is_finite() || price <= 0.0)
+            || !known.average.is_finite()
+            || known.average < 0.0
         {
             return Err(bad());
         }
+        book.rows.push(Row {
+            key: known.key.clone(),
+            name: known.order.name.clone(),
+            side: match known.order.side {
+                Side::Buy => 0,
+                Side::Sell => 1,
+            },
+            shares: known.order.shares,
+            stop,
+            filled: known.filled,
+            average: known.average.to_bits(),
+            open: known.open,
+        });
         if !known.open || known.order.side != Side::Sell {
             continue;
         }
         if let Some(key) = key.filter(|key| matches!(key.kind, Kind::Stop(_))) {
-            open.stops.insert(known.key, (key, left));
+            book.stops.insert(known.key, (key, left));
         } else {
-            let shares = open.other_sells.entry(known.order.name).or_default();
+            let shares = book.other_sells.entry(known.order.name).or_default();
             *shares = shares.checked_add(left).ok_or_else(bad)?;
         }
     }
-    Ok(open)
+    book.rows.sort();
+    Ok(book)
 }
 
 fn broker_fault(method: &str) -> Fault {
@@ -157,11 +205,11 @@ fn held(broker: &mut dyn Broker) -> Result<ByName<u64>, Fault> {
 
 fn end(
     broker: &mut dyn Broker,
-    orders: Open,
+    orders: Book,
     keys: &BTreeSet<String>,
     pause: &mut dyn FnMut(),
     tries: usize,
-) -> Result<Open, Fault> {
+) -> Result<Book, Fault> {
     if keys.is_empty() {
         return Ok(orders);
     }
@@ -173,7 +221,8 @@ fn end(
             .stops
             .get(id)
             .ok_or_else(|| Fault::Rule("a stop to end is missing".into()))?;
-        broker.cancel(key).map_err(|_| broker_fault("cancel"))?;
+        // The order may have ended before our request, or another run may have asked too. The polls below decide.
+        let _ = broker.cancel(key);
     }
     for _ in 0..tries {
         pause();
@@ -188,16 +237,17 @@ fn end(
 fn snapshot(
     broker: &mut dyn Broker,
     of: &mut Holdings,
-    mut before: Open,
+    mut before: Book,
     pause: &mut dyn FnMut(),
     tries: usize,
-) -> Result<Open, Fault> {
-    // Bracket the holdings with sell reservations. A fill changes the reservation, so don't use the holding that
-    // may have been read before that fill. Compare by name and key, not by the order the broker sent the rows in.
+) -> Result<Book, Fault> {
+    // Bracket the holdings with the whole order book. A fill changes an order's filled or open state, including
+    // buys, so don't use the holding that may have been read before that fill. Compare sorted rows, not the order
+    // the broker sent them in.
     for attempt in 0..=tries {
         let held = held(broker)?;
         let after = open_orders(broker)?;
-        if before == after {
+        if before.rows == after.rows {
             let stops = after.stops.iter().map(|(id, (key, shares))| Stop {
                 id: id.clone(),
                 name: key.name.clone(),
@@ -215,7 +265,7 @@ fn snapshot(
         }
     }
     Err(Fault::Rule(
-        "the sell orders didn't settle long enough to read the holdings".into(),
+        "the orders didn't settle long enough to read the holdings".into(),
     ))
 }
 
@@ -268,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_that_doesnt_end_allows_a_sell_or_replacement() -> Result<(), Fault> {
+    fn a_stop_that_doesnt_end_blocks_a_sell_and_replacement() -> Result<(), Fault> {
         let mut broker = book();
         broker.place(&stop(YESTERDAY, 1, 10))?;
         broker.slow_cancel.insert(NAME.into());
@@ -283,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn yesterdays_stop_stays_or_todays_is_replaced() -> Result<(), Fault> {
+    fn yesterdays_stop_is_replaced_and_todays_stays() -> Result<(), Fault> {
         let mut broker = book();
         broker.place(&stop(YESTERDAY, 1, 10))?;
         assert!(restore(&mut broker)?.is_empty());
@@ -297,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_stop_reuses_a_key_that_left_the_order_book() -> Result<(), Fault> {
+    fn a_second_stop_after_a_day_rollover_gets_the_next_number() -> Result<(), Fault> {
         let mut broker = book();
         broker.place(&stop(TODAY, 3, 10))?;
         free(&mut broker, NAME, &mut || {}, 1)?;
@@ -328,6 +378,7 @@ mod tests {
         send: Option<OnOrders<'a>>,
         after_held: fn(&mut Pretend) -> Result<(), Fault>,
         after_cancel: fn(&mut Pretend) -> Result<(), Fault>,
+        before_place: fn(&mut Pretend) -> Result<(), Fault>,
     }
 
     impl Between<'_> {
@@ -337,6 +388,7 @@ mod tests {
                 send: None,
                 after_held: |_| Ok(()),
                 after_cancel: |_| Ok(()),
+                before_place: |_| Ok(()),
             }
         }
     }
@@ -369,6 +421,7 @@ mod tests {
         }
 
         fn place(&mut self, ticket: &Ticket) -> Result<(), Fault> {
+            (self.before_place)(&mut self.book)?;
             self.book.place(ticket)
         }
 
@@ -379,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn somebody_elses_stop_is_cancelled_or_its_shares_are_protected_twice() -> Result<(), Fault> {
+    fn somebody_elses_stop_is_not_cancelled_and_its_shares_are_counted() -> Result<(), Fault> {
         let mut book = book();
         book.place(&stop(YESTERDAY, 1, 4))?;
         let mut foreign = |orders: &mut [Known]| orders[0].key = "someone-else".into();
@@ -458,7 +511,94 @@ mod tests {
     }
 
     #[test]
-    fn an_order_key_for_another_name_lets_a_sell_go() -> Result<(), Fault> {
+    fn a_buy_fill_between_holdings_and_orders_sizes_the_stop_from_fresh_holdings() -> Result<(), Fault> {
+        let mut book = book();
+        book.price(NAME, 20.0)?;
+        book.slow.insert(NAME.into());
+        book.place(&ticket(TODAY, Kind::Buy, 5, None))?;
+        let mut broker = Between::new(book);
+        broker.after_held = |book| {
+            let held = Broker::held(book)?;
+            if held.get(NAME).copied().unwrap_or(0) == 10 {
+                book.fill(NAME, 5)?;
+            }
+            Ok(())
+        };
+        assert!(restore(&mut broker)?.is_empty());
+        let orders = broker.orders()?;
+        let stop = orders
+            .iter()
+            .find(|of| Key::read(&of.key).is_some_and(|key| matches!(key.kind, Kind::Stop(_))))
+            .ok_or_else(|| Fault::Input("no stop was placed".into()))?;
+        assert_eq!(stop.order.shares, 15);
+        assert!(stop.open);
+        Ok(())
+    }
+
+    #[test]
+    fn a_buy_fill_after_placing_reports_the_holding_without_enough_stop() -> Result<(), Fault> {
+        let mut book = book();
+        book.price(NAME, 20.0)?;
+        book.slow.insert(NAME.into());
+        book.place(&ticket(TODAY, Kind::Buy, 5, None))?;
+        let mut broker = Between::new(book);
+        broker.after_held = |book| {
+            let held = Broker::held(book)?;
+            let has_stop = Broker::orders(book)?
+                .iter()
+                .any(|of| of.open && Key::read(&of.key).is_some_and(|key| matches!(key.kind, Kind::Stop(_))));
+            if held.get(NAME).copied().unwrap_or(0) == 10 && has_stop {
+                book.fill(NAME, 5)?;
+            }
+            Ok(())
+        };
+        assert_eq!(restore(&mut broker)?, [NAME]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_overlapping_stop_does_not_place_the_same_key_twice() -> Result<(), Fault> {
+        let mut book = book();
+        book.price(NAME, 20.0)?;
+        let mut broker = Between::new(book);
+        broker.before_place = |book| {
+            let key = stop(TODAY, 1, 10).key.text();
+            if !Broker::orders(book)?.iter().any(|of| of.key == key) {
+                book.place(&stop(TODAY, 1, 10))?;
+            }
+            Ok(())
+        };
+        assert!(restore(&mut broker)?.is_empty());
+        let orders = broker.orders()?;
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].key, stop(TODAY, 1, 10).key.text());
+        assert!(orders[0].open);
+        Ok(())
+    }
+
+    #[test]
+    fn an_overlapping_partial_stop_is_replaced_with_the_next_number() -> Result<(), Fault> {
+        let mut book = book();
+        book.price(NAME, 20.0)?;
+        let mut broker = Between::new(book);
+        broker.before_place = |book| {
+            let key = stop(TODAY, 1, 4).key.text();
+            if !Broker::orders(book)?.iter().any(|of| of.key == key) {
+                book.place(&stop(TODAY, 1, 4))?;
+            }
+            Ok(())
+        };
+        assert!(restore(&mut broker)?.is_empty());
+        let orders = broker.orders()?;
+        assert_eq!(orders.len(), 2);
+        assert!(!orders[0].open);
+        assert_eq!(orders[1].key, stop(TODAY, 2, 10).key.text());
+        assert!(orders[1].open);
+        Ok(())
+    }
+
+    #[test]
+    fn an_order_key_that_does_not_round_trip_blocks_trading() -> Result<(), Fault> {
         let mut book = book();
         book.place(&stop("2026/03/06", 1, 10))?;
         assert!(free(&mut book, NAME, &mut || {}, 1).is_err());

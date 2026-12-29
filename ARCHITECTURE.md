@@ -34,5 +34,6 @@ The next collected-input change will wire `collected::newest` and `collected::ba
 company inputs from ne-data are available. The recorded-day commands still use recorded inputs.
 
 The trading-runner change will call `broker::protect::free` before sending a sell and `broker::protect::protect`
-to restore protection afterwards. That runner must acquire the exclusive account access required by `Broker` and
-report protection faults and names still needing a stop. The account command remains read-only.
+to restore protection afterwards. That runner reports protection faults and names still needing a stop. The account
+command remains read-only. `Broker::place` refuses a reused order key atomically, so overlapping protection runs
+cannot place the same stop twice.

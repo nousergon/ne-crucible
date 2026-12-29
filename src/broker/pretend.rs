@@ -167,7 +167,7 @@ impl Broker for Pretend {
     fn place(&mut self, ticket: &Ticket) -> Result<(), Fault> {
         self.up()?;
         let key = ticket.key.text();
-        // A real broker would take it. Here it shows the mistake.
+        // A key that has already been accepted is refused, as the broker must.
         if self.came.contains(&key) {
             return Err(Fault::Input(format!("{key} went twice")));
         }
