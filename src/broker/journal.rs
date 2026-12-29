@@ -13,7 +13,7 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{Key, Known, Ticket};
-use crate::{Fault, calendar::Date, opening::Notes, orders::ByName, trading_day::Waiting};
+use crate::{Fault, alone, calendar::Date, opening::Notes, orders::ByName, trading_day::Waiting};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Written {
@@ -63,10 +63,7 @@ impl Journal {
     /// `folder` must be there. The day gets a folder of its own in it.
     pub fn open(folder: &Path, day: &str) -> Result<Self, Fault> {
         let date = Date::parse(day)?;
-        let locked = File::open(folder).map_err(|e| unusable(&e))?;
-        locked
-            .try_lock()
-            .map_err(|_| Fault::Rule("the journal can't be locked: another run may have it open".into()))?;
+        let locked = alone(folder)?;
         let of_day = folder.join(day);
         if let Err(fault) = fs::create_dir(&of_day)
             && fault.kind() != ErrorKind::AlreadyExists
