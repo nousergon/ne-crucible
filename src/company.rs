@@ -193,8 +193,14 @@ impl Known<'_> {
 
     /// The sum over the twelve months until the balance sheet: a whole year, or the last whole year with what this year
     /// has so far in place of the same months of last year. A report has these three sums, however long a company's
-    /// quarters are.
+    /// quarters are. All three are of one name, because two can mean slightly different things. Only a
+    /// company that changed the name in between has none like that, and then each sum goes by the name it has.
     fn year(&self, names: &[&str]) -> Option<f64> {
+        let one = names.chunks(1).find_map(|name| self.year_of(name));
+        one.or_else(|| self.year_of(names))
+    }
+
+    fn year_of(&self, names: &[&str]) -> Option<f64> {
         let spans = self.spans(names, "USD");
         let until = self.day?;
         // The longest comes first.
@@ -461,9 +467,19 @@ mod tests {
         let last = facts.len() - 1;
         facts[last].concept = "us-gaap:NetIncomeLoss".into();
         assert_eq!(figure(&facts, RETURN_ON_EQUITY), 0.2);
-        // Both names for the same months: the first in our list counts, however new the other is.
-        facts.push(over("ProfitLoss", "2025-01-01", "2025-12-31", 7.0));
+    }
+
+    #[test]
+    fn two_names_with_other_meanings_are_mixed_in_one_sum() {
+        let mut facts = without("NetIncomeLoss");
+        facts.extend(months("ProfitLoss", 20.0));
+        // The name that comes first in our list, but only for the whole year.
+        facts.push(over("NetIncomeLoss", "2025-01-01", "2025-12-31", 7.0));
         assert_eq!(figure(&facts, RETURN_ON_EQUITY), 0.2);
+        // With all three it counts.
+        facts.pop();
+        facts.extend(months("NetIncomeLoss", 30.0));
+        assert_eq!(figure(&facts, RETURN_ON_EQUITY), 0.3);
     }
 
     #[test]
