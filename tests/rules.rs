@@ -289,6 +289,22 @@ fn a_trade_too_small_to_be_worth_it() {
 }
 
 #[test]
+fn what_the_solver_misses_by_is_traded() {
+    // E25 without a band: the best book is held already, so each weight is the very same.
+    let mut stocks = stocks();
+    for _ in 0..3 {
+        let best = build(&stocks, &base_settings(""), 1.0);
+        stocks
+            .iter_mut()
+            .zip(best)
+            .for_each(|(stock, weight)| stock.held = weight);
+    }
+    let again = build(&stocks, &base_settings(""), 1.0);
+    let held: Vec<f64> = stocks.iter().map(|stock| stock.held).collect();
+    assert_eq!(again[..STOCKS], held[..STOCKS]);
+}
+
+#[test]
 fn a_step_that_goes_further_than_the_pace() {
     // E26: a held book moves only part of the way to its aim.
     let stocks = holding(stocks());

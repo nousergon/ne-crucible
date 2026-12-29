@@ -455,17 +455,15 @@ impl Day<'_> {
         Ok(Step { weights, dropped })
     }
 
-    /// E25: a small change of a name isn't worth a trade. Cash takes the difference, and never pays for it.
+    /// E25: a small change of a name isn't worth a trade. Cash takes the difference, and never pays for it, unless it is only rounding.
     fn without_small_trades(&self, solved: Vec<f64>, limits: &Limits) -> Vec<f64> {
-        let Some(band) = self.settings.rebalance_band_pct else {
-            return solved;
-        };
+        let band = self.settings.rebalance_band_pct.unwrap_or(0.0).max(DUST);
         let cash = self.cash();
         let change = |i: usize| solved[i] - self.stocks[i].held;
         let is_small = |i: &usize| {
             let size = change(*i).abs();
             let inside = self.stocks[*i].held <= limits.most[*i] + DUST;
-            *i != cash && size < band && size >= DUST && solved[*i] > 0.0 && inside
+            *i != cash && size < band && solved[*i] > 0.0 && inside
         };
         let small: Vec<usize> = (0..solved.len()).filter(is_small).collect();
         let mut weights = solved.clone();
@@ -473,7 +471,7 @@ impl Day<'_> {
             weights[i] = self.stocks[i].held;
             weights[cash] += change(i);
         }
-        let mut sales: Vec<usize> = small.into_iter().filter(|i| change(*i) < 0.0).collect();
+        let mut sales: Vec<usize> = small.into_iter().filter(|i| change(*i) <= -DUST).collect();
         sales.sort_by(|a, b| change(*a).total_cmp(&change(*b)));
         for i in sales {
             if weights[cash] >= solved[cash] - DUST {
@@ -497,4 +495,48 @@ fn spread(weights: &mut [f64], amount: f64, room: &[f64]) -> f64 {
         *weight += room.max(0.0) * (placed / all);
     }
     amount - placed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::settings;
+
+    #[test]
+    fn a_sale_that_is_only_rounding_pays_for_a_purchase() {
+        let settings = |band: &str| {
+            settings(&format!(
+                "portfolio: {{risk_aversion: 1.0, cash_sleeve_pct: 0.0, min_position_pct: 0.0, \
+                sigma_horizon_days: 1, conviction_budget_gate_enabled: false, conviction_ir_floor: 0.1, \
+                conviction_ir_full: 0.2, conviction_budget_min_multiple: 0.5, conviction_gate_min_names: 2, \
+                rebalance_band_pct: {band}, aim_adjustment_rate: 1.0, covariance_shrinkage: ledoit_wolf, \
+                alpha_uncertainty_penalty: 0.0, ineligible_held_exit: discretionary}}"
+            ))
+        };
+        let held = |held| Stock {
+            held,
+            ..Stock::default()
+        };
+        // Two that are held, one to buy, the benchmark and cash.
+        let stocks = [0.3, 0.3, 0.0, 0.0, 0.4].map(held);
+        let limits = Limits {
+            least: vec![0.0; 5],
+            most: vec![1.0; 5],
+            out: vec![false; 5],
+            open: vec![true; 5],
+        };
+        let small = 0.6 * DUST;
+        for band in ["null", "0.01"] {
+            let day = Day {
+                stocks: &stocks,
+                settings: &settings(band).unwrap(),
+                cost: Cost::Flat(0.0),
+                notional: 1.0,
+                buying: 1.0,
+            };
+            let solved = vec![0.3 - small, 0.3 - small, 0.4 + 2.0 * small, 0.0, 0.0];
+            let weights = day.without_small_trades(solved, &limits);
+            assert_eq!(weights[..2], [0.3, 0.3], "{band}");
+        }
+    }
 }
