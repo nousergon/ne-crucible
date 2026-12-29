@@ -93,6 +93,7 @@ struct Look {
     worth_before: f64,
     /// No book fitted the limits.
     fallback: bool,
+    splits_known: bool,
     /// Without a close or a volume of the session before.
     unknown: Vec<String>,
     /// Held or wanted, and without a price on the day. Then the day has only the stops of what is held, and none of theirs is reached.
@@ -113,7 +114,7 @@ impl Done {
             &look.without_stop,
         ];
         // Each session has at least one order, however small.
-        if look.planned > 0 && !look.fallback && names.iter().all(|names| names.is_empty()) {
+        if look.planned > 0 && !look.fallback && look.splits_known && names.iter().all(|names| names.is_empty()) {
             return;
         }
         let [unknown, unpriced, unsent, lost, without_stop] = names.map(|names| names.join(" "));
@@ -122,6 +123,7 @@ impl Done {
             run = self.run,
             planned = look.planned,
             fallback = look.fallback,
+            splits_known = look.splits_known,
             unknown,
             unpriced,
             unsent,
@@ -138,9 +140,23 @@ struct Known<'a> {
     session: &'a Session,
     /// Until the session before.
     bars: &'a [Bar],
+    splits_known: bool,
     volumes: &'a ByName<f64>,
+    /// So many shares one became over night.
+    became: &'a ByName<f64>,
     /// Of the day itself.
     prices: &'a [Bar],
+}
+
+impl Known<'_> {
+    fn became(&self, name: &str) -> f64 {
+        self.became.get(name).copied().unwrap_or(1.0)
+    }
+
+    /// A price from before the day, in the shares of the day as all others are.
+    fn in_new_shares(&self, name: &str, price: f64) -> f64 {
+        price / self.became(name)
+    }
 }
 
 /// The files of a dry run.
@@ -190,15 +206,19 @@ pub fn dry_run(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
     let session = session::build(&scores, &members, &built.bars, &features, &known);
     let volumes = features.volumes()?;
     // Also of what is in no index, such as the benchmark and a holding that has left.
-    let bars = collected::bars(&collected::newest(files.store, &known)?)?;
-    let mut prices = collected::bars(&collected::newest(files.store, day)?)?;
+    let mut bars = collected::bars(&collected::newest(files.store, &known)?)?;
+    let splits_known = collected::in_shares_of(files.store, on, &mut bars)?;
+    let published = collected::newest(files.store, day)?;
+    let mut prices = collected::bars(&published)?;
     prices.retain(|bar| bar.day == day);
 
     let known = Known {
         day: on,
         session: &session,
         bars: &bars,
+        splits_known,
         volumes: &volumes,
+        became: &collected::became(&published, on)?,
         prices: &prices,
     };
     let run = Uuid::new_v4().to_string();
@@ -276,14 +296,40 @@ fn trade(
     run_id: String,
 ) -> Result<Done, Fault> {
     let Prices { ways, closes, priced } = prices(of, last);
-    let before = last.into_iter().flat_map(|last| &last.held);
-    let shares = before.clone().map(|(name, of)| (name.clone(), of.shares)).collect();
-    let paid = before.clone().map(|(name, of)| (name.clone(), of.cost)).collect();
-    let cash = last.map_or(limits.cash, |last| last.cash);
+    let mut cash = last.map_or(limits.cash, |last| last.cash);
+    // Before the session a broker turns a holding and its stop into the new shares.
+    let mut before: ByName<Held> = ByName::new();
+    for (name, held) in last.into_iter().flat_map(|last| &last.held) {
+        let price = |price: f64| of.in_new_shares(name, price);
+        let first = ways.get(name).map(|way| way.first);
+        let first = first.ok_or_else(|| Fault::Input("a holding never had a price".into()))?;
+        let all = held.shares as f64 * of.became(name);
+        // A part of a share is paid out.
+        let whole = (all + 1e-6).floor();
+        cash += (all - whole).max(0.0) * first;
+        if whole > 0.0 {
+            let stop = held.stop.map(|stop| Stop {
+                price: price(stop.price),
+                ..stop
+            });
+            let (shares, cost, price) = (whole as u64, price(held.cost), price(held.price));
+            before.insert(
+                name.clone(),
+                Held {
+                    shares,
+                    cost,
+                    price,
+                    stop,
+                },
+            );
+        }
+    }
+    let shares = before.iter().map(|(name, of)| (name.clone(), of.shares)).collect();
+    let paid = before.iter().map(|(name, of)| (name.clone(), of.cost)).collect();
     let clock = Clock::new(OPEN, USUAL_CLOSE);
     let mut market = Market::new(ACCOUNT, cash, shares, ways, &clock)?.with_paid(paid);
     let mut old = BTreeSet::new();
-    for (name, of) in before {
+    for (name, of) in &before {
         let Some(stop) = of.stop else { continue };
         let day = stop.day.to_string();
         old.insert(day.clone());
@@ -316,6 +362,7 @@ fn trade(
         notes: last.map(|last| &last.notes),
         session: of.session,
         bars: of.bars,
+        splits_known: of.splits_known,
         volumes: of.volumes,
     };
     let morning = Morning::new(&before, rules)?;
@@ -412,6 +459,7 @@ fn trade(
         planned,
         worth_before: account.worth,
         fallback: morning.fallback,
+        splits_known: of.splits_known,
         unknown: unknown.cloned().collect(),
         unpriced,
         unsent,
@@ -454,7 +502,8 @@ fn prices(of: &Known, last: Option<&Done>) -> Prices {
     // What a holding was worth at the end of the last session is newer than a price of an earlier day.
     let since = last.map(|last| last.notes.day.to_string()).unwrap_or_default();
     let held = last.into_iter().flat_map(|last| &last.held);
-    let mut newest: ByName<(&str, f64)> = held.map(|(name, of)| (name.clone(), (&*since, of.price))).collect();
+    let newest = held.map(|(name, held)| (name.clone(), (&*since, of.in_new_shares(name, held.price))));
+    let mut newest: ByName<(&str, f64)> = newest.collect();
     for bar in of.bars.iter().filter(|bar| is_price(bar.close)) {
         let newest = newest.entry(bar.ticker.clone()).or_insert((&bar.day, bar.close));
         if *bar.day >= *newest.0 {
@@ -517,6 +566,17 @@ mod tests {
 
     /// Trades a day on which each of these names had these prices, and every other one 10 all day.
     fn traded(day: &str, last: Option<&Done>, bars: &[Bar], prices: &[(&str, [f64; 3])]) -> Result<Done, Fault> {
+        traded_after(&[], day, last, bars, prices)
+    }
+
+    /// So many shares one became over night.
+    fn traded_after(
+        became: &[(&str, f64)],
+        day: &str,
+        last: Option<&Done>,
+        bars: &[Bar],
+        prices: &[(&str, [f64; 3])],
+    ) -> Result<Done, Fault> {
         let yaml = SETTINGS.replace("BAND", "0.02");
         let limits = limits();
         let rules = Rules {
@@ -549,6 +609,11 @@ mod tests {
                 stance_cap: vec![1.0; 3],
             },
             bars,
+            splits_known: true,
+            became: &became
+                .iter()
+                .map(|(name, shares)| ((*name).to_owned(), *shares))
+                .collect(),
             volumes: &names.into_iter().map(|name| (name, 1.0)).collect(),
             prices: &went.into_values().collect::<Vec<_>>(),
         };
@@ -611,6 +676,36 @@ mod tests {
         few.notes.since.insert("AAA".into(), None);
         let second = traded(SECOND, Some(&few), &bars, &[("AAA", [10.0, 8.2, 9.9])])?;
         assert!(second.held.contains_key("AAA") && !second.notes.since.contains_key("AAA"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_split_over_night_loses_shares_or_money() -> Result<(), Fault> {
+        let mut bars = bars();
+        let first = traded(FIRST, None, &bars, &[])?;
+        assert_eq!((first.held["AAA"].shares, first.held["BBB"].shares), (50, 40));
+        for name in ["AAA", "BBB", "CCC", "FUND"] {
+            bars.push(bar(FIRST, name, [10.0; 3]));
+        }
+        for bar in bars.iter_mut().filter(|bar| bar.ticker == "AAA" || bar.ticker == "BBB") {
+            let shares = if bar.ticker == "AAA" { 2.0 } else { 1.0 / 16.0 };
+            for price in [&mut bar.high, &mut bar.low, &mut bar.close] {
+                *price /= shares;
+            }
+        }
+        let split = [("AAA", 2.0), ("BBB", 1.0 / 16.0)];
+        let went = [("AAA", [5.0; 3]), ("BBB", [160.0; 3])];
+        let second = traded_after(&split, SECOND, Some(&first), &bars, &went)?;
+        let now = second.held["AAA"];
+        assert_eq!((now.shares, now.cost, now.price), (100, 5.0, 5.0));
+        assert_eq!(second.held["BBB"].shares, 2);
+        // Half a share of 160.
+        assert!((second.cash - first.cash - 80.0).abs() < 1e-6);
+
+        // On a day without orders for the book the stop of 9 for 50 shares goes on too.
+        let went = [("AAA", [5.0, 4.9, f64::NAN]), ("BBB", [160.0; 3])];
+        let still = traded_after(&split, SECOND, Some(&first), &bars, &went)?.held["AAA"];
+        assert_eq!((still.shares, still.stop.unwrap().price), (100, 4.5));
         Ok(())
     }
 
