@@ -104,8 +104,8 @@ moments:                # when an order goes; the times are seconds since midnig
 How the day ended is in `OUT_FILE`: the account, the costs, the notes for the next session, each order, and what somebody
 must look at, which the log says too with `look at this day`. The next session takes that file as its `LAST_FILE`, and no
 other day does. Without one the book begins with cash alone. If a name that is held or wanted has no price on the day,
-the day has no orders. A run that breaks off leaves no `OUT_FILE`, so the day can be
-run again, and one that is there is never replaced.
+nothing is bought or sold for the book, and only the stops protect what is held. A run that breaks off leaves no
+`OUT_FILE`, so the day can be run again, and one that is there is never replaced.
 
 ## Release
 

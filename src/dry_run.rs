@@ -83,7 +83,7 @@ struct Look {
     fallback: bool,
     /// Without a close or a volume of the session before.
     unknown: Vec<String>,
-    /// Held or wanted, and without a price on the day. Then the day has no orders, and no stop of theirs is reached.
+    /// Held or wanted, and without a price on the day. Then the day has only the stops of what is held, and none of theirs is reached.
     unpriced: Vec<String>,
     unsent: Vec<String>,
     lost: Vec<String>,
@@ -265,7 +265,8 @@ fn trade(
         volumes: of.volumes,
     };
     let morning = Morning::new(&before, rules)?;
-    // As on a real day there are no orders if a name that needs a price has none, because the others would then get its share.
+    // As on a real day nothing is bought or sold for the book if a name that needs a price has none, because the others would
+    // then get its share. The stops still protect what is held.
     let needed = morning.unpriced();
     let unpriced = needed
         .iter()
@@ -355,7 +356,10 @@ fn trade(
 /// How the price of each name went, and which have one on the day. The others keep their last one, because a holding must
 /// be worth something.
 fn ways(of: &Known, last: Option<&Done>) -> (ByName<Way>, BTreeSet<String>) {
-    let mut newest: ByName<(&str, f64)> = ByName::new();
+    // What a holding was worth at the end of the last session is newer than a price of an earlier day.
+    let since = last.map(|last| last.notes.day.to_string()).unwrap_or_default();
+    let held = last.into_iter().flat_map(|last| &last.held);
+    let mut newest: ByName<(&str, f64)> = held.map(|(name, of)| (name.clone(), (&*since, of.price))).collect();
     for bar in of.bars.iter().filter(|bar| is_price(bar.close)) {
         let newest = newest.entry(bar.ticker.clone()).or_insert((&bar.day, bar.close));
         if *bar.day >= *newest.0 {
@@ -368,9 +372,7 @@ fn ways(of: &Known, last: Option<&Done>) -> (ByName<Way>, BTreeSet<String>) {
         low: at,
         close: at,
     };
-    let held = last.into_iter().flat_map(|last| &last.held);
-    let mut ways: ByName<Way> = held.map(|(name, of)| (name.clone(), still(of.price))).collect();
-    ways.extend(newest.into_iter().map(|(name, (_, at))| (name, still(at))));
+    let mut ways: ByName<Way> = newest.into_iter().map(|(name, (_, at))| (name, still(at))).collect();
     let mut priced = BTreeSet::new();
     for bar in of.prices.iter().filter(|bar| is_price(bar.close)) {
         let before = ways.get(&bar.ticker).map_or(bar.close, |way| way.close);
@@ -533,7 +535,8 @@ mod tests {
         for name in ["BBB", "CCC", "FUND"] {
             bars.push(bar(FIRST, name, [10.0; 3]));
         }
-        bars.retain(|bar| bar.ticker != "AAA");
+        // An old price is still there: the one of the last session counts.
+        assert!(bars.iter().any(|bar| bar.ticker == "AAA" && bar.close != 9.5));
         let second = traded(SECOND, Some(&first), &bars, &[("AAA", [f64::NAN; 3])])?;
         assert_eq!((second.held["AAA"], second.held["AAA"].price), (first.held["AAA"], 9.5));
         assert_eq!(second.look.unpriced, ["AAA"]);
