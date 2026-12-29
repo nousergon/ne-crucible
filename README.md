@@ -101,12 +101,12 @@ moments:                # when an order goes; the times are seconds since midnig
   {near_price_from: 50400, all_from: 54000, from_high: 0.03, above_support: 0.02, from_low: 0.03, near_price: 0.015}
 ```
 
-How the day ended is in `OUT_FILE`: the account, the costs, the open stops, the notes for the next session, each order,
-and what somebody must look at, which the log says too with `look at this day`. The next session takes that file as its
-`LAST_FILE`, and no other day does. Without one the book begins with cash alone. The stops go on over night, so the next
-open can already reach them. If a name that is held or wanted has no price on the day,
-nothing is bought or sold for the book, and only the stops protect what is held. A run that breaks off leaves no
-`OUT_FILE`, so the day can be run again, and one that is there is never replaced.
+How the day ended is in `OUT_FILE`: the account with the cost and the stop of each holding, the notes for the next session,
+each order, and what somebody must look at. The log says that too, with `look at this day`, just before the file is there.
+The next session takes that file as its `LAST_FILE`, and no other day does. Without one the book begins with cash alone.
+The stops go on over night, so the next open can already reach them. If a name that is held or wanted has no price on the
+day, nothing is bought or sold for the book, and the stops stay as they were. A day without an `OUT_FILE` can be run again,
+and one that is there is never replaced.
 
 ## Release
 

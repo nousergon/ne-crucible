@@ -15,6 +15,7 @@ use arrow::{
 };
 use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterProperties};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
@@ -128,7 +129,7 @@ pub fn write_features(path: &Path, features: &Features, companies: &BTreeMap<Str
 }
 
 /// Written beside the target first and linked in whole, so a failed write leaves nothing that blocks a retry, and a file
-/// already at the target is never replaced.
+/// already at the target is never replaced. Once it is there the call has done its work, whatever becomes of the partial one.
 pub fn save(path: &Path, content: &[u8]) -> Result<(), Fault> {
     let mut partial = path.as_os_str().to_owned();
     // Whatever an interrupted run left behind has another name.
@@ -141,7 +142,11 @@ pub fn save(path: &Path, content: &[u8]) -> Result<(), Fault> {
         .and_then(|()| std::fs::hard_link(&partial, path))
         .map_err(unwritten);
     match (written, std::fs::remove_file(&partial)) {
-        (Ok(()), removed) => removed.map_err(unwritten),
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(left)) => {
+            warn!(kind = ?left.kind(), "a partial file is left behind beside a new one");
+            Ok(())
+        }
         (Err(fault), Ok(())) => Err(fault),
         (Err(fault), Err(left)) => Err(Fault::Input(format!(
             "{fault}; and a partial file beside it is left behind: {:?}",

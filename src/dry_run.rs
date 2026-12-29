@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::{
     Fault,
     broker::{
-        Account, Broker as _, Ticket,
+        Account, Broker as _, Key, Kind, Ticket,
         journal::{self, Beginning, Journal},
         market::{Clock, Market, Path as Way},
         run::{self, run},
@@ -61,6 +61,8 @@ struct Held {
     cost: f64,
     /// The last price that it had. Later it may be in no list of prices any more.
     price: f64,
+    /// The price of the stop that is open for all these shares. It stays at the broker, so the next open can already reach it.
+    stop: Option<f64>,
 }
 
 /// A day that was traded.
@@ -70,8 +72,6 @@ struct Done {
     notes: Notes,
     cash: f64,
     held: ByName<Held>,
-    /// Those that are open at the end. They stay at the broker, so the next open can already reach them.
-    stops: Vec<Ticket>,
     rows: Vec<Row>,
     look: Look,
 }
@@ -201,9 +201,10 @@ pub fn dry_run(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
     let removed = fs::remove_dir_all(&journal);
     let done = done?;
     removed.map_err(unusable)?;
-    // The file has it all, so nothing is lost if the run dies here. Only the run whose day counts may call somebody.
-    model::save(files.out, &text(&done)?)?;
+    let written = text(&done)?;
+    // Before the file is there, because then no later run can say it any more. A run that breaks off here says it again.
     done.warn();
+    model::save(files.out, &written)?;
     let total = total(&done.rows);
     info!(
         day,
@@ -305,18 +306,62 @@ fn trade(
     let held = positions.iter().map(|(name, of)| (name.clone(), of.shares)).collect();
     let paid = positions.iter().map(|(name, of)| (name.clone(), of.cost)).collect();
     let mut market = Market::new(ACCOUNT, cash, held, ways, &clock)?.with_paid(paid);
-    let old = last.map_or(&[][..], |last| &last.stops);
-    for stop in old {
-        market.place(stop)?;
+    let old = last.map(|last| last.notes.day.to_string()).unwrap_or_default();
+    for (name, of) in last.into_iter().flat_map(|last| &last.held) {
+        let Some(at) = of.stop else { continue };
+        market.place(&Ticket {
+            key: Key {
+                day: old.clone(),
+                kind: Kind::Stop(1),
+                name: name.clone(),
+            },
+            shares: of.shares,
+            stop: Some(at),
+            sized: at,
+        })?;
     }
-    let mut trade = |market: &mut Market, orders| {
-        let end = run(market, &mut &clock, &mut journal, &set, orders);
-        end.map_err(|broken| broken.fault)
+    // Without orders for the book the stops of the session before stay as they are.
+    let unsent = if unpriced.is_empty() {
+        let end = run(&mut market, &mut &clock, &mut journal, &set, orders);
+        end.map_err(|broken| broken.fault)?.unsent
+    } else {
+        Vec::new()
     };
-    let unsent = trade(&mut market, orders)?.unsent;
-    // It ends with the last order. The stops stay at the broker, so what they sold until the close is seen only then.
+    // That ends with the last order. The stops can still sell until the close.
     market.rest()?;
-    let end = trade(&mut market, Vec::new())?;
+    let mut orders = Vec::new();
+    for of in market.orders()? {
+        orders.push((of.ours()?, of));
+    }
+
+    let mut held = ByName::new();
+    for (name, shares) in market.held()? {
+        let cost = price(market.paid(), &name);
+        let cost = cost.ok_or_else(|| Fault::Input("nobody knows what a holding cost".into()))?;
+        let price = price(&closes, &name).ok_or_else(|| Fault::Input("a holding never had a price".into()))?;
+        let stop = orders
+            .iter()
+            .find(|(_, of)| of.open && of.order.name == name && of.order.shares - of.filled == shares);
+        let stop = stop.and_then(|(_, of)| of.stop);
+        held.insert(
+            name,
+            Held {
+                shares,
+                cost,
+                price,
+                stop,
+            },
+        );
+    }
+    let without_stop = held
+        .iter()
+        .filter(|(_, of)| of.stop.is_none())
+        .map(|(name, _)| name.clone())
+        .collect();
+    // What the stops of the session before sold belongs to this day too.
+    let mut rows = summary::rows(&old, &orders, &ByName::new());
+    rows.retain(|row| row.filled > 0 || row.open);
+    rows.extend(summary::rows(&day, &orders, &journal.sized()?));
 
     // The model may know names that the store doesn't. That matters only for those that could be bought or are held.
     let ours = of.session.tickers.iter().zip(&of.session.eligible);
@@ -330,40 +375,13 @@ fn trade(
         unknown: unknown.cloned().collect(),
         unpriced,
         unsent,
-        lost: end.unknown,
-        without_stop: end.without_stop,
+        lost: orders
+            .iter()
+            .filter(|(_, of)| !of.confirmed)
+            .map(|(_, of)| of.key.clone())
+            .collect(),
+        without_stop,
     };
-    let mut held = ByName::new();
-    for (name, shares) in market.held()? {
-        let cost = price(market.paid(), &name);
-        let cost = cost.ok_or_else(|| Fault::Input("nobody knows what a holding cost".into()))?;
-        let price = price(&closes, &name).ok_or_else(|| Fault::Input("a holding never had a price".into()))?;
-        held.insert(name, Held { shares, cost, price });
-    }
-    let mut stops = Vec::new();
-    let mut orders = Vec::new();
-    for of in market.orders()? {
-        let key = of.ours()?;
-        if let (Some(key), Some(at), true) = (&key, of.stop, of.open) {
-            stops.push(Ticket {
-                key: key.clone(),
-                shares: of.order.shares - of.filled,
-                stop: Some(at),
-                sized: at,
-            });
-        }
-        orders.push((key, of));
-    }
-    // What the stops of an earlier day sold belongs to this one.
-    let days: BTreeSet<&String> = old.iter().map(|of| &of.key.day).collect();
-    let mut rows = end.rows;
-    for day in days {
-        rows.extend(
-            summary::rows(day, &orders, &ByName::new())
-                .into_iter()
-                .filter(|row| row.filled > 0),
-        );
-    }
     // If as many were sold as there were in the morning, those that are left were bought on this day.
     let sold = |name: &String| {
         let of = rows.iter().filter(|of| of.name == *name && of.side == Side::Sell);
@@ -378,7 +396,6 @@ fn trade(
         notes,
         cash: market.account()?.cash,
         held,
-        stops,
         rows,
         look,
     })
@@ -536,6 +553,7 @@ mod tests {
                 shares: 10,
                 cost: 10.0,
                 price: 10.0,
+                stop: None,
             },
         );
         few.notes.since.insert("AAA".into(), None);
@@ -571,22 +589,22 @@ mod tests {
     fn a_fall_over_night_or_on_a_day_without_a_close_passes_a_stop() -> Result<(), Fault> {
         let mut bars = bars();
         let first = traded(FIRST, None, &bars, &[])?;
-        assert_eq!(first.stops.iter().map(|of| of.stop).collect::<Vec<_>>(), [Some(9.0); 2]);
+        assert!(first.held.len() == 2 && first.held.values().all(|of| of.stop == Some(9.0)));
         for name in ["AAA", "BBB", "CCC", "FUND"] {
             bars.push(bar(FIRST, name, [10.0; 3]));
         }
         // It opens under the stop of the day before and stays there, while another name without a price blocks the book.
-        let went = [
-            ("AAA", [8.5; 3]),
-            ("CCC", [f64::NAN; 3]),
-            ("BBB", [10.0, 8.9, f64::NAN]),
-        ];
+        let went = [("AAA", [8.5; 3]), ("BBB", [9.5, 8.8, f64::NAN])];
         let second = traded(SECOND, Some(&first), &bars, &went)?;
-        assert!(second.held.is_empty() && second.stops.is_empty());
+        assert!(second.held.is_empty());
         assert_eq!(second.look.unpriced, ["BBB"]);
         let sold = |name: &str| second.rows.iter().find(|of| of.name == name && of.filled > 0).unwrap();
         assert_eq!((sold("AAA").filled, sold("AAA").average), (50, 8.5));
+        // A new stop from the 9.5 at which it opens would be at 8.55, which it never reaches.
         assert!(sold("BBB").average <= 9.0);
+
+        let still = traded(SECOND, Some(&first), &bars, &[("BBB", [10.0, 9.5, f64::NAN])])?;
+        assert_eq!((still.held["AAA"].stop, still.look.without_stop.len()), (Some(9.0), 0));
         Ok(())
     }
 
