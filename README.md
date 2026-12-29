@@ -22,10 +22,10 @@ many were not built. `features`, `members`, `session`, `chain` and `write-featur
 `account` needs `NE_CRUCIBLE_GATEWAY` (host and port of IB Gateway), `NE_CRUCIBLE_GATEWAY_CLIENT` (a number
 that no other program there has) and `NE_CRUCIBLE_ACCOUNT`.
 
-Every result line has `step`, `day` (the day folder's last component), `same` (boolean), `differences` (empty when
+Each built day's line has `step`, `day` (the day folder's last component), `same` (boolean), `differences` (empty when
 the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares_off`, `weight_off` and `fallback`.
 `features` adds `features` and `inputs`, `members` adds `members` and `recorded`, and `session` adds `names` and
-`stances`.
+`stances`. A day that was not built has `step`, `day`, `fault` and the message `not built`.
 
 | Step | What it builds and compares |
 | --- | --- |
@@ -37,6 +37,11 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 | `hard-risk` | The day's forced exits, lockouts and drawdown rung from the broker's facts and the session before, against the recorded decision |
 | `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads |
 | `account` | Reads the account at Interactive Brokers once and logs how much of it came. It never sends an order |
+
+`ne-crucible report FILE...` reads the JSON lines in file order. The last result for each day and step wins.
+It prints counts by step, then the differences or fault for each affected day, sorted by day and step.
+Older failures without a step appear under `unknown`. The report exits 0 if all days match and 1 if any
+differ, were not built, or the report cannot be made.
 
 `ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.
 

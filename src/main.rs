@@ -2,16 +2,17 @@
 //! universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
 //! line per day and exits with 0 if every day is the same, 1 if at least one day differs and every day was built,
 //! or 2 if at least one day was not built or the arguments are wrong. `ne-crucible account` reads the account at the
-//! broker once.
+//! broker once. `ne-crucible report FILE...` sums up the result lines as plain text.
 
 use std::{error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
 
 use ne_crucible::{
     PRODUCT,
     broker::ib::{Holding, Reader},
-    features, model,
+    day_name, features, model,
     portfolio::Day,
     rankings, recorded,
+    report::Report,
     risk::Risk,
     session,
 };
@@ -19,7 +20,7 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | account";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | account | report FILE...";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// Where the broker's gateway listens, the number of this program there, and the account. Operator configuration.
@@ -110,7 +111,7 @@ enum Extra {
 
 /// Writes the one result line of a step, so every step logs the same fields.
 fn result(step: &str, folder: &Path, same: bool, differences: &str, ms: u128, extra: Extra) {
-    let day = folder.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let day = day_name(folder);
     // tracing writes a u128 as a JSON string.
     let ms = u64::try_from(ms).unwrap_or(u64::MAX);
     macro_rules! emit {
@@ -383,11 +384,12 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
     let mut different = 0;
     let mut not_built = 0;
     for day in days {
-        match check(&Path::new(folder).join(day)) {
+        let folder = Path::new(folder).join(day);
+        match check(&folder) {
             Ok(true) => {}
             Ok(false) => different += 1,
             Err(fault) => {
-                error!(day, %fault, "not built");
+                error!(step = command.as_str(), day = day_name(&folder), %fault, "not built");
                 not_built += 1;
             }
         }
@@ -456,12 +458,37 @@ fn start(args: &[String]) -> ExitCode {
     }
 }
 
+/// Keep the report free of the JSON log lines a comparison writes.
+fn report_files(files: &[String]) -> io::Result<bool> {
+    let mut report = Report::default();
+    for file in files {
+        report.read(io::BufReader::new(std::fs::File::open(file)?))?;
+    }
+    report.write(io::stdout().lock())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // A server checks the release it installs with this.
     if args == ["--version"] {
         println!("{PRODUCT} {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    if let [command, files @ ..] = args.as_slice()
+        && command == "report"
+    {
+        if files.is_empty() {
+            eprintln!("{USAGE}");
+            return ExitCode::FAILURE;
+        }
+        return match report_files(files) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("report failed ({:?})", error.kind());
+                ExitCode::FAILURE
+            }
+        };
     }
     tracing::subscriber::with_default(json_log(io::stdout), || start(&args))
 }
@@ -508,10 +535,15 @@ mod tests {
         let args = [
             "compare".to_string(),
             folder.to_str().unwrap().to_string(),
-            "2026-01-02".to_string(),
+            "./2026-01-02".to_string(),
         ];
-        let outcome = run(&args);
+        let (reader, writer) = io::pipe().unwrap();
+        let outcome = tracing::subscriber::with_default(json_log(Arc::new(writer)), || run(&args));
         std::fs::remove_dir(&folder).unwrap();
+        let line = io::read_to_string(reader).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(result["step"], "compare");
+        assert_eq!(result["day"], "2026-01-02");
         assert_eq!(
             outcome.unwrap(),
             Outcome::NotBuilt {
