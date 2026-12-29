@@ -183,7 +183,8 @@ pub trait Broker {
     fn orders(&mut self) -> Result<Vec<Known>, Fault>;
     /// Returns once the broker has the order. After a fault nobody knows whether it has: ask for `orders`.
     fn place(&mut self, ticket: &Ticket) -> Result<(), Fault>;
-    /// Asks for the end of an order. `orders` says when it has ended, and it can still be filled until then.
+    /// Asks for the end of an order. Returns once `orders` shows it as `ending` or ended. It can still be filled until it
+    /// has ended.
     /// If it has ended already, nothing happens.
     fn cancel(&mut self, key: &Key) -> Result<(), Fault>;
 }

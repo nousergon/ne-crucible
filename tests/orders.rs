@@ -448,7 +448,7 @@ fn a_plan_without_sense_is_traded() {
 
 #[test]
 fn the_stops_at_the_broker_are_others() {
-    run(include_str!("orders/stops.json"), 14, |case| {
+    run(include_str!("orders/stops.json"), 15, |case| {
         let changes = stops(&read::<Holdings>(case)).unwrap();
         let place = changes
             .place

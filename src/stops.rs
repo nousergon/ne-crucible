@@ -17,6 +17,9 @@ pub struct Stop {
     /// The day it was placed.
     pub day: String,
     pub shares: u64,
+    /// Its end was asked for already. It protects nothing, and needn't be asked again.
+    #[serde(default)]
+    pub ending: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -63,7 +66,7 @@ pub fn stops(of: &Holdings) -> Result<Changes, Fault> {
         ));
     }
     let mut open: BTreeMap<&String, Vec<&Stop>> = BTreeMap::new();
-    for stop in &of.stops {
+    for stop in of.stops.iter().filter(|stop| !stop.ending) {
         open.entry(&stop.name).or_default().push(stop);
     }
     let names: BTreeSet<&String> = of.held.keys().chain(open.keys().copied()).collect();
