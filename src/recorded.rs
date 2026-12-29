@@ -18,6 +18,7 @@ use crate::{
     Fault, company,
     features::{Bar, Company, Features, Funds},
     lineup::{Known, Lineup, lineup},
+    orders::shares,
     portfolio::{Book, Stock},
     settings::{self, Recipe, Settings},
 };
@@ -319,7 +320,7 @@ fn ranks(record: &Record) -> BTreeMap<&str, usize> {
 
 /// Whole shares to buy or sell (T18, T36). A change of a name that stays, smaller than the band, isn't sent (E25).
 fn trade(weight: f64, held: i64, price: f64, record: &Record) -> i64 {
-    let wanted = (weight * record.notional / price + 1e-6).floor() as i64;
+    let wanted = shares(weight * record.notional, price) as i64;
     let band = record.settings.rebalance_band_pct.unwrap_or(0.0) * record.notional;
     let small = held > 0 && wanted > 0 && (wanted - held).abs() as f64 * price < band;
     if small { 0 } else { wanted - held }

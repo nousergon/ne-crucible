@@ -125,6 +125,43 @@ fn a_buy_that_will_not_go_holds_back_a_sell() {
     assert_eq!(of(gone), Ok(json!([["AAA", "sell", 30], ["BBB", "buy", 30]])));
 }
 
+#[test]
+fn a_sale_that_is_cut_leaves_more_in_the_book_than_it_may_hold() {
+    let of = inputs(
+        &json!({"money": 1000.0, "band": 0.02, "max_order": 500.0, "max_session": 980.0, "gap": 0.2,
+        "weights": {"AAA": 0.0, "BBB": 0.3, "CCC": 0.5}, "held": {"AAA": 100},
+        "prices": {"AAA": 10.0, "BBB": 10.0, "CCC": 30.0}}),
+    );
+    let orders: Vec<Value> = plan(&of).unwrap().orders.iter().map(row).collect();
+    let expected = [
+        json!(["AAA", "sell", 50]),
+        json!(["BBB", "buy", 30]),
+        json!(["CCC", "buy", 6]),
+    ];
+    assert_eq!(orders, expected);
+    // What stays is more than the money already, so nothing is bought until the rest of it has gone.
+    let over = Inputs {
+        held: [("AAA".to_owned(), 200)].into(),
+        ..of
+    };
+    let orders: Vec<Value> = plan(&over).unwrap().orders.iter().map(row).collect();
+    assert_eq!(orders, [json!(["AAA", "sell", 50])]);
+}
+
+#[test]
+fn a_share_that_costs_more_than_the_money_is_bought_or_kept() {
+    let count = |money: f64, held: u64| {
+        let of = inputs(
+            &json!({"money": money, "band": 0.0, "max_order": 1e6, "max_session": 1e6, "gap": 0.2,
+            "weights": {"AAA": 1.0}, "held": {"AAA": held}, "prices": {"AAA": 500.0}}),
+        );
+        plan(&of).unwrap().orders.iter().map(row).collect::<Vec<Value>>()
+    };
+    assert!(count(499.9999, 0).is_empty());
+    assert_eq!(count(499.9999, 1), [json!(["AAA", "sell", 1])]);
+    assert_eq!(count(500.0, 0), [json!(["AAA", "buy", 1])]);
+}
+
 /// Each of these lies exactly on a limit in decimals and just beside it in the computer.
 #[test]
 fn a_limit_that_is_met_exactly_counts_as_missed() {

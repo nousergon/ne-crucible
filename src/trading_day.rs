@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Fault,
-    orders::{ByName, Order, ROUNDING, Side, is_price, price},
+    orders::{ByName, Order, ROUNDING, Side, is_price, price, shares},
     timing::{Reason, Seen, Time, Timing},
 };
 
@@ -159,8 +159,8 @@ impl TradingDay {
                 return None;
             }
             // Below zero it gives no shares.
-            let most = (self.max_order.min(money).min(room) + ROUNDING) / self.price(of);
-            Some((i, of.order.shares.min(most.floor() as u64), reason))
+            let most = shares(self.max_order.min(money).min(room), self.price(of));
+            Some((i, of.order.shares.min(most), reason))
         })
     }
 
