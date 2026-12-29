@@ -18,7 +18,7 @@ use crate::{
     Fault, company,
     features::{Bar, Company, Features, Funds},
     lineup::{Known, Lineup, lineup},
-    portfolio::Stock,
+    portfolio::{Book, Stock},
     settings::{self, Recipe, Settings},
 };
 
@@ -52,7 +52,7 @@ struct HardRisk {
 }
 
 #[derive(Deserialize)]
-struct Book {
+struct RecordedBook {
     portfolio_notional_usd: f64,
     rows: Vec<Row>,
     optimizer: Optimizer,
@@ -66,6 +66,26 @@ struct Optimizer {
 #[derive(Deserialize)]
 struct Solved {
     churn_controls: Churn,
+    /// The oldest days have neither of these.
+    #[serde(default)]
+    aim_adjustment: Option<Adjusted>,
+    #[serde(default)]
+    rebalance_band: Option<Band>,
+}
+
+#[derive(Deserialize)]
+struct Adjusted {
+    entries_deferred: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Band {
+    held: Vec<Kept>,
+}
+
+#[derive(Deserialize)]
+struct Kept {
+    ticker: String,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +125,8 @@ pub struct Record {
     pub notional: f64,
     pub buying: f64,
     pub rows: Vec<Row>,
+    /// Names with a step that was too small for a trade, if the day says.
+    left_out: Option<BTreeSet<String>>,
 }
 
 fn json<T: DeserializeOwned>(file: &Path) -> Result<T, Fault> {
@@ -207,13 +229,26 @@ fn assemble(
     volumes: &BTreeMap<String, f64>,
 ) -> Result<Record, Fault> {
     let risk: HardRisk = json(&folder.join("input_hard_risk.json"))?;
-    let book: Book = json(&folder.join("result_order_book.json"))?;
+    let book: RecordedBook = json(&folder.join("result_order_book.json"))?;
     let settings = settings::settings(&fs::read_to_string(folder.join("input_s_params.yaml"))?)?;
     let recipe = settings::recipe(&fs::read_to_string(folder.join("input_s_arm.yaml"))?)?;
     let cash = book.rows.iter().find(|row| row.action == CASH).map(|row| &row.ticker);
     let cash = cash.ok_or_else(|| Fault::Input("the recorded book has no cash".into()))?;
     let held = book.rows.iter().map(|row| (row.ticker.clone(), row.previous_weight));
-    let churn = &book.optimizer.solved.churn_controls;
+    let solved = book.optimizer.solved;
+    let left_out = match (solved.aim_adjustment, solved.rebalance_band) {
+        (Some(adjusted), Some(band)) => {
+            let kept = band.held.into_iter().map(|of| of.ticker);
+            Some(kept.chain(adjusted.entries_deferred).collect())
+        }
+        (None, None) => None,
+        _ => {
+            return Err(Fault::Input(
+                "the recorded book says only a part of what it left out".into(),
+            ));
+        }
+    };
+    let churn = &solved.churn_controls;
     let mut ages: BTreeMap<String, u32> = churn
         .protected
         .iter()
@@ -248,6 +283,7 @@ fn assemble(
         notional: book.portfolio_notional_usd,
         buying: risk.buy_multiplier,
         rows: book.rows,
+        left_out,
     })
 }
 
@@ -289,13 +325,13 @@ fn trade(weight: f64, held: i64, price: f64, record: &Record) -> i64 {
     if small { 0 } else { wanted - held }
 }
 
-/// Compares the weights built for a recorded day, in the order of `record.names`, with its recorded book.
-pub fn compare(record: &Record, built: &[f64]) -> Comparison {
+/// Compares the book built for a recorded day, in the order of `record.names`, with its recorded one.
+pub fn compare(record: &Record, built: &Book) -> Comparison {
     let weights: BTreeMap<&str, f64> = record
         .names
         .iter()
         .map(String::as_str)
-        .zip(built.iter().copied())
+        .zip(built.weights.iter().copied())
         .collect();
     let ranks = ranks(record);
     let sentinels = &record.names[record.names.len() - 2..];
@@ -311,6 +347,13 @@ pub fn compare(record: &Record, built: &[f64]) -> Comparison {
             record.names.len(),
             record.rows.len()
         ));
+    }
+    if let Some(theirs) = &record.left_out {
+        let steps = record.names.iter().zip(&built.left_out);
+        let ours: BTreeSet<&String> = steps.filter(|(_, step)| **step != 0.0).map(|(name, _)| name).collect();
+        for name in ours.symmetric_difference(&theirs.iter().collect()) {
+            comparison.differences.push(format!("{name} left out only by one"));
+        }
     }
     for row in &record.rows {
         let name = row.ticker.as_str();
