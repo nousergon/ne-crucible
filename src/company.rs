@@ -98,15 +98,13 @@ const EQUITY: &[&str] = &[
 
 const CURRENT_ASSETS: &[&str] = &["AssetsCurrent"];
 const CURRENT_LIABILITIES: &[&str] = &["LiabilitiesCurrent"];
-const SHARES: &[&str] = &[
-    "dei:EntityCommonStockSharesOutstanding",
-    "CommonStockSharesOutstanding",
-    "WeightedAverageNumberOfDilutedSharesOutstanding",
-];
+const SHARES: &[&str] = &["dei:EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding"];
+/// A company with several classes of shares names no count of them all.
+const AVERAGE_SHARES: &[&str] = &["WeightedAverageNumberOfDilutedSharesOutstanding"];
 /// Every balance sheet has it.
 const ASSETS: &[&str] = &["Assets"];
 
-const READ: [&[&str]; 12] = [
+const READ: [&[&str]; 13] = [
     INCOME,
     REVENUE,
     GROSS_PROFIT,
@@ -118,6 +116,7 @@ const READ: [&[&str]; 12] = [
     CURRENT_ASSETS,
     CURRENT_LIABILITIES,
     SHARES,
+    AVERAGE_SHARES,
     ASSETS,
 ];
 
@@ -132,8 +131,9 @@ pub fn reads(concept: &str) -> bool {
 
 /// A company that reports no more isn't kept at its last numbers for longer than this.
 const OLDEST: i64 = 400;
-/// The days of a year. Many companies count in weeks, and then it has 52 or 53 of them.
-const YEAR: std::ops::RangeInclusive<i64> = 364..=371;
+/// How many days a year has. Many companies count in weeks, and then it is 52 or 53 of them.
+const YEAR: [i64; 4] = [364, 365, 366, 371];
+const LONGEST: i64 = 371;
 /// So many days away from the same day of another year does a year of weeks end.
 const WEEK: f64 = 7.0;
 /// No growth above this is believed.
@@ -200,7 +200,7 @@ impl Known<'_> {
         // The longest comes first.
         let mut new = spans
             .iter()
-            .filter(|((from, to), _)| *to == until && length(*from, until) <= *YEAR.end());
+            .filter(|((from, to), _)| *to == until && length(*from, until) <= LONGEST);
         let ((start, _), (new, _)) = new.next()?;
         if is_year(*start, until) {
             return Some(*new);
@@ -217,28 +217,34 @@ impl Known<'_> {
     fn growth(&self, names: &[&str], unit: &str, years: i32, splits: &[Split]) -> Option<f64> {
         let spans = self.spans(names, unit).into_iter();
         let whole = spans.filter(|((from, to), _)| is_year(*from, *to));
-        let of_today = |(value, filed)| Some(value / shares_since(splits, filed, self.on)?);
-        let whole = whole.map(|((_, end), said)| Some((end, of_today(said)?)));
-        let whole: BTreeMap<Date, f64> = whole.collect::<Option<_>>()?;
-        let (last, now) = whole.last_key_value()?;
-        if self.day?.days_since(*last) > *YEAR.end() {
+        let whole: BTreeMap<Date, Said> = whole.map(|((_, end), said)| (end, said)).collect();
+        let (last, now) = whole.last_key_value().map(|(end, said)| (*end, *said))?;
+        if self.day?.days_since(last) > LONGEST {
             return None;
         }
         let away = |end: Date| (last.days_since(end) as f64 - 365.25 * f64::from(years)).abs();
-        let (_, before) = whole.iter().find(|(end, _)| away(**end) <= WEEK)?;
+        let (_, before) = whole.into_iter().find(|(end, _)| away(*end) <= WEEK)?;
+        // A report has all its numbers in the shares of the day it was filed.
+        let of_today = |(value, filed): Said| Some(value / split(splits, filed, self.on)?);
+        let (now, before) = (of_today(now)?, of_today(before)?);
         let grown = (now / before).powf(1.0 / f64::from(years)) - 1.0;
-        (*before > 0.0 && *now > 0.0).then_some(grown.min(MOST_GROWTH))
+        (before > 0.0 && now > 0.0).then_some(grown.min(MOST_GROWTH))
     }
 
-    /// What all shares cost. The first page of a filing has the newest count of them.
+    /// What all shares cost on the day that is asked for, so with the newest count of them. That is on the first page of a
+    /// filing and newer than its balance sheet. Without a count the average of the newest quarter stands for it.
     fn worth(&self) -> Option<f64> {
-        let newest = |i: usize| {
-            let series = self.series(&SHARES[i..=i], "shares");
-            let ((_, end), said) = series.into_iter().max_by_key(|((start, end), _)| (*end, *start))?;
-            (said.0 > 0.0 && end >= self.day?).then_some(said)
+        let newest = |names: &[&str], average: bool| {
+            let counts = self.series(names, "shares").into_iter();
+            let counts = counts.filter(|((start, _), _)| start.is_some() == average);
+            let ((_, end), (count, filed)) = counts.max_by_key(|((start, end), _)| (*end, *start))?;
+            (count > 0.0 && end >= self.day?).then_some((count, end, filed))
         };
-        let (count, filed) = (0..SHARES.len()).find_map(newest)?;
-        Some(self.close? * count * shares_since(self.splits, filed, self.on)?)
+        let mut counted = SHARES.chunks(1).filter_map(|name| newest(name, false));
+        let (count, end, filed) = counted.next().or_else(|| newest(AVERAGE_SHARES, true))?;
+        // Of a split between the two days nobody says whether it is in the count.
+        let sure = !self.splits.iter().any(|of| of.day > end && of.day <= filed);
+        Some(self.close? * count * split(self.splits, filed, self.on).filter(|_| sure)?)
     }
 
     fn gross_profit(&self) -> Option<f64> {
@@ -256,7 +262,7 @@ fn is_year(start: Date, end: Date) -> bool {
 }
 
 /// How many of today's shares one from that day is. `None` if a split says something that can't be.
-fn shares_since(splits: &[Split], day: Date, on: Date) -> Option<f64> {
+fn split(splits: &[Split], day: Date, on: Date) -> Option<f64> {
     let since = splits.iter().filter(|split| split.day > day && split.day <= on);
     since
         .map(|split| Some(split.shares).filter(|shares| shares.is_finite() && *shares > 0.0))
@@ -471,6 +477,8 @@ mod tests {
         }
         // One of the three doesn't fit, some by a single day.
         for (which, start, end) in [
+            // Three days too many: 368 aren't a year.
+            (1, "2025-01-01", "2025-09-27"),
             (0, "2026-01-02", "2026-09-30"),
             (0, "2025-12-31", "2026-09-30"),
             (1, "2025-01-02", "2025-09-30"),
@@ -534,11 +542,24 @@ mod tests {
         let with = |splits: &[Split], name| figures(&facts, date(ON), 10.0, splits)[name];
         // After the count was filed, before it, and only after today.
         assert_eq!(with(&[split("2026-12-01")], PRICE_TO_BOOK), 3.0);
-        assert_eq!(with(&[split("2026-10-01")], PRICE_TO_BOOK), 2.0);
+        assert_eq!(with(&[split("2026-09-30")], PRICE_TO_BOOK), 2.0);
+        // Between the day of the count and that of its filing nobody knows.
+        assert!(with(&[split("2026-10-01")], PRICE_TO_BOOK).is_nan());
         assert_eq!(with(&[split("2026-12-28")], PRICE_TO_BOOK), 2.0);
         // The older year is from before the split, the newer one from after it: it earns four times as much.
         let grown = with(&[split("2024-06-01")], EARNINGS_GROWTH);
         assert!((grown - (4.0_f64.powf(1.0 / 3.0) - 1.0)).abs() < 1e-12, "{grown}");
+        // One that can't be, from before both years.
+        let bad = Split {
+            shares: 0.0,
+            ..split("2021-06-01")
+        };
+        let mut facts = whole();
+        facts.push(Fact {
+            unit: "USD/shares".into(),
+            ..over("EarningsPerShareDiluted", "2020-01-01", "2020-12-31", 1.0)
+        });
+        assert!(figures(&facts, date(ON), 10.0, &[bad])[EARNINGS_GROWTH] > 0.0);
     }
 
     #[test]
@@ -554,6 +575,31 @@ mod tests {
         assert!(figure(&of("Revenues", 0.0), GROSS_MARGIN).is_nan());
         assert!(figure(&of("NetIncomeLoss", 0.0), PRICE_TO_EARNINGS).is_nan());
         assert!(figure(&of("StockholdersEquity", 0.0), PRICE_TO_BOOK).is_nan());
+    }
+
+    #[test]
+    fn a_company_whose_shares_are_counted_on_an_old_day_or_in_a_wrong_way() {
+        let count = |concept: &str, start: Option<&str>, end: &str, value| Fact {
+            unit: "shares".into(),
+            start: start.map(date),
+            end: date(end),
+            filed: date("2026-11-15"),
+            ..at(concept, value)
+        };
+        let average = "WeightedAverageNumberOfDilutedSharesOutstanding";
+        let mut facts = without(SHARES[0]);
+        // Of the balance sheet before: too old.
+        facts.push(count(SHARES[1], None, "2026-06-30", 999.0));
+        assert!(figure(&facts, PRICE_TO_BOOK).is_nan());
+        // Two averages until the same day: that of the quarter is newer.
+        facts.push(count(average, Some("2026-01-01"), "2026-09-30", 140.0));
+        facts.push(count(average, Some("2026-07-01"), "2026-09-30", 125.0));
+        assert_eq!(figure(&facts, PRICE_TO_BOOK), 2.5);
+        // Then a count, then a newer one on the first page.
+        facts.push(count(SHARES[1], None, "2026-09-30", 75.0));
+        assert_eq!(figure(&facts, PRICE_TO_BOOK), 1.5);
+        facts.push(count(SHARES[0], None, "2026-11-10", 50.0));
+        assert_eq!(figure(&facts, PRICE_TO_BOOK), 1.0);
     }
 
     #[test]
