@@ -7,6 +7,7 @@ use std::{collections::BTreeSet, env, fs, io, os::unix::fs::DirBuilderExt as _, 
 
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
+use twox_hash::XxHash64;
 use uuid::Uuid;
 
 use crate::{
@@ -228,19 +229,42 @@ pub fn dry_run(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
     Ok(())
 }
 
+/// The file of a day. `check` is a sum over the rest, so nothing in it can change or go missing unseen.
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+struct Sealed {
+    check: u64,
+    done: Done,
+}
+
+fn check(done: &Done) -> Result<u64, Fault> {
+    Ok(XxHash64::oneshot(0, &serde_json::to_vec(done)?))
+}
+
 /// As `read` takes it. A number that isn't one would be written as nothing.
 fn text(done: &Done) -> Result<Vec<u8>, Fault> {
-    let text = serde_json::to_vec(done)?;
-    let same = journal::whole(&text).as_ref() == Some(done);
+    let sealed = Sealed {
+        check: check(done)?,
+        done: done.clone(),
+    };
+    let text = serde_json::to_vec(&sealed)?;
+    let same = journal::whole(&text).as_ref() == Some(&sealed);
     same.then_some(text)
         .ok_or_else(|| Fault::Input("how the day ended can't be written down".into()))
 }
 
 /// How `day` ended.
 fn read(path: &Path, day: Date) -> Result<Done, Fault> {
-    let done = journal::text(path).and_then(|text| journal::whole(&text));
-    done.filter(|of: &Done| of.notes.day == day)
-        .ok_or_else(|| Fault::Input(format!("the last file doesn't say how {day} ended")))
+    let sealed: Option<Sealed> = journal::text(path).and_then(|text| journal::whole(&text));
+    let other = || {
+        Fault::Input(format!(
+            "the last file doesn't say how {day} ended, or somebody changed it"
+        ))
+    };
+    let Sealed { check: sum, done } = sealed.ok_or_else(other)?;
+    if done.notes.day != day || check(&done)? != sum {
+        return Err(other());
+    }
+    Ok(done)
 }
 
 fn trade(
@@ -251,8 +275,7 @@ fn trade(
     journal: &Path,
     run_id: String,
 ) -> Result<Done, Fault> {
-    let (ways, priced) = ways(of, last);
-    let closes: ByName<f64> = ways.iter().map(|(name, way)| (name.clone(), way.close)).collect();
+    let Prices { ways, closes, priced } = prices(of, last);
     let before = last.into_iter().flat_map(|last| &last.held);
     let shares = before.clone().map(|(name, of)| (name.clone(), of.shares)).collect();
     let paid = before.clone().map(|(name, of)| (name.clone(), of.cost)).collect();
@@ -418,9 +441,16 @@ fn trade(
     })
 }
 
-/// How the price of each name went, and which have one on the day. The others keep their last one, because a holding must
-/// be worth something.
-fn ways(of: &Known, last: Option<&Done>) -> (ByName<Way>, BTreeSet<String>) {
+struct Prices {
+    /// How the price of each name went. One without any on the day keeps its last one.
+    ways: ByName<Way>,
+    /// The last close of each, because a holding must be worth something.
+    closes: ByName<f64>,
+    /// Those with a close on the day itself.
+    priced: BTreeSet<String>,
+}
+
+fn prices(of: &Known, last: Option<&Done>) -> Prices {
     // What a holding was worth at the end of the last session is newer than a price of an earlier day.
     let since = last.map(|last| last.notes.day.to_string()).unwrap_or_default();
     let held = last.into_iter().flat_map(|last| &last.held);
@@ -431,37 +461,41 @@ fn ways(of: &Known, last: Option<&Done>) -> (ByName<Way>, BTreeSet<String>) {
             *newest = (&bar.day, bar.close);
         }
     }
+    let mut closes: ByName<f64> = newest.into_iter().map(|(name, (_, at))| (name, at)).collect();
     let still = |at: f64| Way {
         first: at,
         high: at,
         low: at,
         close: at,
     };
-    let mut ways: ByName<Way> = newest.into_iter().map(|(name, (_, at))| (name, still(at))).collect();
+    let mut ways: ByName<Way> = closes.iter().map(|(name, at)| (name.clone(), still(*at))).collect();
     let mut priced = BTreeSet::new();
     for bar in of.prices {
         let valid = |price: f64| Some(price).filter(|price| is_price(*price));
-        let before = ways.get(&bar.ticker).map(|way| way.close);
-        // A low can reach a stop also on a day without a close. Then a holding is still worth what it was.
-        let Some(close) = valid(bar.close).or(before) else {
+        let (low, high, close) = (valid(bar.low), valid(bar.high), valid(bar.close));
+        let Some(before) = closes.get(&bar.ticker).copied().or(close) else {
             continue;
         };
-        let before = before.unwrap_or(close);
-        // Some vendors' close is a bit outside of the day. Without a high or a low the price went straight to the close.
-        let low = valid(bar.low).unwrap_or(before).min(close);
-        let high = valid(bar.high).unwrap_or(before).max(close);
+        // If the vendor lacks one of the three, it was where the price came from, as far as the others allow that.
+        let floor = low.unwrap_or(before.min(high.unwrap_or(before)));
+        let top = high.unwrap_or(before.max(floor));
+        // Some vendors' close is a bit outside of the day.
+        let low = floor.min(top).min(close.unwrap_or(top));
+        let high = floor.max(top).max(close.unwrap_or(floor));
+        let first = before.clamp(low, high);
         let way = Way {
-            first: before.clamp(low, high),
+            first,
             high,
             low,
-            close,
+            close: close.unwrap_or(first),
         };
         ways.insert(bar.ticker.clone(), way);
-        if is_price(bar.close) {
+        if let Some(close) = close {
+            closes.insert(bar.ticker.clone(), close);
             priced.insert(bar.ticker.clone());
         }
     }
-    (ways, priced)
+    Prices { ways, closes, priced }
 }
 
 #[cfg(test)]
@@ -589,7 +623,10 @@ mod tests {
         assert_eq!(read(&file, Date::parse(FIRST)?)?, first);
         assert!(read(&file, Date::parse(SECOND)?).is_err());
         let whole = String::from_utf8_lossy(&whole);
-        for other in [whole.replace("\"cash\"", "\"cash \""), whole[1..].into(), String::new()] {
+        let cash = whole.replace("\"cash\":1", "\"cash\":2");
+        let bare = whole.replace("\"price\":9.0}}", "\"price\":8.0}}");
+        assert!(cash != whole && bare != whole);
+        for other in [cash, bare, whole[1..].into(), String::new()] {
             fs::write(&file, other)?;
             assert!(read(&file, Date::parse(FIRST)?).is_err());
         }
@@ -620,6 +657,13 @@ mod tests {
         assert_eq!((sold("AAA").filled, sold("AAA").average), (50, 8.5));
         // A new stop from the 9.5 at which it opens would be at 8.55, which it never reaches.
         assert!(sold("BBB").average <= 9.0);
+        // Nobody could sell for more than the day's highest price.
+        let low = traded(SECOND, Some(&first), &bars, &[("BBB", [8.5, 8.0, f64::NAN])])?;
+        let sold = low.rows.iter().find(|of| of.name == "BBB" && of.filled > 0).unwrap();
+        assert_eq!((sold.average, low.held.contains_key("BBB")), (8.5, false));
+        // A holding is still worth what it was.
+        let still = traded(SECOND, Some(&first), &bars, &[("BBB", [9.8, 9.5, f64::NAN])])?;
+        assert_eq!(still.held["BBB"].price, 10.0);
 
         // With all prices there the day begins without what was sold at the open, and buys a whole new holding.
         let anew = traded(SECOND, Some(&first), &bars, &[("AAA", [8.9; 3])])?;
