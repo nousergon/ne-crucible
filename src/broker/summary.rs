@@ -5,7 +5,7 @@ use serde::Serialize;
 use super::Known;
 use crate::{
     Fault,
-    orders::{ByName, Side, price},
+    orders::{ByName, Side, is_price, price},
 };
 
 /// One of our orders of the day, as the broker and the prices at which it was sized tell it.
@@ -43,8 +43,8 @@ pub fn rows(day: &str, known: &[Known], sized: &ByName<f64>) -> Result<Vec<Row>,
         let Some(key) = of.ours()?.filter(|key| key.day == day) else {
             continue;
         };
-        if of.filled > 0 && !(of.average.is_finite() && of.average > 0.0) {
-            return Err(Fault::Input(format!("{} has no usable average price", of.key)));
+        if of.filled > 0 && !is_price(of.average) {
+            return Err(Fault::Input("a filled order has no usable average price".into()));
         }
         let cost = if of.stop.is_some() || of.filled == 0 {
             None

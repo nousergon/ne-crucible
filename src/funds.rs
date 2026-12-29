@@ -45,7 +45,7 @@ fn is_quarter_end(text: &str) -> bool {
 fn quarter_end(text: &str) -> Result<Date, Fault> {
     let date = Date::parse(text)?;
     if !is_quarter_end(text) {
-        return Err(Fault::Input(format!("{text} is not the last day of a quarter")));
+        return Err(Fault::Input("this is not the last day of a quarter".into()));
     }
     Ok(date)
 }

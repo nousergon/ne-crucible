@@ -3,10 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Account, Broker, Key, Kind, Known, Ticket};
+use super::{Account, Broker, Key, Known, Ticket};
 use crate::{
     Fault,
-    orders::{ByName, Order, Side},
+    orders::{ByName, Order, Side, is_price},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -39,7 +39,9 @@ impl Pretend {
 
     /// A new price. Stops that it reaches are filled at it, as at a real broker, where a stop promises no price.
     pub fn price(&mut self, name: &str, at: f64) -> Result<(), Fault> {
-        usable(name, at)?;
+        if !is_price(at) {
+            return Err(Fault::Input("nothing can cost this".into()));
+        }
         self.prices.insert(name.to_owned(), at);
         for i in 0..self.orders.len() {
             let of = &self.orders[i];
@@ -71,7 +73,7 @@ impl Pretend {
 
     fn filled(&mut self, i: usize, shares: u64, at: f64) -> Result<(), Fault> {
         let of = &mut self.orders[i];
-        let wrong = |what: &str| Fault::Input(format!("{}: {what}", of.key));
+        let wrong = |what: &str| Fault::Input(what.into());
         if shares > of.order.shares - of.filled {
             return Err(wrong("more is filled than ordered"));
         }
@@ -111,13 +113,6 @@ impl Pretend {
     }
 }
 
-fn usable(name: &str, at: f64) -> Result<(), Fault> {
-    if at.is_finite() && at > 0.0 {
-        return Ok(());
-    }
-    Err(Fault::Input(format!("{name} can't cost {at}")))
-}
-
 impl Broker for Pretend {
     fn account(&mut self) -> Result<Account, Fault> {
         self.up()?;
@@ -153,22 +148,17 @@ impl Broker for Pretend {
         let key = ticket.key.text();
         // A real broker would take it. Here it shows the mistake.
         if self.came.contains(&key) {
-            return Err(Fault::Input(format!("{key} went twice")));
+            return Err(Fault::Input("an order went twice".into()));
         }
-        if matches!(ticket.key.kind, Kind::Stop(_)) != ticket.stop.is_some() || ticket.shares == 0 {
-            return Err(Fault::Input(format!("{key} is no order")));
-        }
+        ticket.check()?;
         let name = ticket.key.name.clone();
-        if let Some(stop) = ticket.stop {
-            usable(&name, stop)?;
-        }
         let refused = self.refused.contains(&name);
         self.came.insert(key.clone());
         self.orders.push(Known {
             key: key.clone(),
             order: Order {
                 name: name.clone(),
-                side: ticket.side(),
+                side: ticket.key.kind.side(),
                 shares: ticket.shares,
             },
             stop: ticket.stop,
@@ -199,7 +189,7 @@ impl Broker for Pretend {
         self.up()?;
         let key = key.text();
         let known = self.orders.iter_mut().find(|known| known.key == key);
-        known.ok_or_else(|| Fault::Input(format!("{key} is unknown")))?.open = false;
+        known.ok_or_else(|| Fault::Input("the order is unknown".into()))?.open = false;
         Ok(())
     }
 }
@@ -207,6 +197,7 @@ impl Broker for Pretend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::Kind;
 
     fn ticket(name: &str, kind: Kind, shares: u64, stop: Option<f64>) -> Ticket {
         Ticket {
@@ -302,6 +293,27 @@ mod tests {
         broker.place(&ticket("OLD", Kind::Stop(1), 10, Some(45.0)))?;
         assert_eq!(broker.held()?, [].into());
         assert_eq!(broker.account()?.cash, 440.0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_order_that_is_not_whole_is_not_taken_and_not_repeated_in_the_error() -> Result<(), Fault> {
+        let mut broker = Pretend::new("PAPER", 1000.0, ByName::new());
+        broker.price("AAA", 10.0)?;
+        let whole = ticket("AAA", Kind::Buy, 5, None);
+        whole.check()?;
+        for bad in [
+            ticket("", Kind::Buy, 5, None),
+            ticket("AAA", Kind::Buy, 0, None),
+            ticket("AAA", Kind::Buy, 5, Some(9.0)),
+            ticket("AAA", Kind::Stop(1), 5, None),
+            ticket("AAA", Kind::Stop(1), 5, Some(f64::NAN)),
+            ticket("AAA", Kind::Stop(1), 5, Some(0.0)),
+        ] {
+            let fault = broker.place(&bad).unwrap_err().to_string();
+            assert!(!fault.contains("AAA"), "{fault}");
+        }
+        assert!(broker.orders()?.is_empty());
         Ok(())
     }
 }
