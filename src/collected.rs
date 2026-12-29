@@ -1,14 +1,19 @@
-//! Reads the price panel of a finished day from a local copy of ne-data's store.
+//! Reads a finished day's price panel and index members from a local copy of ne-data's store.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs, io,
     path::{Component, Path, PathBuf},
 };
 
 use serde::Deserialize;
 
-use crate::{Fault, calendar::Date, features::Bar, recorded};
+use crate::{
+    Fault,
+    calendar::Date,
+    features::{Bar, Company},
+    recorded,
+};
 
 const PUBLICATIONS: &str = "panel/published";
 
@@ -159,6 +164,96 @@ pub fn bars(published: &Published) -> Result<Vec<Bar>, Fault> {
     Ok(bars)
 }
 
+/// A symbol's membership in one index as published by ne-data.
+#[derive(Debug)]
+pub struct Member {
+    pub symbol: String,
+    pub index: String,
+    pub sector: Option<String>,
+    pub cusips: Vec<String>,
+}
+
+// Struct variants accept JSON objects, not positional arrays.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MemberFile {
+    Object { members: Vec<MemberRow> },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MemberRow {
+    Object {
+        symbol: String,
+        index: String,
+        sector: Option<String>,
+        ids: Vec<String>,
+    },
+}
+
+/// Reads the published index list in symbol and index order.
+pub fn members(published: &Published) -> Result<Vec<Member>, Fault> {
+    let path = published
+        .members
+        .as_ref()
+        .ok_or_else(|| Fault::Input("collected members: no published index list".into()))?;
+    let bytes = fs::read(path).map_err(io_fault("collected members read"))?;
+    let MemberFile::Object { members: rows } = serde_json::from_slice(&bytes)
+        .map_err(|_| Fault::Input("collected members decode: serde_json::Error".into()))?;
+    if rows.is_empty() {
+        return Err(Fault::Input("collected members: empty index list".into()));
+    }
+    let mut members = Vec::with_capacity(rows.len());
+    for MemberRow::Object {
+        symbol,
+        index,
+        sector,
+        ids,
+    } in rows
+    {
+        if symbol.trim().is_empty() || index.trim().is_empty() {
+            return Err(Fault::Input("collected members: invalid row identity".into()));
+        }
+        members.push(Member {
+            symbol,
+            index,
+            sector,
+            cusips: ids
+                .iter()
+                .filter_map(|id| id.strip_prefix("CUSIP ").map(str::to_owned))
+                .collect(),
+        });
+    }
+    members.sort_unstable_by(|a, b| (&a.symbol, &a.index).cmp(&(&b.symbol, &b.index)));
+    if members
+        .windows(2)
+        .any(|pair| pair[0].symbol == pair[1].symbol && pair[0].index == pair[1].index)
+    {
+        return Err(Fault::Input("collected members: repeated symbol in one index".into()));
+    }
+    Ok(members)
+}
+
+/// One company per symbol. All of its memberships must agree on the sector, including when it is unknown.
+pub fn companies(members: &[Member]) -> Result<BTreeMap<String, Company>, Fault> {
+    let mut companies = BTreeMap::<_, Company>::new();
+    for member in members {
+        match companies.entry(member.symbol.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(Company {
+                    sector: member.sector.clone(),
+                    ..Company::default()
+                });
+            }
+            Entry::Occupied(entry) if entry.get().sector != member.sector => {
+                return Err(Fault::Input("collected companies: conflicting sectors".into()));
+            }
+            Entry::Occupied(_) => (),
+        }
+    }
+    Ok(companies)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +272,7 @@ mod tests {
     const NAME: &str = "invented-symbol-1";
     const UNLISTED: &str = "invented-symbol-2";
     const PRICES: &str = "prices.parquet";
+    const MEMBERS: &str = "index.json";
 
     struct Store(PathBuf);
 
@@ -197,6 +293,13 @@ mod tests {
 
         fn publish(&self, number: &str, day: &str, prices: &str) {
             self.record(number, json!({"day": day, "prices": prices, "members": null}));
+        }
+
+        fn member_file(&self, contents: &str) -> Published {
+            fs::write(self.0.join(MEMBERS), contents).unwrap();
+            File::create(self.0.join(PRICES)).unwrap();
+            self.record("00000001", json!({"day": DAY, "prices": PRICES, "members": MEMBERS}));
+            newest(&self.0, DAY).unwrap()
         }
 
         fn table(
@@ -250,20 +353,17 @@ mod tests {
     #[test]
     fn a_higher_publication_for_another_day_does_not_replace_the_requested_day() {
         let store = Store::new();
-        store.record(
-            "00000012",
-            json!({"day": DAY, "prices": PRICES, "members": "index.json"}),
-        );
+        store.record("00000012", json!({"day": DAY, "prices": PRICES, "members": MEMBERS}));
         store.publish("00000002", DAY, "previous.parquet");
         store.publish("00000013", OTHER, "other.parquet");
-        for file in [PRICES, "index.json"] {
+        for file in [PRICES, MEMBERS] {
             File::create(store.0.join(file)).unwrap();
         }
         let published = newest(&store.0, DAY).unwrap();
         let root = store.0.canonicalize().unwrap();
         assert_eq!(published.day, DAY);
         assert_eq!(published.prices, root.join(PRICES));
-        assert_eq!(published.members, Some(root.join("index.json")));
+        assert_eq!(published.members, Some(root.join(MEMBERS)));
         let fault = newest(&store.0, PRIOR).unwrap_err().to_string();
         assert!(fault.contains(PRIOR) && fault.contains(OTHER));
     }
@@ -343,6 +443,123 @@ mod tests {
         File::create(outside.0.join(PRICES)).unwrap();
         symlink(outside.0.join(PRICES), store.0.join(PRICES)).unwrap();
         escaped();
+    }
+
+    #[test]
+    fn memberships_in_two_indexes_are_kept_and_unknown_sectors_stay_unknown() {
+        let store = Store::new();
+        let published = store.member_file(
+            &json!({"as_of": DAY, "members": [
+                {"symbol": UNLISTED, "index": "index-a", "sector": null, "ids": []},
+                {"symbol": NAME, "index": "index-b", "sector": "Industrials", "ids": []},
+                {"symbol": NAME, "index": "index-a", "sector": "Industrials", "weight": 0.12,
+                 "ids": ["CUSIP invented-1", "SEDOL invented-2", "invented CUSIP ignored", "CUSIP invented-3"]}
+            ]})
+            .to_string(),
+        );
+        let members = members(&published).unwrap();
+        assert_eq!(
+            members
+                .iter()
+                .map(|m| (m.symbol.as_str(), m.index.as_str()))
+                .collect::<Vec<_>>(),
+            [(NAME, "index-a"), (NAME, "index-b"), (UNLISTED, "index-a")]
+        );
+        assert_eq!(members[0].cusips, ["invented-1", "invented-3"]);
+        assert!(members[1].cusips.is_empty());
+        let companies = companies(&members).unwrap();
+        assert_eq!(companies.len(), 2);
+        assert_eq!(companies[NAME].sector.as_deref(), Some("Industrials"));
+        assert_eq!(companies[UNLISTED].sector, None);
+        for company in companies.values() {
+            assert!(company.values.is_empty());
+            assert!(
+                matches!(company.funds, crate::features::Funds::Counts { increasing, decreasing }
+                if increasing.is_nan() && decreasing.is_nan())
+            );
+        }
+    }
+
+    #[test]
+    fn an_absent_or_unreadable_member_file_cannot_return_an_empty_index_or_echo_its_path() {
+        let store = Store::new();
+        let mut published = store.member_file("{}");
+        fs::remove_file(published.members.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            members(&published).unwrap_err().to_string(),
+            "collected members read: io::Error"
+        );
+        published.members = None;
+        assert_eq!(
+            members(&published).unwrap_err().to_string(),
+            "collected members: no published index list"
+        );
+    }
+
+    #[test]
+    fn missing_empty_or_malformed_members_cannot_be_used_as_an_index() {
+        let store = Store::new();
+        for contents in [
+            "{}",
+            "{",
+            r#"{"members":[{"symbol":"invented","index":"a","ids":[42]}]}"#,
+            r#"{"members":[{"symbol":"invented","index":"a"}]}"#,
+            r#"[[{"symbol":"invented","index":"a","ids":[]}]]"#,
+            r#"{"members":[["invented","a",null,[]]]}"#,
+        ] {
+            let published = store.member_file(contents);
+            assert_eq!(
+                members(&published).unwrap_err().to_string(),
+                "collected members decode: serde_json::Error"
+            );
+        }
+        let published = store.member_file(r#"{"members":[]}"#);
+        assert_eq!(
+            members(&published).unwrap_err().to_string(),
+            "collected members: empty index list"
+        );
+    }
+
+    #[test]
+    fn a_blank_member_identity_cannot_enter_the_index() {
+        let store = Store::new();
+        for (symbol, index) in [(" ", "index-a"), (NAME, "")] {
+            let row = json!({"symbol": symbol, "index": index, "ids": []});
+            let published = store.member_file(&json!({"members": [row]}).to_string());
+            assert_eq!(
+                members(&published).unwrap_err().to_string(),
+                "collected members: invalid row identity"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_symbol_in_one_index_cannot_enter_the_index_twice() {
+        let store = Store::new();
+        let row = json!({"symbol": NAME, "index": "index-a", "ids": []});
+        let published = store.member_file(&json!({"members": [row, row]}).to_string());
+        assert_eq!(
+            members(&published).unwrap_err().to_string(),
+            "collected members: repeated symbol in one index"
+        );
+    }
+
+    #[test]
+    fn conflicting_sector_reports_cannot_assign_an_arbitrary_sector() {
+        let store = Store::new();
+        for other in [Some("Materials"), None] {
+            let published = store.member_file(
+                &json!({"members": [
+                    {"symbol": NAME, "index": "index-a", "sector": "Industrials", "ids": []},
+                    {"symbol": NAME, "index": "index-b", "sector": other, "ids": []}
+                ]})
+                .to_string(),
+            );
+            assert_eq!(
+                companies(&members(&published).unwrap()).unwrap_err().to_string(),
+                "collected companies: conflicting sectors"
+            );
+        }
     }
 
     #[test]
