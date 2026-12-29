@@ -135,7 +135,7 @@ fn json<T: DeserializeOwned>(file: &Path) -> Result<T, Fault> {
 
 /// Text columns and number columns, row by row. A missing text is empty, a missing number NaN.
 /// One table row: its text cells, then its number cells.
-type Cells = (Vec<String>, Vec<f64>);
+pub(crate) type Cells = (Vec<String>, Vec<f64>);
 
 pub(crate) fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fault> {
     let wrong = |what: &str| Fault::Input(format!("{} has no unambiguous usable {what}", file.display()));
