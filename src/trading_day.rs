@@ -22,13 +22,13 @@ pub struct Waiting {
     pub at_once: bool,
 }
 
-/// What an order takes of the money or of the limit for the day. Our own stops aren't among them: they only protect, so
-/// no limit holds for them.
+/// What an order takes of the money or of the limit for the day.
 #[derive(Clone, Debug)]
 pub struct Gone {
     pub side: Side,
     pub name: String,
-    /// Shares that can still be filled.
+    /// Shares that can still be filled. For a stop of ours it is 0, because most stops never go. What one sold is in
+    /// `paid`, like that of any sell.
     pub open: u64,
     /// What its shares cost or brought that were filled today. Only of our own, because the limit is for those.
     pub paid: f64,
@@ -112,16 +112,23 @@ impl TradingDay {
     ///
     /// The plan keeps the limits at its own prices. If prices rose since, a buy gets fewer shares. A sell counts for the
     /// limit of the day, but never gets smaller itself: it only lowers what can be lost.
-    pub fn next(&mut self, cash: f64, gone: &[Gone]) -> Option<Go> {
+    pub fn next(&mut self, cash: f64, gone: &[Gone]) -> Result<Option<Go>, Fault> {
+        // Compared with such a number, each limit would hold.
+        let usable = |of: &Gone| of.paid.is_finite() && of.paid >= 0.0 && of.sized.is_none_or(is_price);
+        if !cash.is_finite() || !gone.iter().all(usable) {
+            return Err(Fault::Input("the cash or what an order took of it isn't usable".into()));
+        }
         let mut waits = self.waits.iter().enumerate();
         let sell = waits.find_map(|(i, of)| {
             let reason = self.reason(of).filter(|_| of.order.side == Side::Sell)?;
             Some((i, of.order.shares, reason))
         });
-        let (i, shares, reason) = sell.or_else(|| self.buy(cash, gone))?;
+        let Some((i, shares, reason)) = sell.or_else(|| self.buy(cash, gone)) else {
+            return Ok(None);
+        };
         let Waiting { mut order, sized, .. } = self.waits.remove(i);
         order.shares = shares;
-        Some(Go { order, sized, reason })
+        Ok(Some(Go { order, sized, reason }))
     }
 
     fn buy(&self, cash: f64, gone: &[Gone]) -> Option<(usize, u64, Reason)> {
@@ -144,8 +151,9 @@ impl TradingDay {
         let sell_waits = sells().next().is_some();
         self.waits.iter().enumerate().find_map(|(i, of)| {
             let reason = self.reason(of).filter(|_| of.order.side == Side::Buy)?;
-            // A buy that is too dear waits for the money of a sell.
-            if worth(of) > money + ROUNDING && sell_waits && !self.timing.all_go(self.now.0) {
+            // A buy that is too dear waits for the money of a sell, if it may wait at all.
+            let may_wait = !of.at_once && !self.timing.all_go(self.now.0);
+            if may_wait && sell_waits && worth(of) > money + ROUNDING {
                 return None;
             }
             // Below zero it gives no shares.

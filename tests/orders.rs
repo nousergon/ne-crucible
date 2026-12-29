@@ -297,7 +297,7 @@ fn a_day_of_orders_takes_another_course() {
         for (at, prices) in read::<Vec<(String, BTreeMap<String, f64>)>>(&case["polls"]) {
             day.minute(time(&at), prices);
             let mut rows = Vec::new();
-            while let Some(go) = day.next(cash, &taken) {
+            while let Some(go) = day.next(cash, &taken).unwrap() {
                 let of = &go.order;
                 rows.push(json!([of.name, side(of.side), of.shares, go.reason]));
                 let filled = fills.get(&of.name).copied().flatten();
@@ -346,7 +346,7 @@ fn bought(cash: f64, max_session: f64, prices: &[(&str, f64)], taken: &[Gone]) -
         time("15:00"),
         prices.iter().map(|(name, at)| ((*name).into(), *at)).collect(),
     );
-    day.next(cash, taken).map(|go| go.order.shares)
+    day.next(cash, taken).unwrap().map(|go| go.order.shares)
 }
 
 #[test]
@@ -368,6 +368,9 @@ fn money_that_open_or_filled_orders_need_is_spent_again() {
         bought(200.0, much, &[], &[gone("AAA", Sell, 5, 0.0, Some(100.0))]),
         Some(2)
     );
+    // What a stop sold counts for the limit.
+    let stop = [gone("CCC", Sell, 0, 700.0, None)];
+    assert_eq!(bought(much, 1500.0, &[], &stop), Some(8));
     // One that ended keeps nothing.
     assert_eq!(
         bought(1000.0, much, &[], &[gone("AAA", Buy, 0, 0.0, Some(100.0))]),
@@ -390,7 +393,9 @@ fn a_sell_that_waits_leaves_its_buy_too_small() {
     let mut minute = |at: &str, prices: &[(&str, f64)], cash, taken: &[Gone]| {
         let prices = prices.iter().map(|(name, at)| ((*name).into(), *at)).collect();
         day.minute(time(at), prices);
-        day.next(cash, taken).map(|go| (go.order.name, go.order.shares))
+        day.next(cash, taken)
+            .unwrap()
+            .map(|go| (go.order.name, go.order.shares))
     };
     // BBB may go, and AAA waits for a better price.
     assert_eq!(minute("14:00", &[("AAA", 100.0), ("BBB", 100.0)], 300.0, &[]), None);
@@ -404,14 +409,23 @@ fn a_sell_that_waits_leaves_its_buy_too_small() {
 #[test]
 fn an_order_that_must_not_wait_goes_before_the_market_or_after_its_moment() {
     let set = timing(&serde_json::from_str(SET).unwrap());
-    let mut of = waiting("AAA", Side::Sell, 10, 100.0);
-    of.at_once = true;
-    let mut day = TradingDay::new(set, 9000.0, 9000.0, vec![of]).unwrap();
-    day.minute(time("09:29"), BTreeMap::new());
-    assert_eq!(day.next(0.0, &[]), None);
-    day.minute(time("09:30"), BTreeMap::new());
-    assert_eq!(day.next(0.0, &[]).unwrap().order.shares, 10);
-    assert_eq!(day.next(0.0, &[]), None, "it goes once");
+    let mut orders = vec![
+        waiting("AAA", Side::Sell, 10, 100.0),
+        waiting("BBB", Side::Buy, 10, 100.0),
+        waiting("CCC", Side::Sell, 10, 100.0),
+    ];
+    orders[0].at_once = true;
+    orders[1].at_once = true;
+    let mut day = TradingDay::new(set, 9000.0, 9000.0, orders).unwrap();
+    let mut shares = |at| {
+        day.minute(time(at), BTreeMap::new());
+        day.next(300.0, &[]).unwrap().map(|go| go.order.shares)
+    };
+    assert_eq!(shares("09:29"), None);
+    assert_eq!(shares("09:30"), Some(10));
+    // It doesn't wait for the money of CCC either, and gets the shares that there is money for.
+    assert_eq!(shares("09:30"), Some(3));
+    assert_eq!(shares("09:30"), None, "each goes once, and CCC waits");
 }
 
 #[test]
@@ -442,4 +456,20 @@ fn the_stops_at_the_broker_are_others() {
             .map(|stop| json!([stop.name, stop.shares, stop.price]));
         json!({"cancel": changes.cancel, "place": place.collect::<Vec<_>>(), "without": changes.without})
     });
+}
+
+#[test]
+fn a_limit_is_lost_by_a_number_that_is_none() {
+    let of = vec![waiting("BBB", Side::Buy, 10, 100.0)];
+    let mut day = TradingDay::new(timing(&serde_json::from_str(SET).unwrap()), 9000.0, 9000.0, of).unwrap();
+    day.minute(time("15:00"), BTreeMap::new());
+    let of = |paid, sized| [gone("AAA", Side::Buy, 5, paid, sized)];
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(day.next(bad, &[]).is_err());
+        assert!(day.next(900.0, &of(bad, None)).is_err());
+        assert!(day.next(900.0, &of(0.0, Some(bad))).is_err());
+    }
+    assert!(day.next(900.0, &of(-1.0, None)).is_err());
+    assert!(day.next(900.0, &of(0.0, Some(0.0))).is_err());
+    assert_eq!(day.next(900.0, &of(0.0, Some(100.0))).unwrap().unwrap().order.shares, 4);
 }
