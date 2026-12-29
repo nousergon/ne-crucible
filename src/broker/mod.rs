@@ -6,6 +6,7 @@ pub mod logged;
 pub mod look;
 pub mod pretend;
 pub mod protect;
+pub mod run;
 pub mod summary;
 
 use std::collections::BTreeSet;
