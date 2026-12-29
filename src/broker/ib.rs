@@ -7,7 +7,7 @@ use std::{
 };
 
 use ibapi::{
-    Error, WireTime,
+    Error, Notice, WireTime,
     accounts::{AccountSummary, AccountSummaryResult, AccountSummaryTags, Position, PositionUpdate},
     client::blocking::Client,
     contracts::{Contract, SecurityType},
@@ -30,12 +30,11 @@ use crate::{
 const PATIENCE: Duration = Duration::from_secs(15);
 /// An order that ends is in none of the gateway's lists for up to a fifth of a second.
 const BETWEEN_ANSWERS: Duration = Duration::from_millis(250);
-/// The gateway's code for a stock that it doesn't know.
-const NO_SUCH_STOCK: i32 = 200;
 
 pub struct Reader {
     client: Client,
     account: String,
+    names: Names,
 }
 
 impl Reader {
@@ -58,6 +57,7 @@ impl Reader {
         Ok(Self {
             client,
             account: account.to_owned(),
+            names: Names::default(),
         })
     }
 }
@@ -73,14 +73,14 @@ impl Reader {
         Ok(())
     }
 
-    fn fills(&self, last_n_days: i32) -> Result<Vec<Execution>, Fault> {
+    fn fills(&self, last_n_days: i32, end: Instant) -> Result<Vec<Execution>, Fault> {
         let what = "the fills";
         let days = ExecutionFilter {
             last_n_days,
             ..Default::default()
         };
         let rows = self.client.executions(days).map_err(|e| fault(what, &e))?;
-        let rows = rows.collect_to_end_within(PATIENCE).map_err(|e| fault(what, &e))?;
+        let rows = rows.collect_to_end_within(left(end)).map_err(|e| fault(what, &e))?;
         let rows = rows.into_iter().filter_map(|row| match row {
             Executions::ExecutionData(row) => Some(row.execution),
             Executions::CommissionAndFeesReport(_) => None,
@@ -88,13 +88,13 @@ impl Reader {
         Ok(rows.collect())
     }
 
-    fn lists(&self) -> Result<Lists, Fault> {
+    fn lists(&self, end: Instant) -> Result<Lists, Fault> {
         let what = "the orders";
         let open = self.client.all_open_orders().map_err(|e| fault(what, &e))?;
-        let open = open.collect_to_end_within(PATIENCE).map_err(|e| fault(what, &e))?;
+        let open = open.collect_to_end_within(left(end)).map_err(|e| fault(what, &e))?;
         let ended = self.client.completed_orders(ApiOnly::No).map_err(|e| fault(what, &e))?;
-        let ended = ended.collect_to_end_within(PATIENCE).map_err(|e| fault(what, &e))?;
-        let (week, today) = (self.fills(7)?, self.fills(0)?);
+        let ended = ended.collect_to_end_within(left(end)).map_err(|e| fault(what, &e))?;
+        let (week, today) = (self.fills(7, end)?, self.fills(0, end)?);
         self.linked()?;
         Ok(Lists {
             open,
@@ -140,14 +140,16 @@ impl Broker for Reader {
             PositionUpdate::End => None,
         });
         self.linked()?;
-        held(&self.account, &rows.collect::<Vec<_>>())
+        held(&mut self.names, &self.account, &rows.collect::<Vec<_>>())
     }
 
     fn prices(&mut self, names: &BTreeSet<String>) -> Result<ByName<f64>, Fault> {
         let what = "the prices";
         let mut asked = Vec::new();
         for name in names {
-            let contract = Contract::stock(name.replace('-', " ")).build();
+            let mut contract = Contract::stock(name.replace('-', " ")).build();
+            // 0 stands for none.
+            contract.contract_id = self.names.0.get(name).copied().unwrap_or(0);
             let answer = self.client.market_data(&contract).snapshot().subscribe();
             asked.push((name, answer.map_err(|e| fault(what, &e))?));
         }
@@ -155,27 +157,30 @@ impl Broker for Reader {
         let end = Instant::now() + PATIENCE;
         let mut prices = ByName::new();
         for (name, answer) in asked {
-            match answer.collect_to_end_within(end.saturating_duration_since(Instant::now())) {
+            match answer.collect_to_end_within(left(end)) {
                 Ok(ticks) => {
-                    let last = Quote::from_ticks(&ticks).last.unwrap_or(0.0);
-                    prices.insert(name.clone(), last);
+                    if let Some(last) = price(Quote::from_ticks(&ticks).last)? {
+                        prices.insert(name.clone(), last);
+                    }
                 }
-                Err(Error::Notice(notice)) if notice.code == NO_SUCH_STOCK => {
+                Err(Error::Notice(notice)) if no_such_stock(&notice) => {
                     warn!(step = "no price", "the gateway doesn't know a stock");
                 }
                 Err(error) => return Err(fault(what, &error)),
             }
         }
         self.linked()?;
-        // Without a trade the gateway says 0 or -1.
-        prices.retain(|_, last| last.is_finite() && *last > 0.0);
         Ok(prices)
     }
 
     fn orders(&mut self) -> Result<Vec<Known>, Fault> {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
         let now = now.map_err(|_| Fault::Input("the clock is wrong".into()))?.as_secs() as i64;
-        settled(|| known(&self.lists()?, now))
+        let end = Instant::now() + PATIENCE;
+        settled(end, || {
+            let lists = self.lists(end)?;
+            known(&mut self.names, &lists, now)
+        })
     }
 
     fn place(&mut self, _: &Ticket) -> Result<(), Fault> {
@@ -204,13 +209,40 @@ fn late(what: &str) -> Fault {
     Fault::Input(format!("{what}: the gateway doesn't answer in time"))
 }
 
-/// A share of a class is `BRK B` at the gateway and `BRK-B` everywhere else. No fault repeats what the gateway holds.
-fn name(of: &Contract) -> Result<String, Fault> {
-    let name = of.symbol.to_string().replace(' ', "-");
-    if of.security_type != Some(SecurityType::Stock) || of.currency != "USD" || name.is_empty() {
-        return Err(Fault::Input("a holding or an order isn't a stock in USD".into()));
+fn left(end: Instant) -> Duration {
+    end.saturating_duration_since(Instant::now())
+}
+
+/// The gateway's number of the stock behind each name, from all holdings and orders of this run.
+#[derive(Default)]
+struct Names(BTreeMap<String, i32>);
+
+impl Names {
+    /// A share of a class is `BRK B` at the gateway and `BRK-B` everywhere else. No fault repeats what the gateway
+    /// holds.
+    fn of(&mut self, stock: &Contract) -> Result<String, Fault> {
+        let name = stock.symbol.to_string().replace(' ', "-");
+        if stock.security_type != Some(SecurityType::Stock) || stock.currency != "USD" || name.is_empty() {
+            return Err(Fault::Input("a holding or an order isn't a stock in USD".into()));
+        }
+        let number = stock.contract_id;
+        if number == 0 || *self.0.entry(name.clone()).or_insert(number) != number {
+            return Err(Fault::Input("a name stands for two stocks or for none".into()));
+        }
+        Ok(name)
     }
-    Ok(name)
+}
+
+/// The code alone also stands for a name that fits several stocks.
+fn no_such_stock(notice: &Notice) -> bool {
+    notice.code == 200 && notice.message.starts_with("No security definition")
+}
+
+/// `None` if the stock never traded: the gateway then says 0 or -1. An answer without any word on it isn't whole.
+fn price(last: Option<f64>) -> Result<Option<f64>, Fault> {
+    let last = last.filter(|last| last.is_finite());
+    let last = last.ok_or_else(|| Fault::Input("a price has no usable value".into()))?;
+    Ok(Some(last).filter(|last| *last > 0.0))
 }
 
 fn whole(shares: f64) -> Result<u64, Fault> {
@@ -237,7 +269,7 @@ fn account(id: &str, rows: &[AccountSummary]) -> Result<Account, Fault> {
     })
 }
 
-fn held(id: &str, rows: &[Position]) -> Result<ByName<u64>, Fault> {
+fn held(names: &mut Names, id: &str, rows: &[Position]) -> Result<ByName<u64>, Fault> {
     // A change that comes while the list is sent makes a second row. The later one is right.
     let last: BTreeMap<i32, &Position> = rows.iter().map(|row| (row.contract.contract_id, row)).collect();
     let mut held = ByName::new();
@@ -245,9 +277,7 @@ fn held(id: &str, rows: &[Position]) -> Result<ByName<u64>, Fault> {
         if row.account != id {
             return Err(Fault::Input("a holding is in another account".into()));
         }
-        if held.insert(name(&row.contract)?, whole(row.position)?).is_some() {
-            return Err(Fault::Input("two holdings have the same name".into()));
-        }
+        held.insert(names.of(&row.contract)?, whole(row.position)?);
     }
     Ok(held)
 }
@@ -267,27 +297,26 @@ type ById = BTreeMap<(i64, i32, i32), Known>;
 
 /// Asks until two whole answers in a row have the same orders, so that one between two lists is missed in at most the
 /// first. The later answer is right.
-fn settled(mut ask: impl FnMut() -> Result<Option<ById>, Fault>) -> Result<Vec<Known>, Fault> {
-    let end = Instant::now() + PATIENCE;
+fn settled(end: Instant, mut ask: impl FnMut() -> Result<Option<ById>, Fault>) -> Result<Vec<Known>, Fault> {
     let mut before = None;
     loop {
         let now = ask()?;
+        if Instant::now() >= end {
+            return Err(late("all orders and their prices"));
+        }
         if let (Some(before), Some(now)) = (&before, &now)
             && ById::keys(before).eq(now.keys())
         {
             return Ok(now.values().cloned().collect());
-        }
-        if Instant::now() >= end {
-            return Err(late("all orders and their prices"));
         }
         before = now;
         sleep(BETWEEN_ANSWERS);
     }
 }
 
-/// Each order once. `None` if the lists don't fit together yet: the price of a filled order is missing, or the order
-/// of a fill.
-fn known(lists: &Lists, now: i64) -> Result<Option<ById>, Fault> {
+/// Each order once. `None` if the lists don't fit together yet: the price of a filled order is missing, or an order
+/// doesn't know of a fill.
+fn known(names: &mut Names, lists: &Lists, now: i64) -> Result<Option<ById>, Fault> {
     let mut states = BTreeMap::new();
     for row in &lists.open {
         if let Orders::OrderStatus(row) = row {
@@ -301,22 +330,34 @@ fn known(lists: &Lists, now: i64) -> Result<Option<ById>, Fault> {
             let id = id(row.order.perm_id, row.order.client_id, row.order.order_id);
             let state = states.get(&id);
             let state = state.ok_or_else(|| Fault::Input("an open order has no state".into()))?;
-            known.insert(id, one(&row.contract, &row.order, row.order.total_quantity, state)?);
+            known.insert(
+                id,
+                one(names.of(&row.contract)?, &row.order, row.order.total_quantity, state)?,
+            );
         }
     }
     for row in lists.ended.iter().filter(|row| !long_ago(row, now)) {
         let mut state = row.status();
+        if state.perm_id == 0 {
+            return Err(Fault::Input("an order that ended has no number".into()));
+        }
         // Its own row has no price. The last of its fills has the mean of them all.
         let of = lists.week.iter().filter(|fill| fill.perm_id == state.perm_id);
         let last = of.max_by(|a, b| a.cumulative_quantity.total_cmp(&b.cumulative_quantity));
         let last = last.filter(|last| last.cumulative_quantity == state.filled);
         state.average_fill_price = last.map(|last| last.average_price);
         let shares = state.filled + state.remaining;
-        known.insert(id(state.perm_id, 0, 0), one(&row.contract, &row.order, shares, &state)?);
+        known.insert(
+            id(state.perm_id, 0, 0),
+            one(names.of(&row.contract)?, &row.order, shares, &state)?,
+        );
     }
     let priced = |of: &Known| of.filled == 0 || (of.average.is_finite() && of.average > 0.0);
-    let listed = |fill: &Execution| known.contains_key(&id(fill.perm_id, fill.client_id, fill.order_id));
-    Ok((known.values().all(priced) && lists.today.iter().all(listed)).then_some(known))
+    let counted = |fill: &Execution| {
+        let of = known.get(&id(fill.perm_id, fill.client_id, fill.order_id));
+        of.is_some_and(|of| of.filled as f64 >= fill.cumulative_quantity)
+    };
+    Ok((known.values().all(priced) && lists.today.iter().all(counted)).then_some(known))
 }
 
 fn id(number: i64, client: i32, order: i32) -> (i64, i32, i32) {
@@ -338,8 +379,7 @@ fn long_ago(of: &CompletedOrder, now: i64) -> bool {
     now - at > 2 * 24 * 60 * 60
 }
 
-fn one(contract: &Contract, order: &ibapi::orders::Order, shares: f64, state: &OrderStatus) -> Result<Known, Fault> {
-    let name = name(contract)?;
+fn one(name: String, order: &ibapi::orders::Order, shares: f64, state: &OrderStatus) -> Result<Known, Fault> {
     if matches!(state.status, OrderStatusKind::Unknown(_)) {
         return Err(Fault::Input("an order is in a state that nobody knows".into()));
     }
@@ -371,16 +411,16 @@ mod tests {
     const ID: &str = "PAPER";
 
     fn stock(symbol: &str) -> Contract {
-        Contract::stock(symbol).build()
+        let mut stock = Contract::stock(symbol).build();
+        // Enough to tell them apart here.
+        stock.contract_id = symbol.len() as i32;
+        stock
     }
 
     fn position(symbol: &str, position: f64) -> Position {
         Position {
             account: ID.into(),
-            contract: Contract {
-                contract_id: symbol.len() as i32,
-                ..stock(symbol)
-            },
+            contract: stock(symbol),
             position,
             ..Default::default()
         }
@@ -434,19 +474,20 @@ mod tests {
 
     #[test]
     fn a_short_or_a_part_of_a_share_or_a_foreign_account_is_a_holding() -> Result<(), Fault> {
+        let of = |id: &str, rows: &[Position]| held(&mut Names::default(), id, rows);
         let rows = [position("BRK B", 10.0), position("AAA", 0.0)];
-        assert_eq!(held(ID, &rows)?, [("BRK-B".to_owned(), 10)].into());
-        assert!(held(ID, &[position("AAA", -1.0)]).is_err());
-        assert!(held(ID, &[position("AAA", 1.5)]).is_err());
-        assert!(held("OTHER", &rows).is_err());
-        assert!(held(ID, &[position("BRK B", 10.0), position("BRK B", 0.0)])?.is_empty());
+        assert_eq!(of(ID, &rows)?, [("BRK-B".to_owned(), 10)].into());
+        assert!(of(ID, &[position("AAA", -1.0)]).is_err());
+        assert!(of(ID, &[position("AAA", 1.5)]).is_err());
+        assert!(of("OTHER", &rows).is_err());
+        assert!(of(ID, &[position("BRK B", 10.0), position("BRK B", 0.0)])?.is_empty());
         let mut abroad = position("AAA", 1.0);
         abroad.contract.currency = "CAD".into();
-        assert!(held(ID, &[abroad]).is_err());
-        // Two contracts with one name. The number in the test is the length of the symbol.
+        assert!(of(ID, &[abroad]).is_err());
+        // Two stocks with one name.
         let mut other = position("BRK B", 5.0);
         other.contract.contract_id = 9;
-        assert!(held(ID, &[position("BRK B", 10.0), other]).is_err());
+        assert!(of(ID, &[position("BRK B", 10.0), other]).is_err());
         Ok(())
     }
 
@@ -478,8 +519,12 @@ mod tests {
         }
     }
 
+    fn fit(lists: &Lists) -> Result<Option<ById>, Fault> {
+        known(&mut Names::default(), lists, NOW)
+    }
+
     fn all(lists: &Lists) -> Result<Vec<Known>, Fault> {
-        let known = known(lists, NOW)?.ok_or_else(|| late("a fill"))?;
+        let known = fit(lists)?.ok_or_else(|| late("a fill"))?;
         Ok(known.into_values().collect())
     }
 
@@ -507,10 +552,11 @@ mod tests {
     fn a_filled_order_without_its_price_or_a_fill_without_its_order_counts_as_whole() -> Result<(), Fault> {
         let mut done = ended(7, OrderStatusKind::Filled, 0.0, 10.0);
         let part = lists(&[], &[done.clone()], &[fill(7, 4.0, 90.0)]);
-        assert_eq!(known(&part, NOW)?, None);
-        assert_eq!(known(&lists(&[], &[done.clone()], &[]), NOW)?, None);
-        assert_eq!(known(&lists(&open(7, 4.0, 0.0), &[], &[]), NOW)?, None);
-        assert_eq!(known(&lists(&[], &[], &[fill(7, 10.0, 96.0)]), NOW)?, None);
+        assert_eq!(fit(&part)?, None);
+        assert_eq!(fit(&lists(&[], &[done.clone()], &[]))?, None);
+        assert_eq!(fit(&lists(&open(7, 4.0, 0.0), &[], &[]))?, None);
+        assert_eq!(fit(&lists(&[], &[], &[fill(7, 10.0, 96.0)]))?, None);
+        assert_eq!(fit(&lists(&open(7, 4.0, 90.0), &[], &[fill(7, 10.0, 96.0)]))?, None);
 
         // 1,800,000,000 is 2027-01-15 08:00 in UTC.
         for (at, left_out) in [
@@ -520,7 +566,7 @@ mod tests {
             ("20270115-07:59:59", false),
         ] {
             done.order_state.completed_time = at.into();
-            let known = known(&lists(&[], &[done.clone()], &[]), NOW)?;
+            let known = fit(&lists(&[], &[done.clone()], &[]))?;
             assert_eq!(known.is_some_and(|known| known.is_empty()), left_out, "{at}");
         }
         Ok(())
@@ -532,8 +578,9 @@ mod tests {
         let done = [ended(7, OrderStatusKind::Filled, 0.0, 10.0)];
         let whole = lists(&[], &done, &[fill(7, 10.0, 96.0)]);
         let none = Lists::default();
-        let ask = || known(if start.elapsed() < gap { &none } else { &whole }, NOW);
-        assert_eq!(settled(ask)?.len(), 1);
+        let ask = || fit(if start.elapsed() < gap { &none } else { &whole });
+        assert_eq!(settled(start + PATIENCE, ask)?.len(), 1);
+        assert!(settled(start, ask).is_err(), "after the end");
         Ok(())
     }
 
@@ -546,7 +593,23 @@ mod tests {
     #[test]
     fn a_state_that_nobody_knows_counts_as_open() {
         let odd = ended(7, OrderStatusKind::Unknown("Odd".into()), 10.0, 0.0);
-        assert!(known(&lists(&[], &[odd], &[]), NOW).is_err());
+        assert!(fit(&lists(&[], &[odd], &[])).is_err());
+    }
+
+    #[test]
+    fn two_orders_without_a_number_or_two_stocks_with_one_name_become_one() {
+        let done = |number| ended(number, OrderStatusKind::Cancelled, 10.0, 0.0);
+        assert!(fit(&lists(&[], &[done(0)], &[])).is_err());
+        let mut other = done(8);
+        other.contract.contract_id = 9;
+        assert!(fit(&lists(&open(7, 0.0, 0.0), &[other], &[])).is_err());
+    }
+
+    #[test]
+    fn a_price_that_is_no_number_or_never_came_counts_as_never_traded() -> Result<(), Fault> {
+        assert_eq!((price(Some(9.5))?, price(Some(-1.0))?), (Some(9.5), None));
+        assert!(price(None).is_err() && price(Some(f64::NAN)).is_err());
+        Ok(())
     }
 
     #[test]
