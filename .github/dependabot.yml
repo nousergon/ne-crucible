@@ -5,6 +5,11 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 14 }
     groups: { all: { patterns: ["*"] } }
+  - package-ecosystem: uv
+    directory: /model
+    schedule: { interval: weekly }
+    cooldown: { default-days: 14 }
+    groups: { all: { patterns: ["*"] } }
   - package-ecosystem: rust-toolchain
     directory: /
     schedule: { interval: weekly }
