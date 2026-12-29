@@ -479,14 +479,10 @@ fn prices(of: &Known, last: Option<&Done>) -> Prices {
         // If the vendor lacks one of the three, it was where the price came from, as far as the others allow that.
         let floor = low.unwrap_or(before.min(high.unwrap_or(before)));
         let top = high.unwrap_or(before.max(floor));
-        // Nobody knows which of the two is wrong, so the name has no price on the day.
-        if floor > top {
-            continue;
-        }
         // Some vendors' close is a bit outside of the day.
         let low = floor.min(close.unwrap_or(floor));
         let high = top.max(close.unwrap_or(top));
-        let first = before.clamp(low, high);
+        let first = before.max(low).min(high);
         let way = Way {
             first,
             high,
@@ -665,9 +661,6 @@ mod tests {
         let low = traded(SECOND, Some(&first), &bars, &[("BBB", [8.5, 8.0, f64::NAN])])?;
         let sold = low.rows.iter().find(|of| of.name == "BBB" && of.filled > 0).unwrap();
         assert_eq!((sold.average, low.held.contains_key("BBB")), (8.5, false));
-        // A low above the high says nothing.
-        let none = traded(SECOND, Some(&first), &bars, &[("BBB", [8.0, 8.5, 8.2])])?;
-        assert_eq!((none.held["BBB"].price, none.look.unpriced), (10.0, vec!["BBB".into()]));
         // A holding is still worth what it was.
         let still = traded(SECOND, Some(&first), &bars, &[("BBB", [9.8, 9.5, f64::NAN])])?;
         assert_eq!(still.held["BBB"].price, 10.0);
