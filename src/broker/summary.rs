@@ -2,11 +2,8 @@
 
 use serde::Serialize;
 
-use super::Known;
-use crate::{
-    Fault,
-    orders::{ByName, Side, is_price, price},
-};
+use super::Orders;
+use crate::orders::{ByName, Side, price};
 
 /// One of our orders of the day, as the broker and the prices at which it was sized tell it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -38,15 +35,12 @@ pub struct Total {
 
 /// One row for each order of ours on `day`, sorted by key. Orders of others, of other days and those that may never have
 /// gone are left out.
-pub fn rows(day: &str, known: &[Known], sized: &ByName<f64>) -> Result<Vec<Row>, Fault> {
+pub fn rows(day: &str, orders: &Orders, sized: &ByName<f64>) -> Vec<Row> {
     let mut rows = Vec::new();
-    for of in known {
-        let Some(key) = of.ours()?.filter(|key| key.day == day && of.confirmed) else {
+    for (key, of) in orders {
+        let Some(key) = key.as_ref().filter(|key| key.day == day && of.confirmed) else {
             continue;
         };
-        if of.filled > 0 && !is_price(of.average) {
-            return Err(Fault::Input("a filled order has no usable average price".into()));
-        }
         let cost = if of.stop.is_some() || of.filled == 0 {
             None
         } else {
@@ -68,7 +62,7 @@ pub fn rows(day: &str, known: &[Known], sized: &ByName<f64>) -> Result<Vec<Row>,
         });
     }
     rows.sort_by(|a, b| a.key.cmp(&b.key));
-    Ok(rows)
+    rows
 }
 
 /// The day's orders counted and their money added up.
@@ -108,7 +102,7 @@ pub fn total(rows: &[Row]) -> Total {
 mod tests {
     use super::*;
     use crate::{
-        broker::{Key, Kind},
+        broker::{Key, Kind, Known},
         orders::Order,
     };
 
@@ -120,14 +114,14 @@ mod tests {
         shares: (u64, u64),
         average: f64,
         open: bool,
-    ) -> Known {
-        Known {
-            key: Key {
-                day: day.into(),
-                name: name.into(),
-                kind,
-            }
-            .text(),
+    ) -> (Option<Key>, Known) {
+        let key = Key {
+            day: day.into(),
+            name: name.into(),
+            kind,
+        };
+        let known = Known {
+            key: key.text(),
             order: Order {
                 name: name.into(),
                 side: kind.side(),
@@ -139,27 +133,25 @@ mod tests {
             open,
             confirmed: true,
             ending: false,
-        }
+        };
+        (Some(key), known)
     }
 
     #[test]
-    fn what_a_day_of_orders_became_and_what_waiting_cost() -> Result<(), Fault> {
+    fn what_a_day_of_orders_became_and_what_waiting_cost() {
         let day = "2026-03-06";
-        let known = [
+        let mut known = vec![
             known(day, "AAA", Kind::Buy, None, (10, 10), 9.0, false),
             known(day, "BBB", Kind::Sell, None, (5, 5), 22.0, false),
             known(day, "CCC", Kind::Stop(1), Some(18.0), (4, 4), 17.5, false),
             known(day, "DDD", Kind::Buy, None, (10, 0), 0.0, true),
             known("2026-03-07", "EEE", Kind::Buy, None, (3, 3), 5.0, false),
-            Known {
-                confirmed: false,
-                ..known(day, "GGG", Kind::Buy, None, (1, 0), 0.0, true)
-            },
-            Known {
-                key: "someone-else/2026-03-06/FFF/buy".into(),
-                ..known(day, "FFF", Kind::Buy, None, (1, 1), 5.0, false)
-            },
+            known(day, "GGG", Kind::Buy, None, (1, 0), 0.0, true),
+            known(day, "FFF", Kind::Buy, None, (1, 1), 5.0, false),
         ];
+        known[5].1.confirmed = false;
+        // Of somebody else.
+        known[6].0 = None;
         let sized: ByName<f64> = [
             ("AAA".into(), 10.0),
             ("BBB".into(), 20.0),
@@ -167,7 +159,7 @@ mod tests {
             ("DDD".into(), 10.0),
         ]
         .into();
-        let rows = rows(day, &known, &sized)?;
+        let rows = rows(day, &known, &sized);
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, ["AAA", "BBB", "CCC", "DDD"]);
         assert_eq!(rows[0].cost, Some(-10.0), "a buy that got cheaper saved money");
@@ -189,20 +181,18 @@ mod tests {
         assert_eq!(total.sold, 180.0);
         assert_eq!(total.cost, -20.0);
         assert!((total.cost_bps - (-20.0 / 200.0 * 10_000.0)).abs() < 1e-9);
-        Ok(())
     }
 
     #[test]
-    fn a_partial_fill_counts_in_part_and_without_a_price_has_no_cost() -> Result<(), Fault> {
+    fn a_partial_fill_counts_in_part_and_without_a_price_has_no_cost() {
         let day = "2026-03-06";
-        let known = [known(day, "AAA", Kind::Buy, None, (10, 4), 11.0, true)];
-        let rows = rows(day, &known, &ByName::new())?;
+        let known = vec![known(day, "AAA", Kind::Buy, None, (10, 4), 11.0, true)];
+        let rows = rows(day, &known, &ByName::new());
         assert_eq!(rows[0].cost, None);
         let total = total(&rows);
         assert_eq!((total.orders, total.whole, total.part, total.none), (1, 0, 1, 0));
         assert_eq!(total.bought, 44.0);
         assert_eq!(total.cost, 0.0);
         assert_eq!(total.cost_bps, 0.0);
-        Ok(())
     }
 }
