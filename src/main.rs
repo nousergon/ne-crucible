@@ -11,6 +11,7 @@ use ne_crucible::{
     broker::ib::{Holding, Reader},
     calendar::Date,
     collected,
+    dry_run::{self, dry_run},
     features::{self, Bar, Company},
     learn::Archive,
     model,
@@ -25,7 +26,7 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | score ARCHIVE RECIPES NAME DAY | account";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME DAY | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// A Python with the libraries of `model/`, if it isn't the one that a release is installed with.
@@ -376,6 +377,17 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
         [command, store, day, out] if command == "write-features" => {
             let of = collected::day(Path::new(store), day)?;
             write_features(day, &of.bars, &of.companies, Path::new(out))?;
+            return Ok(Outcome::Same);
+        }
+        [command, store, day, scores, settings, out, last @ ..] if command == "dry-run" && last.len() < 2 => {
+            let files = dry_run::Files {
+                store: Path::new(store),
+                scores: Path::new(scores),
+                settings: Path::new(settings),
+                last: last.first().map(Path::new),
+                out: Path::new(out),
+            };
+            dry_run(&files, day, liquidity_floor()?)?;
             return Ok(Outcome::Same);
         }
         [command, archive, recipes, name, day] if command == "score" => {

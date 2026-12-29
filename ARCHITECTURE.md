@@ -23,6 +23,7 @@ One row per module. A new module adds its row.
 | `src/settings.rs` | Reading the strategy's settings and cost model; refusing a value that isn't built |
 | `src/opening.rs` | From the account before a session and the notes of the last one to what the day's book is made from |
 | `src/morning.rs` | From what is known before a session to the orders of the day |
+| `src/dry_run.rs` | A whole trading day that is over, from ne-data and the model's scores to the account after it, at the pretended broker |
 | `src/orders.rs` | From weights to whole shares: what to sell and buy, in which order, and when to refuse |
 | `src/small_order.rs` | The one small order on a day without any |
 | `src/timing.rs` | Whether now is a good moment for an order, and why |

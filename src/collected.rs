@@ -133,7 +133,8 @@ pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
     })
 }
 
-/// The listed names' price history, including the publication day. A null, a price that isn't above 0 and a volume below 0 are unknown (NaN).
+/// The listed names' price history, including the publication day. A null, a price that isn't above 0 and a volume below 0 are unknown (NaN), and so
+/// are all prices of a day whose low is above its high.
 pub fn bars(published: &Published) -> Result<Vec<Bar>, Fault> {
     let last = date(&published.day)?;
     let rows = recorded::panel_rows(&published.prices, Some("listed")).map_err(unreadable("prices"))?;
@@ -150,6 +151,10 @@ pub fn bars(published: &Published) -> Result<Vec<Bar>, Fault> {
             if !is_price(*price) {
                 *price = f64::NAN;
             }
+        }
+        // Nobody knows which of the two is wrong, or whether the close is right.
+        if bar.low > bar.high {
+            [bar.high, bar.low, bar.close] = [f64::NAN; 3];
         }
         if !(bar.volume.is_finite() && bar.volume >= 0.0) {
             bar.volume = f64::NAN;
@@ -1004,7 +1009,7 @@ mod tests {
     }
 
     #[test]
-    fn a_price_of_0_enters_history_or_stops_the_day() {
+    fn a_price_of_0_or_a_low_above_the_high_enters_history_or_stops_the_day() {
         let store = Store::new();
         store.publish("00000001", DAY, PRICES);
         let of = |numbers: [f64; 4]| {
@@ -1020,6 +1025,8 @@ mod tests {
         };
         // Nobody may have traded it.
         assert_eq!(of([4.0, 2.0, 3.0, 0.0]), [4.0, 2.0, 3.0, 0.0]);
+        let [prices @ .., volume] = of([2.0, 4.0, 3.0, 5.0]);
+        assert!(prices.iter().all(|price| price.is_nan()) && volume == 5.0);
         let bad = [(0, 0.0), (1, 0.0), (2, 0.0), (0, -1.0), (1, -1.0), (2, -1.0), (3, -1.0)];
         for (column, bad) in bad.into_iter().chain((0..4).map(|column| (column, f64::INFINITY))) {
             let mut numbers = [4.0, 2.0, 3.0, 5.0];

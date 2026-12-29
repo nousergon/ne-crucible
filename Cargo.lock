@@ -794,6 +794,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tracing",
  "tracing-subscriber",
+ "twox-hash",
  "uuid",
 ]
 
