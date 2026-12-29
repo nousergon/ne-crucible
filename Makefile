@@ -1,9 +1,12 @@
-.PHONY: check fix
+.PHONY: check check-model fix
 
 check:
 	cargo fmt --check
 	cargo clippy --locked --all-targets -- -D warnings
 	cargo test --locked --quiet
+
+check-model:
+	cd model && uv run --locked ruff format --check . && uv run --locked ruff check . && uv run --locked pytest --quiet
 
 fix:
 	cargo fmt
