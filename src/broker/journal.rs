@@ -23,9 +23,14 @@ pub struct Written {
 }
 
 /// One file for each order, because a file can be made only once: the disk itself refuses the same order twice.
-#[derive(Clone, Debug)]
+///
+/// While it is open nobody else can open one in the same folder, for any day. Two runs at once would each decide without
+/// the orders of the other.
+#[derive(Debug)]
 pub struct Journal {
     around: PathBuf,
+    /// The folder around the day's. The system locks it for us until this is closed, also if the program dies.
+    _locked: File,
     folder: PathBuf,
     day: String,
 }
@@ -34,6 +39,10 @@ impl Journal {
     /// `folder` must be there. The day gets a folder of its own in it.
     pub fn open(folder: &Path, day: &str) -> Result<Self, Fault> {
         Date::parse(day)?;
+        let locked = File::open(folder).map_err(|e| unusable(&e))?;
+        locked
+            .try_lock()
+            .map_err(|_| Fault::Rule("the journal can't be locked: another run may have it open".into()))?;
         let of_day = folder.join(day);
         if let Err(fault) = fs::create_dir(&of_day)
             && fault.kind() != ErrorKind::AlreadyExists
@@ -48,6 +57,7 @@ impl Journal {
         sync(folder)?;
         Ok(Self {
             around: folder.to_owned(),
+            _locked: locked,
             folder: of_day,
             day: day.to_owned(),
         })
@@ -273,7 +283,21 @@ mod tests {
         for day in ["2026-03-09", "2026-03-10"] {
             assert!(Journal::open(&folder, day).is_err(), "{day}");
         }
-        assert!(Journal::open(&folder, DAY).is_ok() && Journal::open(&folder, DAY).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn two_runs_at_once_spend_the_same_money() -> Result<(), Fault> {
+        let folder = std::env::temp_dir().join(format!("ne-crucible-journal-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&folder)?;
+        let first = Journal::open(&folder, DAY)?;
+        for day in [DAY, "2026-03-09"] {
+            assert!(Journal::open(&folder, day).is_err(), "{day}");
+        }
+        first.write(&ticket("AAA", 5), "first")?;
+        drop(first);
+        // The next run finds what the first one wrote.
+        assert_eq!(Journal::open(&folder, DAY)?.read()?.len(), 1);
         Ok(())
     }
 
