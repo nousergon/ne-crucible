@@ -10,6 +10,7 @@ pub mod funds;
 pub mod hard_risk;
 pub mod lineup;
 pub mod model;
+pub mod morning;
 pub mod opening;
 pub mod orders;
 pub mod portfolio;
@@ -35,6 +36,8 @@ pub enum Fault {
     Rule(String),
     #[error("the optimizer failed: {0}")]
     Solver(String),
+    #[error(transparent)]
+    Refused(#[from] orders::Refused),
     #[error(transparent)]
     File(#[from] std::io::Error),
     #[error(transparent)]
