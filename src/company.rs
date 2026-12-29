@@ -217,16 +217,17 @@ impl Known<'_> {
             return None;
         }
         let away = |end: Date| (newest.days_since(end) as f64 - 365.25 * f64::from(between)).abs();
+        let (now, before) = by_name(names, |names| {
+            let years = self.years(names, unit);
+            let now = *years.get(&newest)?;
+            let (_, before) = years.into_iter().find(|(end, _)| away(*end) <= WEEK)?;
+            Some((now, before))
+        })?;
         // A report has all its numbers in the shares of the day it was filed.
         let of_today = |(value, filed): Said| Some(value / split(splits, filed, self.on)?);
-        by_name(names, |names| {
-            let years = self.years(names, unit);
-            let now = of_today(*years.get(&newest)?)?;
-            let (_, before) = years.into_iter().find(|(end, _)| away(*end) <= WEEK)?;
-            let before = of_today(before)?;
-            let grown = (now / before).powf(1.0 / f64::from(between)) - 1.0;
-            (before > 0.0 && now > 0.0).then_some(grown.min(MOST_GROWTH))
-        })
+        let (now, before) = (of_today(now)?, of_today(before)?);
+        let grown = (now / before).powf(1.0 / f64::from(between)) - 1.0;
+        (before > 0.0 && now > 0.0).then_some(grown.min(MOST_GROWTH))
     }
 
     fn gross_profit(&self) -> Option<f64> {
@@ -235,9 +236,10 @@ impl Known<'_> {
     }
 }
 
-/// What comes of numbers that all have one name, because two names can mean slightly different things. Only a company
-/// that changed the name in between has none like that, and then each number goes by the name it has.
-fn by_name(names: &[&str], of: impl Fn(&[&str]) -> Option<f64>) -> Option<f64> {
+/// Finds numbers that all have one name, because two names can mean slightly different things. Only a company
+/// that changed the name in between has none like that, and then each number goes by the name it has. `of` is
+/// `None` only if a number isn't there, whatever it says, so that a bad one isn't passed over.
+fn by_name<T>(names: &[&str], of: impl Fn(&[&str]) -> Option<T>) -> Option<T> {
     names.chunks(1).find_map(&of).or_else(|| of(names))
 }
 
@@ -438,6 +440,10 @@ mod tests {
             facts.push(over(concept, &format!("{end}-01-01"), &format!("{end}-12-31"), value));
         }
         assert_eq!(figure(&facts, REVENUE_GROWTH), 0.0);
+        // It has both, and one of them is nothing: that is no reason to take another.
+        facts.iter_mut().rev().nth(1).unwrap().value = 0.0;
+        assert!(figure(&facts, REVENUE_GROWTH).is_nan());
+        facts.iter_mut().rev().nth(1).unwrap().value = 60.0;
         // A name that lacks the newest year doesn't tell of an older one.
         facts.extend(
             [("2024", 90.0), ("2021", 30.0)]
