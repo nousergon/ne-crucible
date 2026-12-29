@@ -53,7 +53,6 @@ pub fn protect(
     broker: &mut dyn Broker,
     day: &str,
     below: f64,
-    prices: &ByName<f64>,
     pause: &mut dyn FnMut(),
     tries: usize,
 ) -> Result<Protected, Fault> {
@@ -62,6 +61,7 @@ pub fn protect(
     let mut left = tries;
     loop {
         let (orders, held) = settled(broker, |broker| broker.held(), pause, tries)?;
+        let prices = broker.prices(&held.keys().cloned().collect())?;
         let changes = stops(&holdings(day, below, held, prices, &orders))?;
         // The broker can't end what it doesn't know.
         let key = |id: &String| {
@@ -132,7 +132,7 @@ fn last(orders: &Orders, day: &str, name: &str) -> u32 {
     numbers.max().unwrap_or(0)
 }
 
-fn holdings(day: &str, below: f64, held: ByName<u64>, prices: &ByName<f64>, orders: &Orders) -> Holdings {
+fn holdings(day: &str, below: f64, held: ByName<u64>, prices: ByName<f64>, orders: &Orders) -> Holdings {
     let stops = open_stops(orders).map(|(key, of)| Stop {
         id: of.key.clone(),
         name: key.name.clone(),
@@ -144,7 +144,7 @@ fn holdings(day: &str, below: f64, held: ByName<u64>, prices: &ByName<f64>, orde
         day: day.to_owned(),
         below,
         held,
-        prices: prices.clone(),
+        prices,
         other_sells: other_sells(orders),
         stops: stops.collect(),
     }
@@ -186,6 +186,8 @@ mod tests {
         /// After so many more questions about orders and holdings, that order is filled.
         whole_after: Option<usize>,
         others: Vec<Known>,
+        /// What it says a name costs, if it isn't the price at which it fills orders. `None` if it has no price.
+        quotes: ByName<Option<f64>>,
         /// Only the first answer has them.
         once: bool,
         /// It joins the others once we have placed something or asked it to end.
@@ -219,7 +221,12 @@ mod tests {
         }
 
         fn prices(&mut self, names: &BTreeSet<String>) -> Result<ByName<f64>, Fault> {
-            self.inner.prices(names)
+            let mut prices = self.inner.prices(names)?;
+            for (name, quote) in &self.quotes {
+                prices.remove(name);
+                prices.extend(quote.map(|at| (name.clone(), at)));
+            }
+            Ok(prices)
         }
 
         fn orders(&mut self) -> Result<Vec<Known>, Fault> {
@@ -275,6 +282,7 @@ mod tests {
             fills: Vec::new(),
             whole_after: None,
             others: Vec::new(),
+            quotes: ByName::new(),
             once: false,
             joins: None,
             deaf: false,
@@ -295,7 +303,7 @@ mod tests {
     }
 
     fn protected(broker: &mut Busy) -> Result<Vec<String>, Fault> {
-        protect(broker, DAY, 0.2, &[("AAA".to_owned(), 100.0)].into(), &mut || {}, 5).map(|of| of.lacking)
+        protect(broker, DAY, 0.2, &mut || {}, 5).map(|of| of.lacking)
     }
 
     /// The open stops, each with its shares.
@@ -371,11 +379,7 @@ mod tests {
             broker.inner.price(name, 100.0)?;
         }
         broker.joins = Some(sells("BBB", None));
-        assert!(
-            protect(&mut broker, DAY, 0.2, &prices, &mut || {}, 5)?
-                .lacking
-                .is_empty()
-        );
+        assert!(protect(&mut broker, DAY, 0.2, &mut || {}, 5)?.lacking.is_empty());
         let shares: Vec<u64> = open(&mut broker)?.into_iter().map(|(_, shares)| shares).collect();
         assert_eq!(shares, [10, 6]);
         Ok(())
@@ -408,8 +412,7 @@ mod tests {
     }
 
     fn both(broker: &mut dyn Broker) -> Result<Vec<String>, Fault> {
-        let prices = [("AAA".to_owned(), 100.0), ("BBB".to_owned(), 100.0)].into();
-        protect(broker, DAY, 0.2, &prices, &mut || {}, 5).map(|of| of.lacking)
+        protect(broker, DAY, 0.2, &mut || {}, 5).map(|of| of.lacking)
     }
 
     #[test]
@@ -420,11 +423,8 @@ mod tests {
         assert_eq!(both(&mut broker)?, ["AAA", "BBB"]);
         assert_eq!(broker.ending.len(), 1);
         // The next call finds it like that, and there is no price for a new one any more.
-        let prices = [("BBB".to_owned(), 100.0)].into();
-        assert_eq!(
-            protect(&mut broker, DAY, 0.2, &prices, &mut || {}, 5)?.lacking,
-            ["AAA", "BBB"]
-        );
+        broker.quotes.insert("AAA".into(), None);
+        assert_eq!(both(&mut broker)?, ["AAA", "BBB"]);
         assert_eq!(broker.ending.len(), 1);
         // The first new stop is refused.
         let mut broker = two()?;
@@ -432,16 +432,13 @@ mod tests {
         assert_eq!(both(&mut broker)?, ["AAA", "BBB"]);
         assert_eq!(open(&mut broker)?.len(), 1);
         // And there is no price for another one in the next call.
-        let prices = [("BBB".to_owned(), 100.0)].into();
-        assert_eq!(
-            protect(&mut broker, DAY, 0.2, &prices, &mut || {}, 5)?.lacking,
-            ["AAA", "BBB"]
-        );
+        broker.quotes.insert("AAA".into(), None);
+        assert_eq!(both(&mut broker)?, ["AAA", "BBB"]);
         assert_eq!(open(&mut broker)?.len(), 1);
         // There is no price for a new one.
         let mut broker = two()?;
-        let lacking = protect(&mut broker, DAY, 0.2, &ByName::new(), &mut || {}, 5)?.lacking;
-        assert_eq!(lacking, ["AAA", "BBB"]);
+        broker.quotes = [("AAA".to_owned(), None), ("BBB".to_owned(), None)].into();
+        assert_eq!(both(&mut broker)?, ["AAA", "BBB"]);
         assert_eq!(open(&mut broker)?.len(), 2);
         Ok(())
     }
@@ -554,6 +551,7 @@ mod tests {
         place(&mut broker, DAY, Kind::Buy, 5)?;
         // The price is under the stop already, so it sells all 10 at once. Then the buy is filled.
         broker.inner.price("AAA", 70.0)?;
+        broker.quotes.insert("AAA".into(), Some(100.0));
         broker.fills = vec![0, 5];
         // They get it with the next call.
         assert_eq!(protected(&mut broker)?, ["AAA"]);
@@ -605,17 +603,25 @@ mod tests {
             place(&mut broker, DAY, Kind::Buy, 5)?;
             broker.inner.refused.insert("AAA".into());
             broker.whole_after = Some(after);
-            let seen = protect(
-                &mut broker,
-                DAY,
-                0.2,
-                &[("AAA".to_owned(), 100.0)].into(),
-                &mut || {},
-                5,
-            )?;
+            let seen = protect(&mut broker, DAY, 0.2, &mut || {}, 5)?;
             assert_eq!(seen.orders.iter().any(|(_, of)| of.filled == 5), filled, "{after}");
             assert_eq!(!seen.lacking.is_empty(), filled, "{after}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_bought_while_another_gets_its_stop_has_no_price_and_stays_without() -> Result<(), Fault> {
+        let mut broker = busy()?;
+        broker.inner.held = [("BBB".to_owned(), 10)].into();
+        broker.inner.price("BBB", 100.0)?;
+        broker.inner.slow.insert("AAA".into());
+        place(&mut broker, DAY, Kind::Buy, 5)?;
+        // After the first look.
+        broker.whole_after = Some(3);
+        assert!(both(&mut broker)?.is_empty());
+        assert_eq!(broker.inner.held.get("AAA"), Some(&5));
+        assert_eq!(open(&mut broker)?.len(), 2);
         Ok(())
     }
 
