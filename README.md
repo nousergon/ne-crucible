@@ -41,6 +41,27 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 
 `ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.
 
+## Model
+
+`model/model.py` learns from one table and scores another. It is the only part in Python, because the libraries are there.
+It sees nothing else, so it can't learn from a day that it is tested on: whoever makes the tables never gives it that
+day's result.
+
+```sh
+cd model
+uv run --locked model.py RECIPE LEARN ASK SCORES
+```
+
+`RECIPE` is JSON, such as `{"kind": "ridge", "params": {"alpha": 1.0}, "columns": ["momentum", "size"]}`. The kinds are
+`ols`, `ridge`, `bayesian_ridge` and `lightgbm`, with the settings of scikit-learn and LightGBM. A setting that a kind
+doesn't know is a fault. The tables are Parquet with those columns, and `LEARN` also has a `label`. A row with a gap is
+a fault, so leave such rows out. `SCORES` has one `score` for each row of `ASK`, in the same order. For `bayesian_ridge`
+it also has a `spread`, the standard deviation of the score's error.
+
+A model is never kept. The same recipe and table always make the same one on the same machine, in seconds. So there is no
+file of a model that could be damaged or belong to another recipe. `make check-model` checks this part and needs
+[uv](https://docs.astral.sh/uv/).
+
 A recorded day is a folder of Crucible's files for one day: `input_panel.parquet`, `input_features.parquet`,
 `input_coverage.json` (the names that left the universe), `input_universe_members.json`, `input_u_arm.yaml`,
 `input_predictions.json`, `input_session_inputs.json`, `input_hard_risk.json`, `input_s_params.yaml`,
