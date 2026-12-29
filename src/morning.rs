@@ -255,11 +255,11 @@ fn support(bars: &[Bar]) -> ByName<f64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{hard_risk, orders::Side, settings};
 
-    const SETTINGS: &str = "portfolio: {risk_aversion: 1.0, cash_sleeve_pct: 0.1, \
+    pub(crate) const SETTINGS: &str = "portfolio: {risk_aversion: 1.0, cash_sleeve_pct: 0.1, \
         min_position_pct: 0.0, max_position_pct: 0.5, max_pct_adv: null, max_daily_turnover: null, \
         sigma_horizon_days: 1, conviction_budget_gate_enabled: false, conviction_ir_floor: 0.1, \
         conviction_ir_full: 0.2, conviction_budget_min_multiple: 0.5, conviction_gate_min_names: 2, \
@@ -269,11 +269,11 @@ mod tests {
         hard_risk_reentry_lockout_sessions: 1, drawdown_circuit_breaker_at: null, drawdown_half_size_at: null, \
         drawdown_quarter_size_at: null, drawdown_forced_exits_at_half: null, \
         drawdown_forced_exits_at_quarter: null}";
-    const RECIPE: &str = "spec: {benchmark: FUND, cost_model: {name: flat_bps_v0, \
+    pub(crate) const RECIPE: &str = "spec: {benchmark: FUND, cost_model: {name: flat_bps_v0, \
         params: {half_spread_bps: 1.0, commission_bps: 1.0, slippage_bps: 1.0}}}";
 
     /// March has a session on each of these days. Each name costs 10 at the end of the last one.
-    fn bars() -> Vec<Bar> {
+    pub(crate) fn bars() -> Vec<Bar> {
         let names = ["AAA", "BBB", "CCC", "FUND"].into_iter().enumerate();
         let bar = |(i, name): (usize, &str), on: usize| {
             let close = 10.0 + ((i * 5 + on * 7) % 11) as f64 * 0.01 * (30 - on) as f64 / 30.0;

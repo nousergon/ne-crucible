@@ -14,7 +14,8 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterProperties};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
@@ -22,7 +23,7 @@ use crate::{
     calendar::Date,
     collected::once,
     company,
-    features::{Company, Features, MOVED},
+    features::{Company, Features, MOVED, VOLUME},
 };
 
 /// The features file's columns after `trading_day` and `ticker`, in order. `sector_raw` is text; every
@@ -30,7 +31,7 @@ use crate::{
 /// the one the engine this replaces wrote.
 const FRONT: [&str; 29] = [
     "close_raw",
-    "dollar_volume_20d_raw",
+    VOLUME,
     MOVED,
     "momentum_20d_log_return",
     "return_60d_log_return",
@@ -128,7 +129,7 @@ pub fn write_features(path: &Path, features: &Features, companies: &BTreeMap<Str
 }
 
 /// Written beside the target first and linked in whole, so a failed write leaves nothing that blocks a retry, and a file
-/// already at the target is never replaced.
+/// already at the target is never replaced. Once it is there the call has done its work, whatever becomes of the partial one.
 pub fn save(path: &Path, content: &[u8]) -> Result<(), Fault> {
     let mut partial = path.as_os_str().to_owned();
     // Whatever an interrupted run left behind has another name.
@@ -141,7 +142,11 @@ pub fn save(path: &Path, content: &[u8]) -> Result<(), Fault> {
         .and_then(|()| std::fs::hard_link(&partial, path))
         .map_err(unwritten);
     match (written, std::fs::remove_file(&partial)) {
-        (Ok(()), removed) => removed.map_err(unwritten),
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(left)) => {
+            warn!(kind = ?left.kind(), "a partial file is left behind beside a new one");
+            Ok(())
+        }
         (Err(fault), Ok(())) => Err(fault),
         (Err(fault), Err(left)) => Err(Fault::Input(format!(
             "{fault}; and a partial file beside it is left behind: {:?}",
@@ -214,13 +219,19 @@ pub fn write_scores(path: &Path, day: &str, scores: Scores, recipe: &str) -> Res
     save(path, &serde_json::to_vec(&written)?)
 }
 
+/// Reads an object. Serde would also take a list of the right values, and then nobody has said which is which.
+fn named<T: DeserializeOwned>(text: &[u8]) -> Result<T, Fault> {
+    if !text.trim_ascii_start().starts_with(b"{") {
+        return Err(Fault::Input("the scores have no names for what they say".into()));
+    }
+    Ok(serde_json::from_slice(text)?)
+}
+
 /// Reads what `write_scores` wrote for `day`, but only if it is from this recipe.
 pub fn read_scores_by(recipe: &str, path: &Path, day: &str) -> Result<Scores, Fault> {
     let text =
         std::fs::read(path).map_err(|fault| Fault::Input(format!("the scores can't be read: {:?}", fault.kind())))?;
-    // Serde would also take a list of the right values, and then nobody has said which is which.
-    let object = text.starts_with(b"{");
-    let written: Option<Written> = object.then(|| serde_json::from_slice(&text).ok()).flatten();
+    let written: Option<Written> = named(&text).ok();
     let of = written.ok_or_else(|| Fault::Input("the scores are none that this program writes".into()))?;
     if of.schema_version != SCHEMA || of.trading_day != day || of.recipe != recipe {
         return Err(Fault::Input(
@@ -236,16 +247,17 @@ pub fn read_scores_by(recipe: &str, path: &Path, day: &str) -> Result<Scores, Fa
 }
 
 /// Reads the scores for `day` that the engine this replaces wrote, which have more fields. A file for another day, a missing
-/// or non-finite alpha, or a spread that doesn't cover exactly the scored names is refused, never filled in.
+/// or non-finite alpha, a spread that doesn't cover exactly the scored names, or a name that is there twice is refused, never filled in.
 pub fn read_scores(path: &Path, day: &str) -> Result<Scores, Fault> {
     #[derive(Deserialize)]
     struct File {
         schema_version: String,
         trading_day: String,
-        predicted_alpha: BTreeMap<String, f64>,
-        predicted_alpha_std: Option<BTreeMap<String, f64>>,
+        predicted_alpha: Named,
+        predicted_alpha_std: Option<Named>,
     }
-    let file: File = serde_json::from_slice(&std::fs::read(path)?)?;
+    let text = std::fs::read(path)?;
+    let file: File = named(&text)?;
     if file.schema_version != SCHEMA {
         return Err(Fault::Input("the scores are not arm_predictions.v1".into()));
     }
@@ -253,8 +265,8 @@ pub fn read_scores(path: &Path, day: &str) -> Result<Scores, Fault> {
         return Err(Fault::Input("the scores are for another day".into()));
     }
     let scores = Scores {
-        alpha: file.predicted_alpha,
-        spread: file.predicted_alpha_std,
+        alpha: file.predicted_alpha.0,
+        spread: file.predicted_alpha_std.map(|named| named.0),
     };
     scores.check()?;
     Ok(scores)
@@ -299,8 +311,13 @@ mod tests {
         ] {
             assert!(read(&with(alpha, more)).is_err(), "{alpha} {more}");
         }
+        // The other engine's reader is no less strict about it.
+        assert!(read(&with(r#"{"A":1.0,"A":2.0}"#, "")).is_err() && read_scores(&file, "2026-03-02").is_err());
+        assert!(read(&right).is_ok() && read_scores(&file, "2026-03-02").is_ok());
         // The right values in the right order.
         assert!(read(&format!(r#"["{SCHEMA}","2026-03-02",{{"A":1.0}},null,"one"]"#)).is_err());
+        std::fs::write(&file, format!(r#"["{SCHEMA}","2026-03-02",{{"A":1.0}},null]"#)).unwrap();
+        assert!(read_scores(&file, "2026-03-02").is_err());
         let fault = read(&with(r#"{"A":"secret"}"#, "")).unwrap_err();
         assert!(!fault.contains("secret"), "{fault}");
         std::fs::remove_file(file).unwrap();
