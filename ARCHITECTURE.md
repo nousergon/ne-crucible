@@ -12,6 +12,7 @@ One row per module. A new module adds its row.
 | `src/lineup.rs` | From what is known at the end of a day to the names that its book is made of, for recorded and real days alike |
 | `model/model.py` | Learning from one table and scoring another. It keeps no model. The only Python here |
 | `src/model.rs` | The files that go from one step to the next: a day's features and its scores |
+| `src/folds.rs` | Combinatorial purged cross-validation of sessions (López de Prado, *Advances in Financial Machine Learning*, chapters 7 and 12). Nothing calls it yet; the monthly choice between models will |
 | `src/collected.rs` | Reading a day from a local copy of ne-data's store: its publication, listed price history and company figures |
 | `src/company.rs` | The company inputs: their names, and what the filings say about each |
 | `src/features.rs` | The day's feature table, built from prices and company records exactly as Crucible builds it |

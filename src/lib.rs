@@ -6,6 +6,7 @@ pub mod calendar;
 pub mod collected;
 pub mod company;
 pub mod features;
+pub mod folds;
 pub mod funds;
 pub mod hard_risk;
 pub mod lineup;
