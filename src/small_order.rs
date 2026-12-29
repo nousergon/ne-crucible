@@ -8,7 +8,7 @@ use crate::orders::{ByName, Inputs, Plan, Refused, SHARE_ROUNDING, Side, known, 
 
 const DUST: f64 = 1e-6;
 
-/// What the portfolio left out, and what a buy must respect. All but the last three are weights.
+/// What the portfolio left out, and what a buy must respect. All but the last four are weights.
 #[derive(Clone, Debug, Deserialize)]
 pub struct LeftOut {
     /// Changes that were too small, as in `Book::left_out`. Above 0 is a buy.
@@ -22,6 +22,8 @@ pub struct LeftOut {
     pub forecasts: ByName<f64>,
     /// 1, or less after a fall.
     pub buy_multiplier: f64,
+    /// The book left out changes that are smaller. A share of the money.
+    pub band: f64,
     /// The band counts as at least this much money, because small orders cost more in fees than they are worth. A step
     /// or a room that is smaller still is taken as it is.
     pub band_least: f64,
@@ -46,6 +48,7 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
         ("cash_kept", left.cash_kept),
         ("largest", left.largest),
         ("buy_multiplier", left.buy_multiplier),
+        ("band", left.band),
         ("band_least", left.band_least),
     ])?;
     known("cash", left.cash)?;
@@ -58,7 +61,7 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
     for (_, name, step) in steps {
         known("a step", step)?;
         let weight = of.weights.get(name).copied().unwrap_or(0.0);
-        let size = step.abs().min(of.band.max(left.band_least / of.money));
+        let size = step.abs().min(left.band.max(left.band_least / of.money));
         let (side, size) = if step < 0.0 {
             (Side::Sell, size.min(weight))
         } else if left.eligible.contains(name)
@@ -80,7 +83,7 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
             weight - size
         };
         changed.weights.insert(name.clone(), weight);
-        changed.unbanded.insert(name.clone());
+        changed.kept.remove(name);
         // A step that the plan refuses, such as one of a name without a price, is passed over like any other.
         let Ok(changed) = plan(&changed) else { continue };
         let most = size * of.money * (1.0 + DUST);

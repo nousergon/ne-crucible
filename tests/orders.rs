@@ -38,7 +38,7 @@ fn read<T: DeserializeOwned>(case: &Value) -> T {
 
 /// The cases leave out what is empty. The code does not, so that nothing is forgotten in silence.
 fn inputs(case: &Value) -> Inputs {
-    let mut whole = json!({"ours": [], "unbanded": [], "forced": [], "no_buys": false, "closes": {}});
+    let mut whole = json!({"ours": [], "kept": [], "forced": [], "no_buys": false, "closes": {}});
     for (key, value) in case.as_object().unwrap() {
         whole[key] = value.clone();
     }
@@ -69,13 +69,12 @@ fn weights_become_other_orders_than_the_trader_makes() {
 
 #[test]
 fn money_or_a_limit_that_is_no_number_sells_or_buys_everything() {
-    let case = json!({"money": 1000.0, "band": 0.02, "max_order": 500.0, "max_session": 900.0, "gap": 0.2,
+    let case = json!({"money": 1000.0, "max_order": 500.0, "max_session": 900.0, "gap": 0.2,
         "weights": {"AAA": 0.1}, "held": {"AAA": 10}, "prices": {"AAA": 10.0}});
     let good = inputs(&case);
     let refuses = |what, bad: Inputs| assert_eq!(plan(&bad), Err(Refused::NotUsable(what)));
     let of = || good.clone();
     for n in [f64::NAN, f64::INFINITY, -1.0] {
-        refuses("band", Inputs { band: n, ..of() });
         refuses("max_order", Inputs { max_order: n, ..of() });
         refuses("max_session", Inputs { max_session: n, ..of() });
     }
@@ -85,7 +84,6 @@ fn money_or_a_limit_that_is_no_number_sells_or_buys_everything() {
     }
     // So near a stop would sell what hasn't fallen at all.
     refuses("gap", Inputs { gap: 1e-9, ..of() });
-    assert!(plan(&Inputs { band: 0.0, ..of() }).is_ok());
     let mut bad = good;
     bad.weights.insert("AAA".into(), f64::NAN);
     assert!(matches!(plan(&bad), Err(Refused::OverALimit(_))));
@@ -94,7 +92,7 @@ fn money_or_a_limit_that_is_no_number_sells_or_buys_everything() {
 #[test]
 fn a_price_or_a_holding_of_zero_counts_as_one() {
     let of = inputs(
-        &json!({"money": 1000.0, "band": 0.02, "max_order": 500.0, "max_session": 900.0, "gap": 0.2,
+        &json!({"money": 1000.0, "max_order": 500.0, "max_session": 900.0, "gap": 0.2,
         "weights": {"AAA": 1.0, "BBB": 0.0}, "held": {"AAA": 100, "BBB": 0, "CCC": 0},
         "prices": {"AAA": 10.0, "BBB": 1.0}, "closes": {"BBB": 9.0}, "forced": ["BBB"]}),
     );
@@ -110,7 +108,7 @@ fn a_price_or_a_holding_of_zero_counts_as_one() {
 #[test]
 fn a_buy_that_will_not_go_holds_back_a_sell() {
     let of = |more: Value| {
-        let mut whole = json!({"money": 1000.0, "band": 0.02, "max_order": 500.0, "max_session": 300.0, "gap": 0.2,
+        let mut whole = json!({"money": 1000.0, "max_order": 500.0, "max_session": 300.0, "gap": 0.2,
             "weights": {"AAA": 0.0, "BBB": 0.4}, "held": {"AAA": 30}, "prices": {"AAA": 10.0, "BBB": 10.0}});
         for (key, value) in more.as_object().unwrap() {
             whole[key] = value.clone();
@@ -128,7 +126,7 @@ fn a_buy_that_will_not_go_holds_back_a_sell() {
 #[test]
 fn a_sale_that_is_cut_leaves_more_in_the_book_than_it_may_hold() {
     let of = inputs(
-        &json!({"money": 1000.0, "band": 0.02, "max_order": 500.0, "max_session": 980.0, "gap": 0.2,
+        &json!({"money": 1000.0, "max_order": 500.0, "max_session": 980.0, "gap": 0.2,
         "weights": {"AAA": 0.0, "BBB": 0.3, "CCC": 0.5}, "held": {"AAA": 100},
         "prices": {"AAA": 10.0, "BBB": 10.0, "CCC": 30.0}}),
     );
@@ -152,7 +150,7 @@ fn a_sale_that_is_cut_leaves_more_in_the_book_than_it_may_hold() {
 fn a_share_that_costs_more_than_the_money_is_bought_or_kept() {
     let count = |money: f64, held: u64| {
         let of = inputs(
-            &json!({"money": money, "band": 0.0, "max_order": 1e6, "max_session": 1e6, "gap": 0.2,
+            &json!({"money": money, "max_order": 1e6, "max_session": 1e6, "gap": 0.2,
             "weights": {"AAA": 1.0}, "held": {"AAA": held}, "prices": {"AAA": 500.0}}),
         );
         plan(&of).unwrap().orders.iter().map(row).collect::<Vec<Value>>()
@@ -166,7 +164,7 @@ fn a_share_that_costs_more_than_the_money_is_bought_or_kept() {
 #[test]
 fn a_limit_that_is_met_exactly_counts_as_missed() {
     let of = inputs(
-        &json!({"money": 10050.0, "band": 0.02, "max_order": 1005.0, "max_session": 1005.0, "gap": 0.2,
+        &json!({"money": 10050.0, "max_order": 1005.0, "max_session": 1005.0, "gap": 0.2,
         "weights": {"AAA": 0.1, "BBB": 0.0}, "held": {"BBB": 10}, "prices": {"AAA": 10.05, "BBB": 8.08},
         "closes": {"BBB": 10.10}}),
     );
@@ -228,7 +226,7 @@ fn the_small_order_of_a_quiet_day_is_another() {
     });
     // The holding is a step below its weight, so its order would close that gap too and be larger than allowed.
     let behind = json!({"money": 100000.0, "band": 0.02, "max_order": 30000.0, "max_session": 90000.0, "gap": 0.2,
-        "weights": {"AAA": 0.1}, "held": {"AAA": 90}, "prices": {"AAA": 100.0}, "band_least": 1000.0,
+        "weights": {"AAA": 0.1}, "held": {"AAA": 90}, "kept": ["AAA"], "prices": {"AAA": 100.0}, "band_least": 1000.0,
         "steps": {"AAA": 0.015}, "cash": 0.9, "cash_kept": 0.0, "largest": 0.5, "eligible": ["AAA"],
         "forecasts": {"AAA": 0.1}, "buy_multiplier": 1.0});
     assert_eq!(small_order(&inputs(&behind), &read(&behind)), Ok(Small::Nothing));

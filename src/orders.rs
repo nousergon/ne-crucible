@@ -41,10 +41,8 @@ pub struct Inputs {
     pub prices: ByName<f64>,
     /// Names that an earlier order of ours bought. They may be sold when the book drops them.
     pub ours: BTreeSet<String>,
-    /// A smaller change of a name held is left alone. A share of the money.
-    pub band: f64,
-    /// Names whose change goes also inside the band.
-    pub unbanded: BTreeSet<String>,
+    /// Names whose weight the book leaves as it is. They keep their shares, whatever rounding makes of the weight.
+    pub kept: BTreeSet<String>,
     pub max_order: f64,
     pub max_session: f64,
     /// Hard risk sells them whole.
@@ -138,7 +136,6 @@ fn fit(weights: &ByName<f64>) -> Result<(), Refused> {
 pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     limits(&[
         ("money", of.money),
-        ("band", of.band),
         ("max_order", of.max_order),
         ("max_session", of.max_session),
         ("gap", of.gap),
@@ -182,12 +179,11 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
             continue;
         }
         let price = price(&of.prices, name).ok_or_else(|| Refused::NoPrice(name.clone()))?;
-        let wanted = shares(weight * of.money, price);
-        let step = wanted.abs_diff(held);
-        let stays = held > 0 && wanted > 0 && !of.unbanded.contains(name);
-        if stays && step as f64 * price < of.band * of.money - ROUNDING {
+        if of.kept.contains(name) {
             continue;
         }
+        let wanted = shares(weight * of.money, price);
+        let step = wanted.abs_diff(held);
         let most = shares(of.max_order, price);
         let (count, buy) = (step.min(most), wanted > held);
         let forced = of.forced.contains(name);
