@@ -30,7 +30,7 @@ pub struct Gone {
     /// Shares that can still be filled. For a stop of ours it is 0, because most stops never go. What one sold is in
     /// `paid`, like that of any sell.
     pub open: u64,
-    /// What its shares cost or brought that were filled today. Only of our own, because the limit is for those.
+    /// What its filled shares cost or brought. Only of our own, because the limit is for those.
     pub paid: f64,
     pub sized: Option<f64>,
 }

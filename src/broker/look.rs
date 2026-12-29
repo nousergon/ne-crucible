@@ -34,17 +34,19 @@ impl Look {
         self.held.keys().cloned().chain(ordered).collect()
     }
 
-    /// What orders take of the money and of the limit for `day`: our own of that day, and each open buy, whoever sent it
-    /// and when. `sized` has the price at which each buy or sell of the day was sized.
+    /// What orders take of the money and of the day's limit: our own, and each open buy, whoever sent it. `sized` has the
+    /// price at which each buy or sell of `day` was sized.
+    ///
+    /// Our own count whenever they went, because an old stop can sell today too. The broker doesn't say which day an old
+    /// order was filled, so all that was filled counts. That can only leave less to buy for, never more.
     pub fn gone(&self, day: &str, sized: &ByName<f64>) -> Vec<Gone> {
         let mut all = Vec::new();
-        for (key, of) in &self.orders {
-            let ours = key.as_ref().filter(|key| key.day == day);
+        for (ours, of) in &self.orders {
             if ours.is_none() && !(of.open && of.order.side == Side::Buy) {
                 continue;
             }
             // A stop of ours protects, and most never go. What one sold counts.
-            let may_go = of.open && !ours.is_some_and(|key| key.kind.is_stop());
+            let may_go = of.open && !ours.as_ref().is_some_and(|key| key.kind.is_stop());
             all.push(Gone {
                 side: of.order.side,
                 name: of.order.name.clone(),
@@ -55,7 +57,11 @@ impl Look {
                 } else {
                     0.0
                 },
-                sized: ours.and_then(|key| sized.get(&key.name)).copied(),
+                sized: ours
+                    .as_ref()
+                    .filter(|key| key.day == day)
+                    .and_then(|key| sized.get(&key.name))
+                    .copied(),
             });
         }
         all
@@ -133,10 +139,15 @@ mod tests {
             (ended(order(DAY, "AAA", Kind::Buy, 4)), Some((0, 200.0, Some(60.0)))),
             // A stop only by what it sold.
             (order(DAY, "BBB", Kind::Stop(1), 4), Some((0, 200.0, None))),
-            // An older one or one of somebody else only by what it may still buy.
-            (order(yesterday, "AAA", Kind::Buy, 4), Some((6, 0.0, None))),
+            // An old one of ours like one of today, but nobody knows at what price it was sized.
+            (order(yesterday, "AAA", Kind::Buy, 4), Some((6, 200.0, None))),
+            (order(yesterday, "AAA", Kind::Sell, 4), Some((6, 200.0, None))),
+            (
+                ended(order(yesterday, "AAA", Kind::Stop(1), 10)),
+                Some((0, 500.0, None)),
+            ),
+            // One of somebody else only by what it may still buy.
             (theirs(order(DAY, "AAA", Kind::Buy, 4)), Some((6, 0.0, None))),
-            (order(yesterday, "AAA", Kind::Sell, 4), None),
             (theirs(order(DAY, "AAA", Kind::Sell, 4)), None),
             (theirs(ended(order(DAY, "AAA", Kind::Buy, 4))), None),
         ] {
