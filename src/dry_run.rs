@@ -20,7 +20,7 @@ use crate::{
         summary::{self, Row, total},
     },
     calendar::Date,
-    collected,
+    collected::{self, Night},
     features::{self, Bar},
     hard_risk, model,
     morning::{Before, Morning, Rules},
@@ -81,6 +81,8 @@ struct Done {
     run: String,
     notes: Notes,
     cash: f64,
+    /// What came in before the session: dividends, the worth of spin-offs and parts of shares.
+    paid_out: f64,
     held: ByName<Held>,
     rows: Vec<Row>,
     look: Look,
@@ -144,20 +146,21 @@ struct Known<'a> {
     bars: &'a [Bar],
     splits_known: bool,
     volumes: &'a ByName<f64>,
-    /// So many shares one became over night.
-    became: &'a ByName<f64>,
+    /// What happened over night.
+    night: &'a ByName<Night>,
     /// Of the day itself.
     prices: &'a [Bar],
 }
 
 impl Known<'_> {
-    fn became(&self, name: &str) -> f64 {
-        self.became.get(name).copied().unwrap_or(1.0)
+    fn night(&self, name: &str) -> Night {
+        self.night.get(name).copied().unwrap_or(Night::QUIET)
     }
 
-    /// A price from before the day, in the shares of the day as all others are.
-    fn in_new_shares(&self, name: &str, price: f64) -> f64 {
-        price / self.became(name)
+    /// What a price from before the day is on the day, if nobody has traded since.
+    fn next(&self, name: &str, price: f64) -> f64 {
+        let night = self.night(name);
+        price * night.split * night.dividend
     }
 }
 
@@ -222,7 +225,7 @@ pub fn dry_run(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
         bars: &bars,
         splits_known,
         volumes: &volumes,
-        became: &collected::became(&published, on)?,
+        night: &collected::over_night(&published, on)?,
         prices: &prices,
     };
     let run = Uuid::new_v4().to_string();
@@ -247,6 +250,7 @@ pub fn dry_run(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
         orders = total.orders,
         bought = total.bought,
         sold = total.sold,
+        paid_out = done.paid_out,
         worth_before = done.look.worth_before,
         "traded"
     );
@@ -300,23 +304,27 @@ fn trade(
     run_id: String,
 ) -> Result<Done, Fault> {
     let Prices { ways, closes, priced } = prices(of, last);
-    let mut cash = last.map_or(limits.cash, |last| last.cash);
+    let mut paid_out = 0.0;
     // Before the session a broker turns a holding and its stop into the new shares.
     let mut before: ByName<Held> = ByName::new();
     for (name, held) in last.into_iter().flat_map(|last| &last.held) {
-        let price = |price: f64| of.in_new_shares(name, price);
+        let night = of.night(name);
+        // A dividend changes neither what a holding cost nor its stop.
+        let price = |price: f64| price * night.split;
         let first = ways.get(name).map(|way| way.first);
         let first = first.ok_or_else(|| Fault::Input("a holding never had a price".into()))?;
-        let all = held.shares as f64 * of.became(name);
+        let old = held.shares as f64;
+        paid_out += old * held.price * night.paid();
+        let all = old * night.shares;
         // A part of a share is paid out.
         let whole = (all + 1e-6).floor();
-        cash += (all - whole).max(0.0) * first;
+        paid_out += (all - whole).max(0.0) * first;
         if whole > 0.0 {
             let stop = held.stop.map(|stop| Stop {
                 price: price(stop.price),
                 ..stop
             });
-            let (shares, cost, price) = (whole as u64, price(held.cost), price(held.price));
+            let (shares, cost, price) = (whole as u64, price(held.cost), of.next(name, held.price));
             before.insert(
                 name.clone(),
                 Held {
@@ -331,6 +339,7 @@ fn trade(
     let shares = before.iter().map(|(name, of)| (name.clone(), of.shares)).collect();
     let paid = before.iter().map(|(name, of)| (name.clone(), of.cost)).collect();
     let clock = Clock::new(OPEN, USUAL_CLOSE);
+    let cash = last.map_or(limits.cash, |last| last.cash) + paid_out;
     let mut market = Market::new(ACCOUNT, cash, shares, ways, &clock)?.with_paid(paid);
     let mut old = BTreeSet::new();
     for (name, of) in &before {
@@ -487,6 +496,7 @@ fn trade(
         run: run_id,
         notes,
         cash: market.account()?.cash,
+        paid_out,
         held,
         rows,
         look,
@@ -506,10 +516,10 @@ fn prices(of: &Known, last: Option<&Done>) -> Prices {
     // What a holding was worth at the end of the last session is newer than a price of an earlier day.
     let since = last.map(|last| last.notes.day.to_string()).unwrap_or_default();
     let held = last.into_iter().flat_map(|last| &last.held);
-    let newest = held.map(|(name, held)| (name.clone(), (&*since, of.in_new_shares(name, held.price))));
+    let newest = held.map(|(name, held)| (name.clone(), (&*since, of.next(name, held.price))));
     let mut newest: ByName<(&str, f64)> = newest.collect();
     for bar in of.went.iter().filter(|bar| is_price(bar.close)) {
-        let close = of.in_new_shares(&bar.ticker, bar.close);
+        let close = of.next(&bar.ticker, bar.close);
         let newest = newest.entry(bar.ticker.clone()).or_insert((&bar.day, close));
         if *bar.day >= *newest.0 {
             *newest = (&bar.day, close);
@@ -574,9 +584,9 @@ mod tests {
         traded_after(&[], true, day, last, bars, prices)
     }
 
-    /// So many shares one became over night, and whether the vendor announced it.
+    /// What happened over night, and whether the vendor announced it.
     fn traded_after(
-        became: &[(&str, f64)],
+        night: &[(&str, Night)],
         announced: bool,
         day: &str,
         last: Option<&Done>,
@@ -605,16 +615,13 @@ mod tests {
                 .iter()
                 .map(|(name, of)| ((*name).to_owned(), bar(day, name, *of))),
         );
-        let became: ByName<f64> = became
-            .iter()
-            .map(|(name, shares)| ((*name).to_owned(), *shares))
-            .collect();
+        let night: ByName<Night> = night.iter().map(|(name, night)| ((*name).to_owned(), *night)).collect();
         let went = bars;
         let mut bars = went.to_vec();
         for bar in bars.iter_mut().filter(|_| announced) {
-            let shares = became.get(&bar.ticker).unwrap_or(&1.0);
+            let split = night.get(&bar.ticker).map_or(1.0, |night| night.split);
             for price in [&mut bar.high, &mut bar.low, &mut bar.close] {
-                *price /= shares;
+                *price *= split;
             }
         }
         let known = Known {
@@ -629,7 +636,7 @@ mod tests {
             went,
             bars: &bars,
             splits_known: announced,
-            became: &became,
+            night: &night,
             volumes: &names.into_iter().map(|name| (name, 1.0)).collect(),
             prices: &today.into_values().collect::<Vec<_>>(),
         };
@@ -703,7 +710,12 @@ mod tests {
         for name in ["AAA", "BBB", "CCC", "FUND"] {
             bars.push(bar(FIRST, name, [10.0; 3]));
         }
-        let split = [("AAA", 2.0), ("BBB", 1.0 / 16.0)];
+        let one = |shares: f64| Night {
+            shares,
+            split: 1.0 / shares,
+            dividend: 1.0,
+        };
+        let split = [("AAA", one(2.0)), ("BBB", one(1.0 / 16.0))];
         let went = [("AAA", [5.0; 3]), ("BBB", [160.0; 3])];
         let second = traded_after(&split, true, SECOND, Some(&first), &bars, &went)?;
         let now = second.held["AAA"];
@@ -721,6 +733,26 @@ mod tests {
         let went = [("AAA", [f64::NAN; 3]), ("BBB", [160.0; 3])];
         let still = traded_after(&split, false, SECOND, Some(&first), &bars, &went)?.held["AAA"];
         assert_eq!((still.shares, still.price, still.stop.unwrap().price), (100, 5.0, 4.5));
+
+        // One pays a twentieth. The other becomes two companies, and the broker counts what it cost and its stop anew. Neither
+        // has a price on the day, so the book is worth as much as before.
+        let pays = Night {
+            dividend: 0.95,
+            ..Night::QUIET
+        };
+        let spins = Night {
+            split: 0.75,
+            ..Night::QUIET
+        };
+        let went = [("AAA", [f64::NAN; 3]), ("BBB", [f64::NAN; 3])];
+        let night = [("AAA", pays), ("BBB", spins)];
+        let third = traded_after(&night, true, SECOND, Some(&first), &bars, &went)?;
+        assert!((third.paid_out - 25.0 - 100.0).abs() < 1e-9 && third.cash == first.cash + third.paid_out);
+        let of = |name: &str| {
+            let of = third.held[name];
+            (of.shares, of.cost, of.price, of.stop.unwrap().price)
+        };
+        assert_eq!((of("AAA"), of("BBB")), ((50, 10.0, 9.5, 9.0), (40, 7.5, 7.5, 6.75)));
         Ok(())
     }
 
