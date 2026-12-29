@@ -16,6 +16,7 @@ pub mod morning;
 pub mod opening;
 pub mod orders;
 pub mod portfolio;
+pub mod ranked;
 pub mod rankings;
 pub mod recipe;
 pub mod recorded;
