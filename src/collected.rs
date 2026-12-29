@@ -472,8 +472,7 @@ pub fn funds(store: &Path, published: &Published) -> Result<BTreeMap<String, fea
     let on = date(&published.day)?;
     let Collected { days, since } = json(&store, "holdings.json", "holdings")?;
     let none = || Fault::Input("collected holdings: not all days of two quarters are there".into());
-    // The newest quarter whose reports were all due before this day. Its own reports come later in the evening.
-    let quarter = on.days_later(-funds::FILING_DAYS - 1).newest_quarter_end();
+    let quarter = funds::newest(on)?;
     let before = quarter.quarter_end_before().ok_or_else(none)?;
 
     let register = register(&store)?;
@@ -481,11 +480,11 @@ pub fn funds(store: &Path, published: &Published) -> Result<BTreeMap<String, fea
     let mut papers = Vec::new();
     let mut seen = BTreeSet::new();
     for end in [before, quarter] {
-        let last = end.days_later(funds::FILING_DAYS);
+        let last = funds::due(end)?;
         if since > end.next() || !days.keys().next_back().is_some_and(|newest| *newest >= last) {
             return Err(none());
         }
-        for day in (1..=funds::FILING_DAYS).map(|after| end.days_later(after)) {
+        for day in (1..=last.days_since(end)).map(|after| end.days_later(after)) {
             match days.get(&day) {
                 Some(Day::Listed { reports, failed: false }) => {
                     let (of_day, mut accessions) = day_papers(&store, day, &stocks)?;

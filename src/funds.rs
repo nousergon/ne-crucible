@@ -1,16 +1,35 @@
 //! Counting, from the 13F reports themselves, how many funds raised and cut their holding of each stock.
 //!
 //! A fund's report for a quarter is its last base report (anything but `NEW HOLDINGS`) plus the `NEW HOLDINGS`
-//! reports filed after it. A report filed more than 45 days after its period is ignored completely.
+//! reports filed after it. A report filed after the day on which it was due is ignored completely.
 
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use crate::{Fault, calendar::Date, features};
 
-/// A report is due within this many days of its period's end.
-pub(crate) const FILING_DAYS: i64 = 45;
+/// The last day for a report of the quarter with this end: 45 days after it, or the next working day of the SEC. Of its
+/// holidays only Presidents' Day can come then, and the exchange is closed on it too.
+pub(crate) fn due(end: Date) -> Result<Date, Fault> {
+    let mut due = end.days_later(45);
+    while !due.is_trading_day()? {
+        due = due.next();
+    }
+    Ok(due)
+}
+
 const NEW_HOLDINGS: &str = "NEW HOLDINGS";
 const SHARE_KIND: &str = "SH";
+
+/// The end of the newest quarter whose reports were all due before this day. The day's own come later in the evening.
+pub(crate) fn newest(on: Date) -> Result<Date, Fault> {
+    let newest = on.newest_quarter_end();
+    if due(newest)? < on {
+        return Ok(newest);
+    }
+    // The one before it was due while this one ran.
+    let before = newest.quarter_end_before();
+    before.ok_or_else(|| Fault::Input("this is no end of a quarter".into()))
+}
 
 /// One row of one report.
 #[derive(Clone, Debug)]
@@ -83,7 +102,7 @@ pub fn counts(papers: &[Paper], quarter: &str, before: &str) -> Result<BTreeMap<
                     accepted: paper.accepted,
                     accession: paper.accession.as_str(),
                     amendment: paper.amendment.as_deref(),
-                    late: filed_date.days_since(period_date) > FILING_DAYS,
+                    late: filed_date > due(period_date)?,
                     holdings: BTreeMap::new(),
                 };
                 add_row(&mut report, paper);
@@ -240,11 +259,27 @@ mod tests {
     }
 
     #[test]
+    fn a_report_that_was_due_after_a_weekend_is_late() {
+        // The first is on a Saturday before Presidents' Day.
+        for (end, last) in [
+            (BEFORE, "2026-02-17"),
+            (QUARTER, "2026-05-15"),
+            ("2026-09-30", "2026-11-16"),
+        ] {
+            let (end, last) = (Date::parse(end).unwrap(), Date::parse(last).unwrap());
+            assert_eq!(due(end).unwrap(), last);
+            // All of its reports are there on the day after.
+            assert_eq!(newest(last).unwrap(), end.quarter_end_before().unwrap());
+            assert_eq!(newest(last.next()).unwrap(), end);
+        }
+    }
+
+    #[test]
     fn a_quarter_of_which_nothing_counts_passes_for_one_without_moves() {
         let timely = paper(&[1], "quarter", None, QUARTER, "2026-05-01", "AAA", 100.0);
         let before = |filed| paper(&[1], "before", None, BEFORE, filed, "AAA", 100.0);
-        assert!(counts(&[before("2026-02-14"), timely.clone()], QUARTER, BEFORE).is_ok());
-        let late = [before("2026-02-15"), timely.clone()];
+        assert!(counts(&[before("2026-02-17"), timely.clone()], QUARTER, BEFORE).is_ok());
+        let late = [before("2026-02-18"), timely.clone()];
         for papers in [&late[..], &[timely], &[before("2026-02-10")]] {
             assert!(counts(papers, QUARTER, BEFORE).is_err());
         }
