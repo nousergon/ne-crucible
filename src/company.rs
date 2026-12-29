@@ -120,11 +120,8 @@ pub fn reads(concept: &str) -> bool {
 
 /// A company that reports no more isn't kept at its last numbers for longer than this.
 const OLDEST: i64 = 400;
-/// The days of a year and of a quarter. Many companies count in weeks.
+/// The days of a year. Many companies count in weeks.
 const YEAR: std::ops::RangeInclusive<i64> = 350..=380;
-const QUARTER: std::ops::RangeInclusive<i64> = 80..=100;
-/// From the end of the first to the end of the last of four quarters in a row.
-const FOUR_QUARTERS: std::ops::RangeInclusive<i64> = 255..=290;
 /// No growth above this is believed.
 const MOST_GROWTH: f64 = 2.0;
 
@@ -191,7 +188,7 @@ impl Known<'_> {
     fn year(&self, names: &[&str]) -> f64 {
         let spans = self.spans(names, "USD");
         match spans.last() {
-            Some(end) if self.recent(end) => spans.four_quarters().or_else(|| spans.year_to_date()).unwrap_or(NAN),
+            Some(end) if self.recent(end) => spans.twelve_months().unwrap_or(NAN),
             _ => NAN,
         }
     }
@@ -229,12 +226,15 @@ impl Known<'_> {
             let series = self.series(names, "USD");
             series.get(&(None, day)).map(|(value, _)| *value)
         };
-        let short = of(BORROWED_SHORT).unwrap_or(0.0) + of(PAPER).unwrap_or(0.0);
+        let sum = |a: Option<f64>, b: Option<f64>| a.map_or(b, |a| Some(a + b.unwrap_or(0.0)));
+        // Who has no short-term debt doesn't say so.
+        let short = sum(of(BORROWED_SHORT), of(PAPER));
+        let short = short
+            .or_else(|| Some((of(ALL_SOON)? - of(SOON)?).max(0.0)))
+            .unwrap_or(0.0);
         let parts = || {
-            Some(match (of(LATER)?, of(SOON), of(ALL_SOON)) {
-                (later, None, Some(all_soon)) => later + all_soon,
-                (later, soon, _) => later + soon.unwrap_or(0.0) + short,
-            })
+            let soon = of(ALL_SOON).unwrap_or_else(|| of(SOON).unwrap_or(0.0) + short);
+            of(LATER).map(|later| later + soon)
         };
         let long = |names| of(names).map(|long| long + short);
         let all = of(ALL_DEBT).or_else(|| long(LONG)).or_else(parts);
@@ -250,11 +250,11 @@ impl Known<'_> {
             .map_or(NAN, |(count, filed)| count * shares_since(splits, filed, self.on))
     }
 
-    /// Nothing at all about dividends means that it pays none, if it reports the rest.
-    fn dividends(&self, income: f64) -> f64 {
+    /// A cash flow statement of twelve months without a line about dividends says that there were none.
+    fn dividends(&self) -> f64 {
         match self.spans(DIVIDENDS, "USD").last() {
             Some(end) if self.recent(end) => self.year(DIVIDENDS),
-            _ if income.is_nan() => NAN,
+            _ if self.year(FROM_OPERATIONS).is_nan() => NAN,
             _ => 0.0,
         }
     }
@@ -271,42 +271,9 @@ impl Spans {
         self.0.keys().map(|(_, end)| *end).max()
     }
 
-    /// The year or the four quarters after which nothing newer came. The later quarters of a year are often
-    /// only in sums since its start.
-    fn four_quarters(&self) -> Option<f64> {
-        let mut quarters: BTreeMap<Date, f64> = BTreeMap::new();
-        let mut years: BTreeMap<Date, f64> = BTreeMap::new();
-        for ((start, end), (value, _)) in &self.0 {
-            if QUARTER.contains(&length(*start, *end)) {
-                quarters.insert(*end, *value);
-            }
-            if YEAR.contains(&length(*start, *end)) {
-                years.insert(*end, *value);
-            }
-        }
-        // In order of their start, and with the same start in order of their end.
-        for (((start, end), (value, _)), ((next_start, next_end), (next, _))) in
-            self.0.iter().zip(self.0.iter().skip(1))
-        {
-            if start == next_start && QUARTER.contains(&next_end.days_since(*end)) {
-                quarters.entry(*next_end).or_insert(next - value);
-            }
-        }
-        let newest = self.last()?;
-        if let Some(year) = years.get(&newest) {
-            return Some(*year);
-        }
-        let last: Vec<(&Date, &f64)> = quarters.iter().rev().take(4).collect();
-        let [(end, _), _, _, (oldest, _)] = last.as_slice() else {
-            return None;
-        };
-        let in_a_row = **end == newest && FOUR_QUARTERS.contains(&newest.days_since(**oldest));
-        in_a_row.then(|| last.iter().map(|(_, value)| **value).sum())
-    }
-
-    /// The last whole year, with what this year has so far in place of the same months of last year. For companies
-    /// whose quarters are of 12 and 16 weeks.
-    fn year_to_date(&self) -> Option<f64> {
+    /// The twelve months until the newest end: a whole year, or the last whole year with what this year has so far in place
+    /// of the same months of last year. Each report has these three sums, however long the quarters of a company are.
+    fn twelve_months(&self) -> Option<f64> {
         let end = self.last()?;
         let (&(start, _), (so_far, _)) = self
             .0
@@ -370,13 +337,16 @@ pub fn figures(facts: &[Fact], on: Date, close: f64, splits: &[Split]) -> BTreeM
         ("revenue_growth_3y_ratio", known.growth(REVENUE, "USD", 3, &[])),
         ("eps_growth_3y_ratio", known.growth(PER_SHARE, "USD/shares", 3, splits)),
         ("capex_growth_5y_ratio", known.growth(INVESTED, "USD", 5, &[])),
-        ("payout_ratio", over(known.dividends(income), income).clamp(0.0, 2.0)),
+        ("payout_ratio", over(known.dividends(), income).clamp(0.0, 2.0)),
     ])
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::features::{COMPANY_COLUMNS, SECTOR_AGE};
 
     const ON: &str = "2026-12-24";
 
@@ -416,14 +386,12 @@ mod tests {
         }
     }
 
-    fn quarters(concept: &str, value: f64) -> Vec<Fact> {
+    /// Twelve months until the end of September, as a report has them.
+    fn months(concept: &str, value: f64) -> Vec<Fact> {
         vec![
-            over(concept, "2026-07-01", "2026-09-30", value),
-            over(concept, "2026-04-01", "2026-06-30", value),
-            over(concept, "2026-01-01", "2026-03-31", value),
-            // The last quarter of a year is only in sums.
-            over(concept, "2025-01-01", "2025-09-30", 3.0 * value),
-            over(concept, "2025-01-01", "2025-12-31", 4.0 * value),
+            over(concept, "2026-01-01", "2026-09-30", 0.75 * value),
+            over(concept, "2025-01-01", "2025-09-30", 0.75 * value),
+            over(concept, "2025-01-01", "2025-12-31", value),
         ]
     }
 
@@ -440,7 +408,7 @@ mod tests {
 
     #[test]
     fn a_filing_counted_before_its_day_or_an_old_word_after_a_correction() {
-        let mut facts = quarters("NetIncomeLoss", 5.0);
+        let mut facts = months("NetIncomeLoss", 20.0);
         facts.push(at("StockholdersEquity", 100.0));
         assert_eq!(figure(&facts, "roe_ratio"), 0.2);
         let mut corrected = at("StockholdersEquity", 50.0);
@@ -453,37 +421,41 @@ mod tests {
 
     #[test]
     fn a_company_that_changes_the_name_of_a_number_loses_its_past() {
-        let mut facts = quarters("SalesRevenueNet", 5.0);
+        let mut facts = months("SalesRevenueNet", 20.0);
         facts[0].concept = "us-gaap:Revenues".into();
         assert_eq!(known(&facts).year(REVENUE), 20.0);
-        // Both names for one quarter: the first in our list counts, however new the other is.
-        facts.push(over("SalesRevenueNet", "2026-07-01", "2026-09-30", 7.0));
+        // Both names for the same months: the first in our list counts, however new the other is.
+        facts.push(over("SalesRevenueNet", "2026-01-01", "2026-09-30", 7.0));
         assert_eq!(known(&facts).year(REVENUE), 20.0);
     }
 
     #[test]
-    fn a_year_of_quarters_that_do_not_follow_each_other() {
-        let mut facts = quarters("NetIncomeLoss", 5.0);
-        facts.remove(1);
+    fn a_year_with_a_gap_or_with_months_that_count_twice() {
+        let whole = months("NetIncomeLoss", 20.0);
+        for missing in 0..whole.len() {
+            let mut facts = whole.clone();
+            facts.remove(missing);
+            // Without the new months the last whole year is the newest.
+            let year = known(&facts).year(INCOME);
+            assert!(if missing == 0 { year == 20.0 } else { year.is_nan() }, "{missing}");
+        }
+        // The same months of last year aren't there, only fewer.
+        let mut facts = whole.clone();
+        facts[1].end = date("2025-06-30");
         assert!(known(&facts).year(INCOME).is_nan());
     }
 
     #[test]
-    fn a_company_with_quarters_of_twelve_weeks_has_no_year() {
-        let facts = [
-            over("NetIncomeLoss", "2025-08-31", "2026-08-29", 100.0),
-            over("NetIncomeLoss", "2025-08-31", "2025-11-22", 20.0),
-            over("NetIncomeLoss", "2026-08-30", "2026-11-21", 25.0),
-        ];
-        assert_eq!(known(&facts).year(INCOME), 105.0);
-        // Its first quarter has 16 weeks.
-        let long = [
-            over("NetIncomeLoss", "2025-08-31", "2026-08-29", 100.0),
-            over("NetIncomeLoss", "2025-08-31", "2025-12-20", 20.0),
-            over("NetIncomeLoss", "2026-08-30", "2026-12-19", 25.0),
-        ];
-        assert_eq!(known(&long).year(INCOME), 105.0);
-        assert!(known(&facts[1..]).year(INCOME).is_nan());
+    fn a_company_that_counts_in_weeks_has_no_year() {
+        // A first quarter of 12 weeks, and one of 16.
+        for (then, now) in [("2025-11-22", "2026-11-21"), ("2025-12-20", "2026-12-19")] {
+            let facts = [
+                over("NetIncomeLoss", "2025-08-31", "2026-08-29", 100.0),
+                over("NetIncomeLoss", "2025-08-31", then, 20.0),
+                over("NetIncomeLoss", "2026-08-30", now, 25.0),
+            ];
+            assert_eq!(known(&facts).year(INCOME), 105.0);
+        }
     }
 
     #[test]
@@ -498,14 +470,16 @@ mod tests {
 
     #[test]
     fn no_word_about_dividends_read_as_none_when_nothing_else_is_known() {
-        let mut facts = quarters("NetIncomeLoss", 5.0);
+        let mut facts = months("NetIncomeLoss", 20.0);
+        // Its cash flow isn't known, so nobody can say that it pays none.
+        assert!(figure(&facts, "payout_ratio").is_nan());
+        facts.extend(months("NetCashProvidedByUsedInOperatingActivities", 30.0));
         assert_eq!(figure(&facts, "payout_ratio"), 0.0);
-        facts.extend(quarters("PaymentsOfDividends", 1.0));
+        facts.extend(months("PaymentsOfDividends", 4.0));
         assert_eq!(figure(&facts, "payout_ratio"), 0.2);
         // It pays, but how much in a year isn't known.
-        facts.remove(6);
+        facts.pop();
         assert!(figure(&facts, "payout_ratio").is_nan());
-        assert!(figure(&[], "payout_ratio").is_nan());
     }
 
     #[test]
@@ -523,7 +497,12 @@ mod tests {
             115.0
         );
         assert_eq!(debt(&[(later, 100.0), (short, 5.0), ("DebtCurrent", 15.0)]), 115.0);
+        assert_eq!(debt(&[(later, 100.0), (soon, 10.0), ("DebtCurrent", 15.0)]), 115.0);
         assert_eq!(debt(&[("LongTermDebt", 110.0), (later, 100.0), (short, 5.0)]), 115.0);
+        assert_eq!(
+            debt(&[("LongTermDebt", 110.0), (soon, 10.0), ("DebtCurrent", 15.0)]),
+            115.0
+        );
         // Nobody says anything, or only short-term debt: that isn't the same as none.
         assert!(debt(&[]).is_nan() && debt(&[(short, 5.0)]).is_nan());
         // A number of an older balance sheet.
@@ -534,7 +513,7 @@ mod tests {
 
     #[test]
     fn a_split_that_changes_what_a_company_is_worth_or_how_it_grows() {
-        let mut facts = quarters("NetIncomeLoss", 5.0);
+        let mut facts = months("NetIncomeLoss", 20.0);
         facts.push(shares(30.0));
         for (start, end, earned) in [("2022-01-01", "2022-12-31", 8.0), ("2025-01-01", "2025-12-31", 8.0)] {
             facts.push(Fact {
@@ -560,7 +539,7 @@ mod tests {
 
     #[test]
     fn a_ratio_to_nothing_or_less_that_looks_like_a_number() {
-        let mut facts = quarters("NetIncomeLoss", -5.0);
+        let mut facts = months("NetIncomeLoss", -20.0);
         facts.push(at("StockholdersEquity", -100.0));
         for name in [
             "roe_ratio",
@@ -570,16 +549,23 @@ mod tests {
         ] {
             assert!(figure(&facts, name).is_nan(), "{name}");
         }
-        let mut nothing = quarters("NetIncomeLoss", 0.0);
+        let mut nothing = months("NetIncomeLoss", 0.0);
         nothing.extend([at("StockholdersEquity", 0.0), shares(100.0)]);
         assert!(figure(&nothing, "pe_div30_ratio").is_nan());
         assert!(figure(&nothing, "pb_div5_ratio").is_nan());
-        let mut worthless = quarters("NetCashProvidedByUsedInOperatingActivities", 5.0);
-        worthless.extend(quarters("PaymentsToAcquirePropertyPlantAndEquipment", 1.0));
+        let mut worthless = months("NetCashProvidedByUsedInOperatingActivities", 20.0);
+        worthless.extend(months("PaymentsToAcquirePropertyPlantAndEquipment", 4.0));
         worthless.push(shares(100.0));
         assert_eq!(figure(&worthless, "fcf_yield_ratio"), 0.016);
         worthless.last_mut().unwrap().value = 0.0;
         assert!(figure(&worthless, "fcf_yield_ratio").is_nan());
+    }
+
+    #[test]
+    fn a_figure_that_the_features_need_and_nobody_computes() {
+        let ours = figures(&[], date(ON), 10.0, &[]);
+        let theirs = COMPANY_COLUMNS.into_iter().filter(|name| *name != SECTOR_AGE);
+        assert_eq!(ours.into_keys().collect::<BTreeSet<_>>(), theirs.collect());
     }
 
     #[test]
