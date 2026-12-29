@@ -126,12 +126,12 @@ def ended(folder: Path, program: str) -> tuple[int, str, str]:
 def test_a_library_writes_what_it_was_given_past_the_program(tmp_path: Path) -> None:
     with pytest.raises(lightgbm.basic.LightGBMError):
         run(tmp_path, "lightgbm", TREES | {"learning_rate": -7.0})
-    assert ended(tmp_path, model.__file__) == (1, "", "the model failed: LightGBMError\n")
+    assert ended(tmp_path, model.__file__) == (3, "", "the model failed: LightGBMError\n")
     (tmp_path / "recipe").write_text("[]")
-    assert ended(tmp_path, model.__file__) == (1, "", "a recipe is a kind, params and columns\n")
+    assert ended(tmp_path, model.__file__) == (3, "", "a recipe is a kind, params and columns\n")
 
 
 def test_a_library_that_is_not_there_shows_where_the_program_is(tmp_path: Path) -> None:
     (tmp_path / "lightgbm.py").write_text("raise ImportError('a path')")
     shutil.copy(model.__file__, tmp_path / "model.py")
-    assert ended(tmp_path, str(tmp_path / "model.py")) == (1, "", "the model failed: ImportError\n")
+    assert ended(tmp_path, str(tmp_path / "model.py")) == (3, "", "the model failed: ImportError\n")

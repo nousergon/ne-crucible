@@ -3,9 +3,9 @@
 //!
 //! The archive is a folder:
 //! - `features/DAY.parquet`: the table of `write-features`, one file for each trading day
-//! - `scores/NAME/DAY.json`: what the recipe scored for that day, read by `model::read_scores`
+//! - `scores/NAME/DAY.json`: what the recipe scored for that day, read by `model::read_scores`, and beside them `recipe.json`, the
+//!   `spec` of the recipe that they are from
 //! - `learned/NAME/DAY.parquet`: the table that it learns from, from the end of that day until the next one
-//! - `recipes/NAME.json`: the recipe as it was when its name was first used
 //!
 //! Nothing in it is ever written over. A model is never kept, because `model/model.py` makes the same one from the same
 //! table again.
@@ -31,6 +31,8 @@ use crate::{
 /// How each stock moved in a session, in logarithms, with splits and dividends taken out.
 const MOVED: &str = "return_1d_log_return";
 const LABEL: &str = "label";
+/// Beside a recipe's scores: the recipe that they are from.
+const RECIPE: &str = "recipe.json";
 
 fn fault(text: &str) -> Fault {
     Fault::Input(text.into())
@@ -148,9 +150,23 @@ impl Archive {
 
     /// Scores the day's stocks by this recipe, and before that by those it learns from.
     pub fn score(&self, name: &str, day: Date) -> Result<Done, Fault> {
+        self.score_alone(name, day).map_err(|found| match found {
+            Fault::Input(_) | Fault::Rule(_) | Fault::Solver(_) => found,
+            Fault::File(found) => Fault::Input(format!("a file can't be used: {:?}", found.kind())),
+            // A library's own words can quote a file.
+            Fault::Json(_) | Fault::Yaml(_) | Fault::Parquet(_) | Fault::Arrow(_) => fault("a file can't be read"),
+        })
+    }
+
+    fn score_alone(&self, name: &str, day: Date) -> Result<Done, Fault> {
         if !day.is_trading_day()? {
             return Err(fault("scores are for a trading day"));
         }
+        // Two runs at a time could both learn anew. The system ends the lock with this run, also if it dies.
+        let locked = fs::File::open(&self.folder)?;
+        locked
+            .try_lock()
+            .map_err(|_| fault("the archive can't be locked: another run may use it"))?;
         let mut done = Done::default();
         self.score_after(name, day, &mut Vec::new(), &mut done)?;
         Ok(done)
@@ -160,41 +176,64 @@ impl Archive {
         if asking.iter().any(|other| other == name) {
             return Err(fault("a recipe learns from itself"));
         }
-        let recipe = self.recipe(name)?;
-        let out = self.file("scores", name, day);
-        if out.try_exists()? {
-            return Ok(());
-        }
+        let (recipe, spec) = self.recipe(name)?;
         asking.push(name.into());
         for other in recipe.others()? {
             self.score_after(other, day, asking, done)?;
         }
         asking.pop();
+        if self.is_scored(name, day)? {
+            self.scores(name, day)?;
+            return Ok(());
+        }
 
         let mut rows = self.rows(&recipe, day)?;
         let all = rows.len();
         rows.retain(|_, values| values.iter().all(|value| value.is_finite()));
         enough(all - rows.len(), all, &recipe)?;
-        let scores = if recipe.estimator.kind == "fixed_linear" {
-            Scores {
-                alpha: formula(&recipe, &rows)?,
-                spread: None,
-            }
+        let (scores, table) = if recipe.estimator.kind == "fixed_linear" {
+            let alpha = formula(&recipe, &rows)?;
+            (Scores { alpha, spread: None }, None)
         } else {
-            let learned = self.learned(name, &recipe, day, done)?;
-            self.ask(&learned, &recipe, &rows)?
+            let (table, learned) = self.learned(name, &recipe, day)?;
+            (self.ask(&table, &recipe, &rows)?, learned.map(|rows| (table, rows)))
         };
+
+        scores.check()?;
+        // Only what worked is kept, so a recipe that doesn't can still be corrected under its name.
+        let folder = self.of("scores", name);
+        fs::create_dir_all(&folder)?;
+        if !folder.join(RECIPE).try_exists()? {
+            model::save(&folder.join(RECIPE), &serde_json::to_vec(&spec)?)?;
+        }
+        if let Some((table, rows)) = table {
+            let folder = self.of("learned", name);
+            fs::create_dir_all(&folder)?;
+            model::save(&folder.join(format!("{day}.parquet")), &table)?;
+            done.learned.push((name.into(), rows));
+        }
         done.scored.push((name.into(), scores.alpha.len()));
-        made(&out)?;
-        model::write_scores(&out, &day.to_string(), scores)
+        model::write_scores(&folder.join(format!("{day}.json")), &day.to_string(), scores)
     }
 
-    fn file(&self, what: &str, name: &str, day: Date) -> PathBuf {
-        self.folder.join(what).join(name).join(format!("{day}.json"))
+    fn of(&self, what: &str, name: &str) -> PathBuf {
+        self.folder.join(what).join(name)
+    }
+
+    fn is_scored(&self, name: &str, day: Date) -> Result<bool, Fault> {
+        Ok(self.of("scores", name).join(format!("{day}.json")).try_exists()?)
+    }
+
+    fn scores(&self, name: &str, day: Date) -> Result<BTreeMap<String, f64>, Fault> {
+        let file = self.of("scores", name).join(format!("{day}.json"));
+        let scores = model::read_scores(&file, &day.to_string());
+        Ok(scores
+            .map_err(|_| Fault::Input(format!("the scores of {day} can't be used")))?
+            .alpha)
     }
 
     /// Reads a recipe. A recipe that changes is another one and needs another name, or its past scores wouldn't be its own.
-    fn recipe(&self, name: &str) -> Result<Recipe, Fault> {
+    fn recipe(&self, name: &str) -> Result<(Recipe, Value), Fault> {
         #[derive(Deserialize)]
         struct File {
             name: String,
@@ -211,18 +250,15 @@ impl Archive {
         if file.name != name {
             return Err(fault("a recipe has another name than its file"));
         }
-        let first = self.folder.join("recipes").join(format!("{name}.json"));
-        if !first.try_exists()? {
-            made(&first)?;
-            model::save(&first, &serde_json::to_vec(&file.spec)?)?;
-        }
-        if serde_json::from_slice::<Value>(&fs::read(&first)?)? != file.spec {
-            return Err(fault(
-                "a recipe changed since its name was first used: give it another name",
-            ));
+        let past = self.of("scores", name);
+        if past.try_exists()? {
+            let first = fs::read(past.join(RECIPE)).map_err(|_| fault("past scores don't have their recipe"))?;
+            if serde_json::from_slice::<Value>(&first).ok().as_ref() != Some(&file.spec) {
+                return Err(fault("past scores are from another recipe: give this one another name"));
+            }
         }
         let recipe: Recipe =
-            serde_json::from_value(file.spec).map_err(|_| fault("a recipe says something that isn't built"))?;
+            serde_json::from_value(file.spec.clone()).map_err(|_| fault("a recipe says something that isn't built"))?;
         let columns = recipe.columns();
         if columns.is_empty() || columns.iter().collect::<BTreeSet<_>>().len() != columns.len() {
             return Err(fault("a recipe has no columns, or one twice"));
@@ -233,14 +269,14 @@ impl Archive {
         {
             return Err(fault("a recipe has a number that it can't have"));
         }
-        Ok(recipe)
+        Ok((recipe, file.spec))
     }
 
     /// The recipe's columns for each stock that the day has.
     fn rows(&self, recipe: &Recipe, day: Date) -> Result<Rows, Fault> {
         let mut rows = self.features(day, &recipe.features)?;
         for other in recipe.others()? {
-            let scores = model::read_scores(&self.file("scores", other, day), &day.to_string())?.alpha;
+            let scores = self.scores(other, day)?;
             for (ticker, values) in &mut rows {
                 values.push(scores.get(ticker).copied().unwrap_or(f64::NAN));
             }
@@ -250,8 +286,13 @@ impl Archive {
 
     fn features(&self, day: Date, columns: &[String]) -> Result<Rows, Fault> {
         let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
-        let read = recorded::rows(&self.features_of(day), &["ticker"], &columns)?;
+        // The fault of this one names a column, which the recipe chose.
+        let read = recorded::rows(&self.features_of(day), &["ticker", "trading_day"], &columns)
+            .map_err(|_| Fault::Input(format!("the features of {day} can't be read, or lack a column")))?;
         let all = read.len();
+        if read.iter().any(|(words, _)| words[1] != day.to_string()) {
+            return Err(fault("a day's features are of another day"));
+        }
         let rows: Rows = read
             .into_iter()
             .map(|(mut words, values)| (words.remove(0), values))
@@ -266,25 +307,18 @@ impl Archive {
         self.folder.join("features").join(format!("{day}.parquet"))
     }
 
-    /// What the day's model learns from: the newest table, unless the recipe says that it is time for another.
-    fn learned(&self, name: &str, recipe: &Recipe, day: Date, done: &mut Done) -> Result<PathBuf, Fault> {
-        let folder = self.folder.join("learned").join(name);
-        let mut at = day;
-        let mut sessions = 0;
-        while sessions < recipe.refit_cadence_trading_days {
+    /// What the day's model learns from: the newest table, unless the recipe says that it is time for another. Then also
+    /// the number of its rows.
+    fn learned(&self, name: &str, recipe: &Recipe, day: Date) -> Result<(Vec<u8>, Option<usize>), Fault> {
+        let folder = self.of("learned", name);
+        for at in self.sessions(day)?.iter().rev().take(recipe.refit_cadence_trading_days) {
             let table = folder.join(format!("{at}.parquet"));
             if table.try_exists()? {
-                return Ok(table);
+                return Ok((fs::read(table)?, None));
             }
-            at = at.days_later(-1);
-            sessions += usize::from(at.is_trading_day()?);
         }
         let (table, rows) = self.table(recipe, day)?;
-        let file = folder.join(format!("{day}.parquet"));
-        fs::create_dir_all(&folder)?;
-        model::save(&file, &table)?;
-        done.learned.push((name.into(), rows));
-        Ok(file)
+        Ok((table, Some(rows)))
     }
 
     /// The rows that a model may learn from at the end of `day`: today's stocks on each earlier day whose result is there.
@@ -350,7 +384,7 @@ impl Archive {
 
     fn scored(&self, recipe: &Recipe, day: Date) -> Result<bool, Fault> {
         for other in recipe.others()? {
-            if !self.file("scores", other, day).try_exists()? {
+            if !self.is_scored(other, day)? {
                 return Ok(false);
             }
         }
@@ -377,15 +411,16 @@ impl Archive {
     }
 
     /// Has `model.py` learn from a table and score these rows.
-    fn ask(&self, learned: &Path, recipe: &Recipe, rows: &Rows) -> Result<Scores, Fault> {
+    fn ask(&self, table: &[u8], recipe: &Recipe, rows: &Rows) -> Result<Scores, Fault> {
         let work = Work::new()?;
-        let [asked, ask, out] = ["recipe", "ask", "scores"].map(|name| work.0.join(name));
+        let [asked, learn, ask, out] = ["recipe", "learn", "ask", "scores"].map(|name| work.0.join(name));
         let said = json!({
             "kind": recipe.estimator.kind,
             "params": recipe.estimator.params,
             "columns": recipe.columns(),
         });
         model::save(&asked, &serde_json::to_vec(&said)?)?;
+        model::save(&learn, table)?;
         let columns = recipe.columns().into_iter().enumerate();
         let columns: Vec<(&str, Vec<f64>)> = columns
             .map(|(at, column)| (column, rows.values().map(|values| values[at]).collect()))
@@ -393,20 +428,21 @@ impl Archive {
         model::save(&ask, &model::numbers(&columns)?)?;
         let ended = Command::new(self.program.join(".venv/bin/python"))
             .arg(self.program.join("model.py"))
-            .args([&asked, learned, &ask, &out])
+            .args([&asked, &learn, &ask, &out])
             .output()
             .map_err(|fault| Fault::Input(format!("the model program can't be started: {:?}", fault.kind())))?;
         if !ended.status.success() {
-            // The program ends with one line of its own, which holds no value from a file. Anything else is Python's.
+            // Only with 3 it ends in its own words, which hold no value from a file.
             let words = String::from_utf8_lossy(&ended.stderr);
             return Err(match words.lines().collect::<Vec<_>>()[..] {
-                [line] if ended.status.code() == Some(1) => Fault::Input(format!("the model program says: {line}")),
+                [line] if ended.status.code() == Some(3) => Fault::Input(format!("the model program says: {line}")),
                 _ => fault("the model program broke off"),
             });
         }
         let unsure = recipe.estimator.kind == "bayesian_ridge";
         let wanted: &[&str] = if unsure { &["score", "spread"] } else { &["score"] };
-        let scores = recorded::rows(&out, &[], wanted)?;
+        let scores =
+            recorded::rows(&out, &[], wanted).map_err(|_| fault("the model program's scores can't be read"))?;
         if scores.len() != rows.len() {
             return Err(fault("the model gave another number of scores than it was asked for"));
         }
@@ -437,10 +473,6 @@ impl Drop for Work {
         // What is left behind is only in the folder for temporary files.
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn made(file: &Path) -> Result<(), Fault> {
-    Ok(file.parent().map_or(Ok(()), fs::create_dir_all)?)
 }
 
 fn enough(gaps: usize, all: usize, recipe: &Recipe) -> Result<(), Fault> {
@@ -482,7 +514,7 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::{
-        array::{ArrayRef, Float64Array, StringArray},
+        array::{ArrayRef, Date32Array, Float64Array, StringArray},
         datatypes::{DataType, Field},
     };
 
@@ -539,10 +571,17 @@ mod tests {
             let tickers: StringArray = stocks.iter().map(|n| Some(format!("S{n}"))).collect();
             let fields = vec![
                 Field::new("ticker", DataType::Utf8, false),
+                Field::new("trading_day", DataType::Date32, false),
                 Field::new("size", DataType::Float64, true),
                 Field::new(MOVED, DataType::Float64, true),
             ];
-            let arrays = vec![Arc::new(tickers) as ArrayRef, number(&|n| n as f64), number(&moved)];
+            let days = Date32Array::from(vec![day(at).since_1970().unwrap(); stocks.len()]);
+            let arrays = vec![
+                Arc::new(tickers) as ArrayRef,
+                Arc::new(days),
+                number(&|n| n as f64),
+                number(&moved),
+            ];
             let file = self.0.0.join("features").join(format!("{}.parquet", DAYS[at]));
             fs::write(file, model::parquet(fields, arrays).unwrap()).unwrap();
         }
@@ -559,7 +598,7 @@ mod tests {
 
         fn table(&self, at: usize) -> Result<Vec<Vec<f64>>, Fault> {
             let archive = self.archive();
-            let (table, rows) = archive.table(&archive.recipe("line")?, day(at))?;
+            let (table, rows) = archive.table(&archive.recipe("line")?.0, day(at))?;
             let file = self.0.0.join("read");
             fs::write(&file, table)?;
             let read: Vec<Vec<f64>> = recorded::rows(&file, &[], &["size", LABEL])?
@@ -625,27 +664,69 @@ mod tests {
         let files = Files::new(9);
         files.recipe("line", LINE);
         let archive = files.archive();
-        let recipe = archive.recipe("line").unwrap();
-        let mut done = Done::default();
-        // Over a weekend, which has no sessions.
-        let found = [4, 5, 6].map(|at| archive.learned("line", &recipe, day(at), &mut done).unwrap());
-        assert!(found[0].ends_with("2026-03-06.parquet") && found[1] == found[0]);
-        assert!(found[2].ends_with("2026-03-10.parquet"));
-        assert_eq!(done.learned, [("line".into(), 9), ("line".into(), 15)]);
+        let (recipe, _) = archive.recipe("line").unwrap();
+        let learned = |at| archive.learned("line", &recipe, day(at)).unwrap();
+        let (table, rows) = learned(4);
+        assert_eq!(rows, Some(9));
+        let folder = archive.of("learned", "line");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("2026-03-06.parquet"), &table).unwrap();
+        // The next session is after a weekend. The one after that is as late as the recipe says.
+        assert_eq!(learned(5), (table, None));
+        assert_eq!(learned(6).1, Some(15));
+        // And never from a table of a later day.
+        assert!(archive.learned("line", &recipe, day(3)).is_err());
     }
 
     #[test]
     fn a_recipe_changes_and_keeps_the_past_of_its_name() {
-        let files = Files::new(9);
+        let files = Files::new(2);
+        files.recipe("first", FORMULA);
+        files.archive().score("first", day(1)).unwrap();
+        files.recipe("first", &format!("{FORMULA} # only words"));
+        files.archive().score("first", day(2)).unwrap();
+        files.recipe("first", &FORMULA.replace("2.0", "3.0"));
+        assert!(files.archive().score("first", day(2)).is_err());
+        // Scores from elsewhere that don't say which recipe they are from.
+        fs::create_dir_all(files.archive().of("scores", "line")).unwrap();
         files.recipe("line", LINE);
-        files.archive().recipe("line").unwrap();
-        files.recipe("line", &format!("{LINE} # only words"));
-        files.archive().recipe("line").unwrap();
+        assert!(files.archive().score("line", day(2)).is_err());
+    }
+
+    #[test]
+    fn a_run_that_failed_leaves_something_behind() {
+        let files = Files::new(1);
+        // Both numbers are finite, but not what comes of them.
         files.recipe(
-            "line",
-            &LINE.replace("cadence_trading_days: 2", "cadence_trading_days: 3"),
+            "first",
+            &FORMULA.replace("2.0", "1.0e+308").replace("1.0}", "1.0e+308}"),
         );
-        assert!(files.archive().recipe("line").is_err());
+        assert!(files.archive().score("first", day(1)).is_err());
+        files.recipe("first", FORMULA);
+        assert!(files.archive().score("first", day(1)).is_ok());
+    }
+
+    #[test]
+    fn files_of_another_day_are_taken_for_this_one() {
+        let files = Files::new(2);
+        files.recipe("first", FORMULA);
+        files.archive().score("first", day(1)).unwrap();
+        let scores = files.archive().of("scores", "first");
+        fs::copy(scores.join("2026-03-03.json"), scores.join("2026-03-04.json")).unwrap();
+        assert!(files.archive().score("first", day(2)).is_err());
+        fs::copy(files.archive().features_of(day(2)), files.archive().features_of(day(0))).unwrap();
+        assert!(files.archive().score("first", day(0)).is_err());
+    }
+
+    #[test]
+    fn two_runs_learn_at_the_same_time() {
+        let files = Files::new(1);
+        files.recipe("first", FORMULA);
+        let other = fs::File::open(&files.0.0).unwrap();
+        other.lock().unwrap();
+        assert!(files.archive().score("first", day(1)).is_err());
+        other.unlock().unwrap();
+        assert!(files.archive().score("first", day(1)).is_ok());
     }
 
     #[test]
@@ -666,7 +747,7 @@ mod tests {
             let name = format!("r{at}");
             files.recipe(&name, &LINE.replace(from, to));
             let recipe = files.archive().recipe(&name);
-            assert!(recipe.is_err() || recipe.unwrap().others().is_err(), "{to}");
+            assert!(recipe.is_err() || recipe.unwrap().0.others().is_err(), "{to}");
         }
     }
 
@@ -682,12 +763,12 @@ mod tests {
         files.recipe("second", &second.replace("{size:", "{'predictions[first]':"));
         let done = files.archive().score("second", day(1)).unwrap();
         assert_eq!(done.scored, [("first".into(), 3), ("second".into(), 3)]);
-        let read = || model::read_scores(&files.archive().file("scores", "second", day(1)), DAYS[1]).unwrap();
+        let read = || files.archive().scores("second", day(1)).unwrap();
         // 2 * (2 * 3 + 1) + 1
-        assert!(close(read().alpha["S3"], 15.0));
+        assert!(close(read()["S3"], 15.0));
         files.features(1, &[1], |n| moved(n, 1));
         assert_eq!(files.archive().score("second", day(1)).unwrap(), Done::default());
-        assert_eq!(read().alpha.len(), 3);
+        assert_eq!(read().len(), 3);
     }
 
     #[test]
@@ -709,7 +790,10 @@ mod tests {
         for (name, spread) in [("line", false), ("unsure", true)] {
             let done = files.archive().score(name, day(9)).unwrap();
             assert_eq!(done.learned, [(name.into(), 8 * 3)]);
-            let scores = model::read_scores(&files.archive().file("scores", name, day(9)), DAYS[9]).unwrap();
+            let scores = {
+                let file = files.archive().of("scores", name).join("2026-03-13.json");
+                model::read_scores(&file, DAYS[9]).unwrap()
+            };
             // Over the days each stock earned `0.02 * n` and a little, and the line goes through that.
             assert!(scores.alpha["S3"] > scores.alpha["S2"] && scores.alpha["S2"] > scores.alpha["S1"]);
             assert!((scores.alpha["S2"] - 0.05).abs() < 0.01, "{}", scores.alpha["S2"]);

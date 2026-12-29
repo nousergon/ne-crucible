@@ -73,14 +73,14 @@ NE_CRUCIBLE_MODEL=model ne-crucible score ARCHIVE RECIPES NAME 2026-01-02
 
 `RECIPES` holds one YAML file for each recipe, `NAME.yaml`: its columns, what it should foresee, which model it is, and
 how often it learns anew. A recipe can learn from other recipes' scores, which are then made first. `src/learn.rs` lists
-what is in the folder `ARCHIVE`. To begin with, put a table of features for each past day in it, and for a recipe that
-learns from others also their past scores.
+what is in the folder `ARCHIVE`. To begin with, put a table of features for each past day in it. For a recipe that learns
+from others also put their past scores there, and beside them as `recipe.json` the `spec` they were made with.
 
 - **A model never sees what wasn't known.** It learns from a day only once that day's result is there.
-- **A result is what a holder earned**, from the daily moves with splits and dividends taken out. The ratio of two prices
-  would show a split as a loss.
+- **A result is what a holder earned** as a share of the price: the sum of the daily logarithmic moves, with splits and
+  dividends taken out, turned into a simple return. The ratio of two prices would show a split as a loss.
 - **Gaps are counted, not filled.** If more rows are missing than the recipe allows, nothing is scored.
-- **A recipe that changes needs a new name.** Else its past scores would be those of another one.
+- **A recipe that changes needs a new name** once it has scores. Else these would be those of another one.
 - The table that a model learned from stays in the archive, so a score can be explained later.
 
 A recorded day is a folder of Crucible's files for one day: `input_panel.parquet`, `input_features.parquet`,

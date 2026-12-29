@@ -167,6 +167,22 @@ pub struct Scores {
     pub spread: Option<BTreeMap<String, f64>>,
 }
 
+impl Scores {
+    pub(crate) fn check(&self) -> Result<(), Fault> {
+        if self.alpha.is_empty() || self.alpha.values().any(|a| !a.is_finite()) {
+            return Err(Fault::Input(
+                "the scores have no alphas, or one that isn't a number".into(),
+            ));
+        }
+        if let Some(spread) = &self.spread
+            && (!spread.keys().eq(self.alpha.keys()) || spread.values().any(|s| !s.is_finite() || *s < 0.0))
+        {
+            return Err(Fault::Input("the spread doesn't cover exactly the scored names".into()));
+        }
+        Ok(())
+    }
+}
+
 /// The scores' file. Whoever reads it finds more in the ones that the engine this replaces wrote.
 #[derive(Serialize, Deserialize)]
 struct Written {
@@ -181,6 +197,7 @@ const SCHEMA: &str = "arm_predictions.v1";
 
 /// Writes the scores for `day` where `read_scores` reads them, and never over others.
 pub fn write_scores(path: &Path, day: &str, scores: Scores) -> Result<(), Fault> {
+    scores.check()?;
     let written = Written {
         schema_version: SCHEMA.into(),
         trading_day: day.into(),
@@ -200,20 +217,12 @@ pub fn read_scores(path: &Path, day: &str) -> Result<Scores, Fault> {
     if file.trading_day != day {
         return Err(Fault::Input("the scores are for another day".into()));
     }
-    if file.predicted_alpha.is_empty() || file.predicted_alpha.values().any(|a| !a.is_finite()) {
-        return Err(Fault::Input(
-            "the scores have no alphas, or one that isn't a number".into(),
-        ));
-    }
-    if let Some(spread) = &file.predicted_alpha_std
-        && (!spread.keys().eq(file.predicted_alpha.keys()) || spread.values().any(|s| !s.is_finite() || *s < 0.0))
-    {
-        return Err(Fault::Input("the spread doesn't cover exactly the scored names".into()));
-    }
-    Ok(Scores {
+    let scores = Scores {
         alpha: file.predicted_alpha,
         spread: file.predicted_alpha_std,
-    })
+    };
+    scores.check()?;
+    Ok(scores)
 }
 
 #[cfg(test)]
