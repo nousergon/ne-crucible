@@ -15,11 +15,11 @@ use arrow::{
 };
 use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterProperties};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{
     Fault,
     calendar::Date,
+    collected::once,
     company,
     features::{Company, Features},
 };
@@ -170,7 +170,10 @@ pub struct Scores {
 
 impl Scores {
     fn check(&self) -> Result<(), Fault> {
-        if self.alpha.is_empty() || self.alpha.contains_key("") || self.alpha.values().any(|a| !a.is_finite()) {
+        if self.alpha.is_empty()
+            || self.alpha.keys().any(|name| name.trim().is_empty())
+            || self.alpha.values().any(|a| !a.is_finite())
+        {
             return Err(Fault::Input(
                 "the scores have no alphas, or one without a name or a number".into(),
             ));
@@ -189,25 +192,29 @@ impl Scores {
 struct Written {
     schema_version: String,
     trading_day: String,
-    predicted_alpha: BTreeMap<String, f64>,
+    predicted_alpha: Named,
     #[serde(skip_serializing_if = "Option::is_none")]
-    predicted_alpha_std: Option<BTreeMap<String, f64>>,
+    predicted_alpha_std: Option<Named>,
     /// The recipe that they are from.
     #[serde(skip_serializing_if = "Option::is_none")]
-    recipe: Option<Value>,
+    recipe: Option<String>,
 }
+
+/// One number for each stock.
+#[derive(Serialize, Deserialize)]
+struct Named(#[serde(deserialize_with = "once")] BTreeMap<String, f64>);
 
 const SCHEMA: &str = "arm_predictions.v1";
 
 /// Writes the scores for `day` where `read_scores` reads them, and never over others.
-pub fn write_scores(path: &Path, day: &str, scores: Scores, recipe: &Value) -> Result<(), Fault> {
+pub fn write_scores(path: &Path, day: &str, scores: Scores, recipe: &str) -> Result<(), Fault> {
     scores.check()?;
     let written = Written {
         schema_version: SCHEMA.into(),
         trading_day: day.into(),
-        predicted_alpha: scores.alpha,
-        predicted_alpha_std: scores.spread,
-        recipe: Some(recipe.clone()),
+        predicted_alpha: Named(scores.alpha),
+        predicted_alpha_std: scores.spread.map(Named),
+        recipe: Some(recipe.into()),
     };
     save(path, &serde_json::to_vec(&written)?)
 }
@@ -219,14 +226,14 @@ pub fn read_scores(path: &Path, day: &str) -> Result<Scores, Fault> {
 }
 
 /// The same, but only if they are from this recipe.
-pub fn read_scores_by(recipe: &Value, path: &Path, day: &str) -> Result<Scores, Fault> {
+pub fn read_scores_by(recipe: &str, path: &Path, day: &str) -> Result<Scores, Fault> {
     match read_written(path, day)? {
-        (scores, Some(found)) if found == *recipe => Ok(scores),
+        (scores, Some(found)) if found == recipe => Ok(scores),
         _ => Err(Fault::Input("the scores are from another recipe".into())),
     }
 }
 
-fn read_written(path: &Path, day: &str) -> Result<(Scores, Option<Value>), Fault> {
+fn read_written(path: &Path, day: &str) -> Result<(Scores, Option<String>), Fault> {
     let file: Written = serde_json::from_slice(&std::fs::read(path)?)?;
     if file.schema_version != SCHEMA {
         return Err(Fault::Input("the scores are not arm_predictions.v1".into()));
@@ -235,8 +242,8 @@ fn read_written(path: &Path, day: &str) -> Result<(Scores, Option<Value>), Fault
         return Err(Fault::Input("the scores are for another day".into()));
     }
     let scores = Scores {
-        alpha: file.predicted_alpha,
-        spread: file.predicted_alpha_std,
+        alpha: file.predicted_alpha.0,
+        spread: file.predicted_alpha_std.map(|named| named.0),
     };
     scores.check()?;
     Ok((scores, file.recipe))
@@ -245,6 +252,21 @@ fn read_written(path: &Path, day: &str) -> Result<(Scores, Option<Value>), Fault
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stock_that_is_scored_twice_has_the_last_of_its_scores() {
+        let file = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let read = |alpha: &str| {
+            let text =
+                format!(r#"{{"schema_version": "{SCHEMA}", "trading_day": "2026-03-02", "predicted_alpha": {alpha}}}"#);
+            std::fs::write(&file, text).unwrap();
+            read_scores(&file, "2026-03-02")
+        };
+        assert!(read(r#"{"A": 1.0, "B": 2.0}"#).is_ok());
+        assert!(read(r#"{"A": 1.0, "A": 2.0}"#).is_err());
+        assert!(read(r#"{"A": 1.0, " ": 2.0}"#).is_err());
+        std::fs::remove_file(file).unwrap();
+    }
 
     #[test]
     fn a_full_disk_passes_for_a_written_file_or_for_any_other_error() -> io::Result<()> {

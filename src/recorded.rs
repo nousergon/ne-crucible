@@ -154,6 +154,12 @@ pub(crate) fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<
             return Err(wrong(name));
         }
     }
+    // A cast would turn a text that is no number into a gap.
+    for name in numbers {
+        if reader.schema().field_with_name(name)?.data_type().is_string() {
+            return Err(wrong(name));
+        }
+    }
     let columns = ProjectionMask::columns(reader.parquet_schema(), wanted);
     let mut rows = Vec::new();
     for batch in reader.with_projection(columns).build()? {

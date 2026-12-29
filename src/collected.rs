@@ -289,7 +289,7 @@ fn splits(published: &Published) -> Result<BTreeMap<String, Vec<Split>>, Fault> 
 }
 
 /// JSON lets a key be there twice, and then nobody knows which one is right.
-fn once<'de, D, K, T>(from: D) -> Result<BTreeMap<K, T>, D::Error>
+pub(crate) fn once<'de, D, K, T>(from: D) -> Result<BTreeMap<K, T>, D::Error>
 where
     D: Deserializer<'de>,
     K: Deserialize<'de> + Ord,
