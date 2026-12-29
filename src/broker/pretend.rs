@@ -14,6 +14,8 @@ pub struct Pretend {
     pub id: String,
     pub cash: f64,
     pub held: ByName<u64>,
+    /// The mean price that was paid for a share of what is held, where that is known. A sale doesn't change it.
+    pub paid: ByName<f64>,
     /// Read only. `price` changes them, because stops look at them.
     prices: ByName<f64>,
     /// Orders for these names stay open until `fill`.
@@ -92,9 +94,19 @@ impl Pretend {
             Side::Buy => -paid,
             Side::Sell => paid,
         };
+        let mean = self.paid.get(&of.order.name).copied().filter(|_| held > 0);
+        let mean = match of.order.side {
+            Side::Buy if held == 0 => Some(at),
+            Side::Buy => mean.map(|mean| (mean * held as f64 + paid) / left as f64),
+            Side::Sell => mean,
+        };
         self.held.insert(of.order.name.clone(), left);
+        if let Some(mean) = mean {
+            self.paid.insert(of.order.name.clone(), mean);
+        }
         if left == 0 {
             self.held.remove(&of.order.name);
+            self.paid.remove(&of.order.name);
         }
         if shares > 0 {
             let before = of.average * of.filled as f64;
@@ -212,6 +224,29 @@ mod tests {
             stop,
             sized: 100.0,
         }
+    }
+
+    #[test]
+    fn a_share_has_the_price_of_one_that_was_sold_before_it() -> Result<(), Fault> {
+        let mut broker = Pretend::new("PAPER", 1000.0, [("OLD".to_owned(), 10)].into());
+        broker.paid.insert("OLD".into(), 8.0);
+        broker.price("OLD", 12.0)?;
+        broker.place(&ticket("OLD", Kind::Buy, 30, None))?;
+        assert_eq!(broker.paid["OLD"], 11.0);
+        // A stop sells all of it, and then some are bought again.
+        broker.place(&ticket("OLD", Kind::Stop(1), 40, Some(9.0)))?;
+        broker.price("OLD", 9.0)?;
+        assert!(broker.held.is_empty() && broker.paid.is_empty());
+        let again = Ticket {
+            key: Key {
+                day: "2026-03-09".into(),
+                ..ticket("OLD", Kind::Buy, 5, None).key
+            },
+            ..ticket("OLD", Kind::Buy, 5, None)
+        };
+        broker.place(&again)?;
+        assert_eq!(broker.paid["OLD"], 9.0);
+        Ok(())
     }
 
     #[test]

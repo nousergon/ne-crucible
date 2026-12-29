@@ -102,6 +102,27 @@ impl<'a> Market<'a> {
         })
     }
 
+    /// An account that holds something also knows what it paid for it.
+    pub fn with_paid(mut self, paid: ByName<f64>) -> Self {
+        self.inner.paid = paid;
+        self
+    }
+
+    /// The mean price that was paid for a share of each name held.
+    pub fn paid(&self) -> &ByName<f64> {
+        &self.inner.paid
+    }
+
+    /// Lets the rest of the day go by, minute by minute, for the stops that are open.
+    pub fn rest(&mut self) -> Result<(), Fault> {
+        let mut clock = self.clock;
+        while clock.time().is_some() {
+            clock.minute();
+            self.now()?;
+        }
+        Ok(())
+    }
+
     /// The broker, once it knows the prices of now. Between two turns a price only rises or only falls, so with each turn
     /// since the last time no stop is missed that the price has passed.
     fn now(&mut self) -> Result<&mut Pretend, Fault> {

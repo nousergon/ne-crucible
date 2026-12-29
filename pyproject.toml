@@ -1,4 +1,4 @@
-# Packs the program so that pip, uv and pipx can install it. There is no Python in it.
+# Packs the program so that pip, uv and pipx can install it. What Python it has is inside the Rust program.
 [build-system]
 requires = ["maturin>=1.10,<2"]
 build-backend = "maturin"

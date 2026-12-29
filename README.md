@@ -17,7 +17,7 @@ Needs [rustup](https://rustup.rs) and `make`. The first `cargo` command installs
 names the commit that wrote it. Each comparing step takes `DAYS_FOLDER DAY...`, prints one JSON line per day and a last
 line, done or failed, and exits 0 if every day is the same, 1 if at least one day differs and every day was built,
 or 2 if at least one day was not built or for a usage error. The failed line says how many days differ and how
-many were not built. `features`, `members`, `session`, `chain` and `write-features` need
+many were not built. `features`, `members`, `session`, `chain`, `write-features` and `dry-run` need
 `NE_CRUCIBLE_LIQUIDITY_FLOOR_USD`, the dollar volume a liquid name must trade in a day.
 `account` needs `NE_CRUCIBLE_GATEWAY` (host and port of IB Gateway), `NE_CRUCIBLE_GATEWAY_CLIENT` (a number
 that no other program there has) and `NE_CRUCIBLE_ACCOUNT`.
@@ -37,6 +37,8 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 | `hard-risk` | The day's forced exits, lockouts and drawdown rung from the broker's facts and the session before, against the recorded decision |
 | `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads |
 | `write-features STORE DAY OUT_FILE` | The same for the stocks that are in an index on the day, from a copy of ne-data's store and nothing else |
+| `dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE]` | Trades a day that is over at a pretended broker, from what was known before it. See below |
+| `score ARCHIVE RECIPES NAME DAY` | Scores a day's stocks. [Scores](#scores) says how |
 | `account` | Reads the account at Interactive Brokers once and logs how much of it came. It never sends an order |
 
 `ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.
@@ -63,6 +65,34 @@ The program reads and writes no file, and it keeps no model: the same table alwa
 machine, in seconds. When something is wrong it ends with 3 and says why in one line, which never holds a value from the
 table. `make check-model` checks this part and needs [uv](https://docs.astral.sh/uv/).
 
+## Scores
+
+Each evening, after `write-features`, this scores the day's stocks:
+
+```sh
+(cd model && uv sync --locked)
+NE_CRUCIBLE_PYTHON=model/.venv/bin/python cargo run --release -- score ARCHIVE RECIPES NAME 2026-01-02
+```
+
+A release is installed with these libraries, and there `ne-crucible score ARCHIVE RECIPES NAME 2026-01-02` is enough.
+
+`RECIPES` holds one YAML file for each recipe, `NAME.yaml`: its columns, what it should foresee, which model it is, and
+how often it learns anew. A recipe can learn from other recipes' scores, which are then made first. `src/learn.rs` says
+what is in the folder `ARCHIVE`. To begin with, put a table of features for each past day in it. For a recipe that learns
+from others also put their past scores there. Score one day first: its file shows what each file says as `recipe`.
+
+- **A model never sees what wasn't known.** It learns from a day only once that day's result is there.
+- **A result is what a holder earned** as a share of the price: the sum of the daily logarithmic moves, with splits and
+  dividends taken out, turned into a simple return. The ratio of two prices would show a split as a loss.
+- **Gaps are counted, not filled.** If more rows are missing than the recipe allows, nothing is scored.
+- **No trading day may be missing** between the first file of a kind and the day that is scored, or the scores would change
+  once somebody adds it.
+- **The archive is read once**, in the columns that the recipes use, before anything is made of it. A file that is broken, of
+  another day or from another recipe is a fault and not a gap, and so is one that comes or goes meanwhile.
+- **Nothing is kept but the scores.** The same archive always gives the same ones, so a second run on a day checks the
+  first. A run that is killed while it writes can leave a `.partial-` file, which nothing reads.
+- **One run at a time** has the archive. A second one ends at once and says so.
+
 A recorded day is a folder of Crucible's files for one day: `input_panel.parquet`, `input_features.parquet`,
 `input_coverage.json` (the names that left the universe), `input_universe_members.json`, `input_u_arm.yaml`,
 `input_predictions.json`, `input_session_inputs.json`, `input_hard_risk.json`, `input_s_params.yaml`,
@@ -76,6 +106,40 @@ is checked by a unit test instead.
 
 A book passes when every order is within one share of the recorded one, the same names trade, and every alpha rank
 is the same.
+
+## Dry run
+
+`dry-run` trades a day that is over with a book of its own. It takes a copy of ne-data's `STORE` that has published both
+the `DAY` and the session before, and the model's `SCORES` for the session before. Nothing is sent anywhere. The way of
+the prices within the day is made up from the day's high, low and close, so a dry run shows that everything works
+together, and not what a day would have earned.
+
+`SETTINGS` is a folder with the operator's settings: `s_params.yaml`, `s_arm.yaml` and `u_arm.yaml` as in a recorded day, and
+`dry_run.yaml`:
+
+```yaml
+cash: 1000000.0         # of the first day
+money: 1000000.0        # the most that the book uses
+max_order: 100000.0
+max_session: 500000.0
+gap: 0.2                # a name that fell by this share over night is sold whole
+least_small: 1000.0     # the one order of a quiet day is worth at least this much
+cash_kept: 0.0          # no buy touches it
+stop_below: 0.1         # how far under the price a stop is
+moments:                # when an order goes; the times are seconds since midnight in New York
+  {near_price_from: 50400, all_from: 54000, from_high: 0.03, above_support: 0.02, from_low: 0.03, near_price: 0.015}
+```
+
+What splits over night counts in new shares in the morning, as at a real broker. ne-data's `splits.json` says so before the
+day. If that list is older than five days, no name is sold because it fell. ne-data keeps only the newest list, so a dry run
+of an older day also knows what was corrected since then. Dividends aren't paid.
+
+How the day ended is in `OUT_FILE`: the account with the cost and the stop of each holding, the notes for the next session,
+each order, and what somebody must look at. The log repeats that with `look at this day`.
+The next session takes that file as its `LAST_FILE`, and no other day does. Without one the book begins with cash alone.
+The stops go on over night. What they sell at the next open is gone before that day's orders are planned. If a name that is held or wanted has no price on the
+day, nothing is bought or sold for the book, and the stops stay as they were. A day without an `OUT_FILE` can be run again,
+and one that is there is never replaced.
 
 ## Release
 
