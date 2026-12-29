@@ -2,6 +2,7 @@
 
 pub mod ib;
 pub mod pretend;
+pub mod protect;
 pub mod summary;
 
 use std::collections::BTreeSet;
@@ -125,6 +126,7 @@ pub trait Broker {
     /// Returns once the broker has the order. After a fault nobody knows whether it has: ask for `orders`.
     fn place(&mut self, ticket: &Ticket) -> Result<(), Fault>;
     /// Asks for the end of an order. `orders` says when it has ended, and it can still be filled until then.
+    /// If it has ended already, nothing happens.
     fn cancel(&mut self, key: &Key) -> Result<(), Fault>;
 }
 
