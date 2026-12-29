@@ -34,13 +34,13 @@ pub struct Beginning {
 }
 
 /// Of the file itself, so a link is no file, and a pipe isn't waited for.
-fn text(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn text(path: &Path) -> Option<Vec<u8>> {
     let file = fs::symlink_metadata(path).is_ok_and(|of| of.is_file());
     file.then(|| fs::read(path).ok()).flatten()
 }
 
 /// What we wrote, or nothing if a single character of it is another. So a field that is gone can't pass for an empty one.
-fn whole<T: DeserializeOwned + Serialize>(text: &[u8]) -> Option<T> {
+pub(crate) fn whole<T: DeserializeOwned + Serialize>(text: &[u8]) -> Option<T> {
     let read = serde_json::from_slice(text).ok()?;
     (serde_json::to_vec(&read).ok()? == text).then_some(read)
 }

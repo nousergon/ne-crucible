@@ -1,12 +1,12 @@
 //! What became of each of our orders in a day, and what waiting for a good moment cost or saved.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::Orders;
 use crate::orders::{ByName, Side, price};
 
 /// One of our orders of the day, as the broker and the prices at which it was sized tell it.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Row {
     pub key: String,
     pub name: String,

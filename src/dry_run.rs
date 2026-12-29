@@ -1,0 +1,524 @@
+//! A dry run: trades a day that is over with a book of its own at the pretended broker, from what was known before that
+//! day to the account after it. Everything but the broker is what a real day has, and nothing is sent.
+//!
+//! It keeps nothing itself. The caller names the file of the session before and the one that this day gets.
+
+use std::{collections::BTreeSet, env, fs, io, path::Path};
+
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::{
+    Fault,
+    broker::{
+        Account, Broker as _,
+        journal::{self, Beginning, Journal},
+        market::{Clock, Market, Path as Way},
+        run::{self, run},
+        summary::{Row, total},
+    },
+    calendar::Date,
+    collected,
+    features::{self, Bar},
+    hard_risk, model,
+    morning::{Before, Morning, Rules},
+    opening::{Notes, Position},
+    orders::{ByName, Side, is_price, price},
+    rankings,
+    session::{self, Session},
+    settings,
+    timing::{Moments, Time, Timing},
+};
+
+/// No broker has it, so nothing of a dry run passes for an order of a real account.
+const ACCOUNT: &str = "DRY-RUN";
+/// Of a usual day. The few short ones are played as long as any other.
+const OPEN: Time = 9 * 3600 + 30 * 60;
+const CLOSE: Time = 16 * 3600;
+
+/// `dry_run.yaml`: what the day's book leaves open.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Limits {
+    /// Of the first day.
+    cash: f64,
+    /// The most money that the book uses.
+    money: f64,
+    max_order: f64,
+    max_session: f64,
+    gap: f64,
+    least_small: f64,
+    cash_kept: f64,
+    stop_below: f64,
+    moments: Moments,
+}
+
+/// A holding between two days.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+struct Held {
+    shares: u64,
+    /// The mean price that was paid for a share.
+    cost: f64,
+}
+
+/// A day that was traded.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct Done {
+    run: String,
+    notes: Notes,
+    cash: f64,
+    held: ByName<Held>,
+    rows: Vec<Row>,
+    look: Look,
+}
+
+/// What somebody may have to look at.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct Look {
+    planned: usize,
+    worth_before: f64,
+    /// No book fitted the limits.
+    fallback: bool,
+    /// Without a close or a volume of the session before.
+    unknown: Vec<String>,
+    /// Held or wanted, and without a price on the day. Nobody can have traded them, so no order goes, and no stop is reached.
+    unpriced: Vec<String>,
+    unsent: Vec<String>,
+    lost: Vec<String>,
+    without_stop: Vec<String>,
+}
+
+impl Done {
+    /// Before the file is there, so that a run that breaks off then has said it too.
+    fn warn(&self) {
+        let look = &self.look;
+        let names = [
+            &look.unknown,
+            &look.unpriced,
+            &look.unsent,
+            &look.lost,
+            &look.without_stop,
+        ];
+        // Each session has at least one order, however small.
+        if look.planned > 0 && !look.fallback && names.iter().all(|names| names.is_empty()) {
+            return;
+        }
+        let [unknown, unpriced, unsent, lost, without_stop] = names.map(|names| names.join(" "));
+        warn!(
+            day = %self.notes.day,
+            run = self.run,
+            planned = look.planned,
+            fallback = look.fallback,
+            unknown,
+            unpriced,
+            unsent,
+            lost,
+            without_stop,
+            "look at this day"
+        );
+    }
+}
+
+/// What is known when the day begins, and how its prices went.
+struct Known<'a> {
+    day: Date,
+    session: &'a Session,
+    /// Until the session before.
+    bars: &'a [Bar],
+    volumes: &'a ByName<f64>,
+    /// Of the day itself.
+    prices: &'a [Bar],
+}
+
+/// The files of a dry run.
+pub struct Files<'a> {
+    /// A copy of ne-data's.
+    pub store: &'a Path,
+    /// What the model says of the session before.
+    pub scores: &'a Path,
+    /// The folder with the operator's settings.
+    pub settings: &'a Path,
+    /// How the session before ended. Without it the book begins with cash alone.
+    pub last: Option<&'a Path>,
+    /// For how this day ends. Nothing may be there.
+    pub out: &'a Path,
+}
+
+/// Trades `day`. `floor` is the dollar volume a name must trade in a day to count as liquid.
+pub fn dry_run(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
+    let on = Date::parse(day)?;
+    let mut before = on.days_later(-1);
+    while !before.is_trading_day()? {
+        before = before.days_later(-1);
+    }
+    let last = files.last.map(|path| read(path, before)).transpose()?;
+    let of = |name: &str| {
+        let text = fs::read_to_string(files.settings.join(name));
+        text.map_err(|e| Fault::Input(format!("{name} can't be read: {:?}", e.kind())))
+    };
+    let (book, recipe) = (of("s_params.yaml")?, of("s_arm.yaml")?);
+    let limits: Limits = serde_yaml_ng::from_str(&of("dry_run.yaml")?)?;
+    let rules = Rules {
+        book: settings::settings(&book)?,
+        money: limits.money,
+        recipe: settings::recipe(&recipe)?,
+        hard_risk: hard_risk::limits(&book)?,
+        max_order: limits.max_order,
+        max_session: limits.max_session,
+        gap: limits.gap,
+        least_small: limits.least_small,
+    };
+
+    let known = before.to_string();
+    let built = collected::day(files.store, &known)?;
+    let features = features::build(&built.bars, &known, &built.companies, floor)?;
+    let members = rankings::members(&features, &rankings::cut(&of("u_arm.yaml")?)?)?;
+    let scores = model::read_scores(files.scores, &known)?;
+    let session = session::build(&scores, &members, &built.bars, &features, &known);
+    let volumes = features.columns.get(features::VOLUME);
+    let volumes = volumes.ok_or_else(|| Fault::Input("the features have no volume".into()))?;
+    let volumes = features.tickers.iter().cloned().zip(volumes.iter().copied()).collect();
+    // Also of what is in no index, such as the benchmark and a holding that has left.
+    let bars = collected::bars(&collected::newest(files.store, &known)?)?;
+    let mut prices = collected::bars(&collected::newest(files.store, day)?)?;
+    prices.retain(|bar| bar.day == day);
+
+    let known = Known {
+        day: on,
+        session: &session,
+        bars: &bars,
+        volumes: &volumes,
+        prices: &prices,
+    };
+    let run = Uuid::new_v4().to_string();
+    // The trading code writes each order down before it goes. Here nobody needs that after the run.
+    let journal = env::temp_dir().join(format!("ne-crucible-{run}"));
+    let unusable = |e: io::Error| Fault::Input(format!("a folder of the run can't be used: {:?}", e.kind()));
+    fs::create_dir(&journal).map_err(unusable)?;
+    let done = trade(&known, last.as_ref(), &rules, &limits, &journal, run);
+    let removed = fs::remove_dir_all(&journal);
+    let done = done?;
+    removed.map_err(unusable)?;
+    done.warn();
+    model::save(files.out, &text(&done)?)?;
+    let total = total(&done.rows);
+    info!(
+        day,
+        run = done.run,
+        planned = done.look.planned,
+        orders = total.orders,
+        bought = total.bought,
+        sold = total.sold,
+        worth_before = done.look.worth_before,
+        "traded"
+    );
+    Ok(())
+}
+
+/// As `read` takes it. A number that isn't one would be written as nothing.
+fn text(done: &Done) -> Result<Vec<u8>, Fault> {
+    let text = serde_json::to_vec(done)?;
+    let same = journal::whole(&text).as_ref() == Some(done);
+    same.then_some(text)
+        .ok_or_else(|| Fault::Input("how the day ended can't be written down".into()))
+}
+
+/// How `day` ended.
+fn read(path: &Path, day: Date) -> Result<Done, Fault> {
+    let done = journal::text(path).and_then(|text| journal::whole(&text));
+    done.filter(|of: &Done| of.notes.day == day)
+        .ok_or_else(|| Fault::Input(format!("the last file doesn't say how {day} ended")))
+}
+
+fn trade(
+    of: &Known,
+    last: Option<&Done>,
+    rules: &Rules,
+    limits: &Limits,
+    journal: &Path,
+    run_id: String,
+) -> Result<Done, Fault> {
+    let (ways, priced) = ways(of);
+    let first = |name: &String| ways.get(name).map(|way| way.first);
+    let mut positions = ByName::new();
+    for (name, held) in last.into_iter().flat_map(|last| &last.held) {
+        let price = first(name).ok_or_else(|| Fault::Input("a holding never had a price".into()))?;
+        let Held { shares, cost } = *held;
+        positions.insert(name.clone(), Position { shares, cost, price });
+    }
+    let cash = last.map_or(limits.cash, |last| last.cash);
+    let worth = positions.values().map(|of| of.shares as f64 * of.price).sum::<f64>();
+    let account = Account {
+        id: ACCOUNT.into(),
+        cash,
+        worth: cash + worth,
+    };
+    let before = Before {
+        day: of.day,
+        account: &account,
+        positions: &positions,
+        notes: last.map(|last| &last.notes),
+        session: of.session,
+        bars: of.bars,
+        volumes: of.volumes,
+    };
+    let morning = Morning::new(&before, rules)?;
+    let prices = morning.unpriced().into_iter();
+    let prices = prices
+        .filter_map(|name| Some((first(&name)?, name)))
+        .map(|(at, name)| (name, at));
+    let mut orders = morning.orders(&prices.collect())?;
+    let planned = orders.len();
+    // The last price that it had is no price at which somebody would have traded it.
+    let names = orders.iter().map(|of| &of.order.name).chain(positions.keys());
+    let unpriced: BTreeSet<String> = names.filter(|name| !priced.contains(*name)).cloned().collect();
+    orders.retain(|of| !unpriced.contains(&of.order.name));
+    let day = of.day.to_string();
+    let mut journal = Journal::open(journal, &day)?;
+    journal.begin(&Beginning {
+        notes: morning.notes.clone(),
+        orders: orders.clone(),
+        run: run_id.clone(),
+    })?;
+
+    let set = run::Settings {
+        account: ACCOUNT.into(),
+        timing: Timing::new(limits.moments.clone(), OPEN, CLOSE)?,
+        cash_kept: limits.cash_kept,
+        max_order: limits.max_order,
+        max_session: limits.max_session,
+        stop_below: limits.stop_below,
+        // The pretended broker does everything at once.
+        tries: 1,
+        run: run_id.clone(),
+    };
+    let clock = Clock::new(OPEN, CLOSE);
+    let held = positions.iter().map(|(name, of)| (name.clone(), of.shares)).collect();
+    let paid = positions.iter().map(|(name, of)| (name.clone(), of.cost)).collect();
+    let mut market = Market::new(ACCOUNT, cash, held, ways, &clock)?.with_paid(paid);
+    let mut trade = |market: &mut Market, orders| {
+        let end = run(market, &mut &clock, &mut journal, &set, orders);
+        end.map_err(|broken| broken.fault)
+    };
+    let unsent = trade(&mut market, orders)?.unsent;
+    // It ends with the last order. The stops stay at the broker, so what they sold until the close is seen only then.
+    market.rest()?;
+    let end = trade(&mut market, Vec::new())?;
+
+    // The model may know names that the store doesn't. That matters only for those that could be bought or are held.
+    let ours = of.session.tickers.iter().zip(&of.session.eligible);
+    let ours: BTreeSet<&String> = ours.filter(|(_, eligible)| **eligible).map(|(name, _)| name).collect();
+    let unknown = morning.unknown.iter();
+    let unknown = unknown.filter(|name| ours.contains(name) || positions.contains_key(*name));
+    let look = Look {
+        planned,
+        worth_before: account.worth,
+        fallback: morning.fallback,
+        unknown: unknown.cloned().collect(),
+        unpriced: unpriced.into_iter().collect(),
+        unsent,
+        lost: end.unknown,
+        without_stop: end.without_stop,
+    };
+    let mut held = ByName::new();
+    for (name, shares) in market.held()? {
+        let cost = price(market.paid(), &name);
+        let cost = cost.ok_or_else(|| Fault::Input("nobody knows what a holding cost".into()))?;
+        held.insert(name, Held { shares, cost });
+    }
+    // If as many were sold as there were in the morning, those that are left were bought on this day.
+    let sold = |name: &String| {
+        let of = end.rows.iter().filter(|of| of.name == *name && of.side == Side::Sell);
+        of.map(|of| of.filled).sum::<u64>()
+    };
+    let mut notes = morning.notes;
+    notes
+        .since
+        .retain(|name, _| positions.get(name).is_some_and(|of| sold(name) < of.shares));
+    Ok(Done {
+        run: run_id,
+        notes,
+        cash: market.account()?.cash,
+        held,
+        rows: end.rows,
+        look,
+    })
+}
+
+/// How the price of each name went, and which have one on the day. The others keep their last one, because a holding must
+/// be worth something.
+fn ways(of: &Known) -> (ByName<Way>, BTreeSet<String>) {
+    let mut last: ByName<(&str, f64)> = ByName::new();
+    for bar in of.bars.iter().filter(|bar| is_price(bar.close)) {
+        let newest = last.entry(bar.ticker.clone()).or_insert((&bar.day, bar.close));
+        if *bar.day >= *newest.0 {
+            *newest = (&bar.day, bar.close);
+        }
+    }
+    let still = |at: f64| Way {
+        first: at,
+        high: at,
+        low: at,
+        close: at,
+    };
+    let mut ways: ByName<Way> = last.into_iter().map(|(name, (_, at))| (name, still(at))).collect();
+    let usable = |bar: &&Bar| [bar.high, bar.low, bar.close].into_iter().all(is_price) && bar.low <= bar.high;
+    let mut priced = BTreeSet::new();
+    for bar in of.prices.iter().filter(usable) {
+        // Some vendors' close is a bit outside of the day.
+        let (low, high) = (bar.low.min(bar.close), bar.high.max(bar.close));
+        let first = ways
+            .get(&bar.ticker)
+            .map_or(bar.close, |way| way.close)
+            .clamp(low, high);
+        let way = Way {
+            first,
+            high,
+            low,
+            close: bar.close,
+        };
+        ways.insert(bar.ticker.clone(), way);
+        priced.insert(bar.ticker.clone());
+    }
+    (ways, priced)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::morning::tests::{RECIPE, SETTINGS, bars};
+
+    const FIRST: &str = "2026-03-04";
+    const SECOND: &str = "2026-03-05";
+
+    fn limits() -> Limits {
+        serde_yaml_ng::from_str(
+            "{cash: 1000.0, money: 1000.0, max_order: 1.0e+6, max_session: 1.0e+6, gap: 0.15, least_small: 20.0, \
+             cash_kept: 0.0, stop_below: 0.1, moments: {near_price_from: 50400, all_from: 54000, from_high: 0.03, \
+             above_support: 0.02, from_low: 0.03, near_price: 0.015}}",
+        )
+        .unwrap()
+    }
+
+    /// Trades a day on which each of these names had these prices, and every other one 10 all day.
+    fn traded(day: &str, last: Option<&Done>, bars: &[Bar], prices: &[(&str, [f64; 3])]) -> Result<Done, Fault> {
+        let yaml = SETTINGS.replace("BAND", "0.02");
+        let limits = limits();
+        let rules = Rules {
+            book: settings::settings(&yaml)?,
+            money: limits.money,
+            recipe: settings::recipe(RECIPE)?,
+            hard_risk: hard_risk::limits(&yaml)?,
+            max_order: limits.max_order,
+            max_session: limits.max_session,
+            gap: limits.gap,
+            least_small: limits.least_small,
+        };
+        let names = ["AAA", "BBB", "CCC"].map(str::to_owned);
+        let mut went: ByName<Bar> = names
+            .iter()
+            .map(|name| (name.clone(), bar(day, name, [10.0; 3])))
+            .collect();
+        went.extend(
+            prices
+                .iter()
+                .map(|(name, of)| ((*name).to_owned(), bar(day, name, *of))),
+        );
+        let known = Known {
+            day: Date::parse(day)?,
+            session: &Session {
+                tickers: names.to_vec(),
+                alpha: vec![0.3, 0.2, 0.0],
+                spread: None,
+                eligible: vec![true; 3],
+                stance_cap: vec![1.0; 3],
+            },
+            bars,
+            volumes: &names.into_iter().map(|name| (name, 1.0)).collect(),
+            prices: &went.into_values().collect::<Vec<_>>(),
+        };
+        let journal = std::env::temp_dir().join(format!("ne-crucible-{}", Uuid::new_v4()));
+        fs::create_dir(&journal)?;
+        let done = trade(&known, last, &rules, &limits, &journal, "run".into());
+        fs::remove_dir_all(&journal)?;
+        done
+    }
+
+    fn bar(day: &str, name: &str, [high, low, close]: [f64; 3]) -> Bar {
+        Bar {
+            day: day.into(),
+            ticker: name.into(),
+            high,
+            low,
+            close,
+            volume: 1.0,
+        }
+    }
+
+    #[test]
+    fn a_day_forgets_what_the_one_before_it_bought_or_paid() -> Result<(), Fault> {
+        let mut bars = bars();
+        let first = traded(FIRST, None, &bars, &[("AAA", [10.2, 9.9, 10.0])])?;
+        // Half of the book may be in one name, and a tenth stays in cash. It waits, so it pays another price than 10.
+        let bought = first.held["AAA"];
+        assert_eq!((bought.shares, first.held["BBB"].shares), (50, 40));
+        let paid = first
+            .rows
+            .iter()
+            .map(|row| row.filled as f64 * row.average)
+            .sum::<f64>();
+        assert!((first.cash + paid - 1000.0).abs() < 1e-9);
+        assert_eq!(first.held["BBB"].cost, 10.0);
+
+        for name in ["AAA", "BBB", "CCC", "FUND"] {
+            bars.push(bar(FIRST, name, [10.0; 3]));
+        }
+        // One falls through its stop and rises again. The other stays where it is.
+        let second = traded(SECOND, Some(&first), &bars, &[("AAA", [10.0, 8.0, 9.9])])?;
+        assert_eq!(second.held.keys().collect::<Vec<_>>(), ["BBB"]);
+        assert_eq!(second.held["BBB"], first.held["BBB"]);
+        assert!(second.cash > first.cash + 50.0 * 8.0 && second.cash < first.cash + 50.0 * 9.1);
+        // The day after takes what isn't in the notes as bought on this one.
+        assert!(second.notes.since.contains_key("BBB") && !second.notes.since.contains_key("AAA"));
+
+        // It is sold by its stop, and later more of it is bought.
+        let mut few = first;
+        few.held.insert("AAA".into(), Held { shares: 10, cost: 10.0 });
+        few.notes.since.insert("AAA".into(), None);
+        let second = traded(SECOND, Some(&few), &bars, &[("AAA", [10.0, 8.2, 9.9])])?;
+        assert!(second.held.contains_key("AAA") && !second.notes.since.contains_key("AAA"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_day_goes_on_from_another_one_or_from_a_changed_file() -> Result<(), Fault> {
+        let file = env::temp_dir().join(format!("ne-crucible-{}", Uuid::new_v4()));
+        let first = traded(FIRST, None, &bars(), &[])?;
+        let whole = text(&first)?;
+        model::save(&file, &whole)?;
+        assert_eq!(read(&file, Date::parse(FIRST)?)?, first);
+        assert!(read(&file, Date::parse(SECOND)?).is_err());
+        let whole = String::from_utf8_lossy(&whole);
+        for other in [whole.replace("\"cash\"", "\"cash \""), whole[1..].into(), String::new()] {
+            fs::write(&file, other)?;
+            assert!(read(&file, Date::parse(FIRST)?).is_err());
+        }
+        fs::remove_file(&file)?;
+        assert!(read(&file, Date::parse(FIRST)?).is_err());
+        let broken = Done {
+            cash: f64::NAN,
+            ..first
+        };
+        assert!(text(&broken).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_that_did_not_trade_is_traded_at_its_last_price() -> Result<(), Fault> {
+        let done = traded(FIRST, None, &bars(), &[("AAA", [f64::NAN; 3])])?;
+        assert_eq!(done.held.keys().collect::<Vec<_>>(), ["BBB"]);
+        assert_eq!((done.look.planned, done.look.unpriced), (2, vec!["AAA".to_owned()]));
+        Ok(())
+    }
+}
