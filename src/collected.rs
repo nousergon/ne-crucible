@@ -30,10 +30,7 @@ struct Record {
 }
 
 fn date(text: &str) -> Result<Date, Fault> {
-    Date::parse(text)
-        .ok()
-        .filter(|date| date.to_string() == text)
-        .ok_or_else(|| Fault::Input("collected prices: invalid trading day".into()))
+    Date::parse(text).map_err(|_| Fault::Input("collected prices: invalid trading day".into()))
 }
 
 fn io_fault(at: &str) -> impl FnOnce(io::Error) -> Fault + '_ {
