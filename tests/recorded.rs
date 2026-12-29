@@ -16,7 +16,7 @@ fn an_invented_recorded_day_reads_and_compares_same() {
         buying: record.buying,
     };
     let book = day.build(&Risk::new(&record.returns).unwrap()).unwrap();
-    let comparison = recorded::compare(&record, &book.weights);
+    let comparison = recorded::compare(&record, &book);
     assert!(comparison.same(), "{}", comparison.differences.join("; "));
     std::fs::remove_dir_all(&folder).unwrap();
 }

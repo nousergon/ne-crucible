@@ -11,10 +11,8 @@ const DUST: f64 = 1e-6;
 /// What the portfolio left out, and what a buy must respect. All but the last three are weights.
 #[derive(Clone, Debug, Deserialize)]
 pub struct LeftOut {
-    /// New names it wanted but put off, with the weight it wants for them.
-    pub put_off: ByName<f64>,
-    /// Changes of names held that were too small. Above 0 is a buy.
-    pub inside_band: ByName<f64>,
+    /// Changes that were too small, as in `Book::left_out`. Above 0 is a buy.
+    pub steps: ByName<f64>,
     pub cash: f64,
     /// So much cash must stay.
     pub cash_kept: f64,
@@ -54,7 +52,7 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
     if left.buy_multiplier > 1.0 {
         return Err(Refused::NotUsable("buy_multiplier"));
     }
-    let steps = left.put_off.iter().chain(&left.inside_band);
+    let steps = left.steps.iter();
     let mut steps: Vec<(f64, &String, f64)> = steps.map(|(name, step)| (step.abs(), name, *step)).collect();
     largest_first(&mut steps, SHARE_ROUNDING);
     for (_, name, step) in steps {

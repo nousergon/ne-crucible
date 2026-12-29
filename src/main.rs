@@ -65,7 +65,7 @@ fn compare_book(step: &str, folder: &Path, record: recorded::Record, start: Inst
         buying: record.buying,
     };
     let book = day.build(&Risk::new(&record.returns)?)?;
-    let comparison = recorded::compare(&record, &book.weights);
+    let comparison = recorded::compare(&record, &book);
     let same = comparison.same();
     let differences = comparison.differences.join("; ");
     let ms = start.elapsed().as_millis();
