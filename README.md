@@ -19,6 +19,8 @@ line, done or failed, and exits 0 if every day is the same, 1 if at least one da
 or 2 if at least one day was not built or for a usage error. The failed line says how many days differ and how
 many were not built. `features`, `members`, `session`, `chain` and `write-features` need
 `NE_CRUCIBLE_LIQUIDITY_FLOOR_USD`, the dollar volume a liquid name must trade in a day.
+`account` needs `NE_CRUCIBLE_GATEWAY` (host and port of IB Gateway), `NE_CRUCIBLE_GATEWAY_CLIENT` (a number
+that no other program there has) and `NE_CRUCIBLE_ACCOUNT`.
 
 Every result line has `step`, `day` (the day folder's last component), `same` (boolean), `differences` (empty when
 the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares_off`, `weight_off` and `fallback`.
@@ -34,6 +36,7 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 | `chain` | The book from prices through every step above, against the recorded book |
 | `hard-risk` | The day's forced exits, lockouts and drawdown rung from the broker's facts and the session before, against the recorded decision |
 | `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads |
+| `account` | Reads the account at Interactive Brokers once and logs how much of it came. It never sends an order |
 
 `ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.
 
