@@ -40,9 +40,14 @@ pub struct Place {
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Changes {
+    /// Stops that could sell shares twice: a second one, or one for more shares than there are to sell.
     pub cancel: Vec<String>,
+    /// Harmless old stops, each for a name in `place`. They only have to make way for the new one.
+    pub replace: Vec<String>,
+    /// To be placed when the name has no other stop any more.
     pub place: Vec<Place>,
-    /// Held without a stop, because there is no price for one. This must be reported.
+    /// Held without the stop that it should have, because there is no price for one. A harmless old one stays. This must
+    /// be reported.
     pub without: Vec<String>,
 }
 
@@ -50,6 +55,12 @@ pub struct Changes {
 pub fn stops(of: &Holdings) -> Result<Changes, Fault> {
     if !(NEAREST_STOP..1.0).contains(&of.below) {
         return Err(Fault::Input("a stop must be well under the price and above 0".into()));
+    }
+    let ids: BTreeSet<&String> = of.stops.iter().map(|stop| &stop.id).collect();
+    if ids.len() != of.stops.len() {
+        return Err(Fault::Input(
+            "two open stops have one id, so neither can be ended alone".into(),
+        ));
     }
     let mut open: BTreeMap<&String, Vec<&Stop>> = BTreeMap::new();
     for stop in &of.stops {
@@ -61,27 +72,26 @@ pub fn stops(of: &Holdings) -> Result<Changes, Fault> {
         let shares_of = |from: &ByName<u64>| from.get(name).copied().unwrap_or(0);
         let shares = shares_of(&of.held).saturating_sub(shares_of(&of.other_sells));
         let open = open.get(name).map_or(&[][..], Vec::as_slice);
-        if let [stop] = open
-            && shares > 0
-            && stop.day == of.day
-            && stop.shares == shares
-        {
-            continue;
-        }
-        changes.cancel.extend(open.iter().map(|stop| stop.id.clone()));
-        if shares == 0 {
+        let right = |stop: &Stop| stop.day == of.day && stop.shares == shares;
+        let harmless = open.iter().filter(|stop| shares > 0 && stop.shares <= shares);
+        let kept = harmless.max_by_key(|stop| (right(stop), stop.shares)).copied();
+        let others = open.iter().filter(|stop| kept.is_none_or(|kept| kept.id != stop.id));
+        changes.cancel.extend(others.map(|stop| stop.id.clone()));
+        if shares == 0 || kept.is_some_and(right) {
             continue;
         }
         // Down to the cent, so that it is never nearer to the price than it should be.
         let at = price(&of.prices, name).map(|price| (price * (1.0 - of.below) * 100.0 + ROUNDING).floor() / 100.0);
-        match at.filter(|at| is_price(*at)) {
-            Some(price) => changes.place.push(Place {
-                name: name.clone(),
-                shares,
-                price,
-            }),
-            None => changes.without.push(name.clone()),
-        }
+        let Some(price) = at.filter(|at| is_price(*at)) else {
+            changes.without.push(name.clone());
+            continue;
+        };
+        changes.place.push(Place {
+            name: name.clone(),
+            shares,
+            price,
+        });
+        changes.replace.extend(kept.map(|stop| stop.id.clone()));
     }
     Ok(changes)
 }

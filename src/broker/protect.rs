@@ -49,11 +49,12 @@ pub fn protect(
             .place
             .into_iter()
             .partition(|of| placed.contains(&of.name) && refused(&answer, day, &of.name));
-        if changes.cancel.is_empty() && place.is_empty() {
+        let old: Vec<String> = changes.cancel.into_iter().chain(changes.replace).collect();
+        if old.is_empty() && place.is_empty() {
             let refused = refused.into_iter().map(|of| of.name);
             return Ok(changes.without.into_iter().chain(refused).collect());
         }
-        for text in &changes.cancel {
+        for text in &old {
             let key = Key::read(text).ok_or_else(|| Fault::Input("a stop has no key of ours".into()))?;
             broker.cancel(&key)?;
             placed.remove(&key.name);
