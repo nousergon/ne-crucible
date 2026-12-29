@@ -2,6 +2,7 @@
 
 pub mod ib;
 pub mod pretend;
+pub mod protect;
 pub mod summary;
 
 use std::collections::BTreeSet;
@@ -113,6 +114,27 @@ pub struct Known {
     pub open: bool,
 }
 
+impl Known {
+    /// Our key, or `None` for an order of somebody else. An order that can't be as the broker says is a fault.
+    pub fn ours(&self) -> Result<Option<Key>, Fault> {
+        if self.filled > self.order.shares {
+            return Err(Fault::Input(format!("{} has more filled than ordered", self.key)));
+        }
+        let Some(key) = Key::read(&self.key) else {
+            return Ok(None);
+        };
+        let side = match key.kind {
+            Kind::Buy => Side::Buy,
+            Kind::Sell | Kind::Stop(_) => Side::Sell,
+        };
+        let stop = matches!(key.kind, Kind::Stop(_));
+        if key.name != self.order.name || side != self.order.side || stop != self.stop.is_some() {
+            return Err(Fault::Input(format!("{} doesn't match its order", self.key)));
+        }
+        Ok(Some(key))
+    }
+}
+
 /// Every answer is about this moment. An answer that isn't whole is a fault, never a shorter list.
 pub trait Broker {
     fn account(&mut self) -> Result<Account, Fault>;
@@ -125,7 +147,29 @@ pub trait Broker {
     /// Returns once the broker has the order. After a fault nobody knows whether it has: ask for `orders`.
     fn place(&mut self, ticket: &Ticket) -> Result<(), Fault>;
     /// Asks for the end of an order. `orders` says when it has ended, and it can still be filled until then.
+    /// If it has ended already, nothing happens.
     fn cancel(&mut self, key: &Key) -> Result<(), Fault>;
+}
+
+/// All orders and what `ask` answers, both of one moment: the orders are the same before and after it. Without this a
+/// fill between two questions would count twice or not at all.
+pub fn settled<T>(
+    broker: &mut dyn Broker,
+    mut ask: impl FnMut(&mut dyn Broker) -> Result<T, Fault>,
+    pause: &mut dyn FnMut(),
+    tries: usize,
+) -> Result<(Vec<Known>, T), Fault> {
+    let mut before = broker.orders()?;
+    for _ in 0..=tries {
+        let answer = ask(broker)?;
+        let after = broker.orders()?;
+        if before.len() == after.len() && after.iter().all(|of| before.contains(of)) {
+            return Ok((after, answer));
+        }
+        before = after;
+        pause();
+    }
+    Err(Fault::Rule("the orders don't stay the same long enough".into()))
 }
 
 #[cfg(test)]
