@@ -8,7 +8,7 @@ use crate::{
 };
 
 /// Weights this close count as equal.
-const DUST: f64 = 1e-6;
+pub const DUST: f64 = 1e-6;
 const FORCED: f64 = 1e-9;
 /// The budget always leaves a bit more than the trades that must happen.
 const ROOM: f64 = 1e-6;

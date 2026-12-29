@@ -150,6 +150,12 @@ pub fn bars(published: &Published) -> Result<Vec<Bar>, Fault> {
         {
             return Err(Fault::Input("collected prices: infinite raw value".into()));
         }
+        // A price of 0 would be a loss of all, and make the volume in dollars and every return after it wrong.
+        if [bar.high, bar.low, bar.close].iter().any(|price| *price <= 0.0) || bar.volume < 0.0 {
+            return Err(Fault::Input(
+                "collected prices: a price or a volume that can't be".into(),
+            ));
+        }
         match listed {
             Some(1.0) => {
                 if !seen.insert((on, bar.ticker.clone())) {
@@ -973,6 +979,28 @@ mod tests {
             store.table(vec![day], vec![ticker], vec![listed], high, None);
             let fault = store.bars().unwrap_err().to_string();
             assert!(!fault.contains("no rows") && !fault.contains("invalid-day"));
+        }
+    }
+
+    #[test]
+    fn a_price_or_a_volume_that_can_not_be_enters_history() {
+        let store = Store::new();
+        store.publish("00000001", DAY, PRICES);
+        let of = |numbers: [f64; 4]| {
+            let text = |word: &str| Arc::new(StringArray::from(vec![word])) as ArrayRef;
+            let names = ["high_raw", "low_raw", "close_raw", "volume_raw"].into_iter();
+            let numbers = names.zip(numbers.map(|number| Arc::new(Float64Array::from(vec![number])) as ArrayRef));
+            let listed = Arc::new(BooleanArray::from(vec![true])) as ArrayRef;
+            let columns = [("trading_day", text(DAY)), ("ticker", text(NAME)), ("listed", listed)];
+            store.write(PRICES, columns.into_iter().chain(numbers).collect());
+            store.bars()
+        };
+        // Nobody may have traded it.
+        assert!(of([4.0, 2.0, 3.0, 0.0]).is_ok());
+        for (column, bad) in [(0, 0.0), (1, 0.0), (2, 0.0), (0, -1.0), (1, -1.0), (2, -1.0), (3, -1.0)] {
+            let mut numbers = [4.0, 2.0, 3.0, 5.0];
+            numbers[column] = bad;
+            assert!(of(numbers).is_err(), "{numbers:?}");
         }
     }
 
