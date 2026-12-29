@@ -1,19 +1,31 @@
 //! `ne-crucible compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY...` or `write-features DAY_FOLDER OUT_FILE`: builds each recorded day's book, features,
 //! universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
 //! line per day and exits with 0 if every day is the same, 1 if at least one day differs and every day was built,
-//! or 2 if at least one day was not built or the arguments are wrong.
+//! or 2 if at least one day was not built or the arguments are wrong. `ne-crucible account` reads the account at the
+//! broker once.
 
-use std::{error::Error, io, path::Path, process::ExitCode, time::Instant};
+use std::{error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
 
-use ne_crucible::{PRODUCT, features, model, portfolio::Day, rankings, recorded, risk::Risk, session};
+use ne_crucible::{
+    PRODUCT,
+    broker::{Broker, Key, ib::Reader},
+    features, model,
+    portfolio::Day,
+    rankings, recorded,
+    risk::Risk,
+    session,
+};
 use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str =
-    "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
+/// Where the broker's gateway listens, the number of this program there, and the account. Operator configuration.
+const GATEWAY: &str = "NE_CRUCIBLE_GATEWAY";
+const GATEWAY_CLIENT: &str = "NE_CRUCIBLE_GATEWAY_CLIENT";
+const ACCOUNT: &str = "NE_CRUCIBLE_ACCOUNT";
 /// The commit this build came from, set at build time.
 const CODE_SHA: &str = match option_env!("NE_CRUCIBLE_SHA") {
     Some(sha) => sha,
@@ -124,12 +136,51 @@ fn result(step: &str, folder: &Path, same: bool, differences: &str, ms: u128, ex
     }
 }
 
+/// A value of the operator's configuration.
+fn setting(name: &str) -> Result<String, String> {
+    std::env::var(name).map_err(|_| format!("{name} is not set"))
+}
+
+fn number<T: FromStr>(name: &str) -> Result<T, String> {
+    setting(name)?.parse().map_err(|_| format!("{name} is not a number"))
+}
+
 /// The liquidity floor, from the operator's configuration.
 fn liquidity_floor() -> Result<f64, Box<dyn Error>> {
-    Ok(std::env::var(LIQUIDITY_FLOOR)
-        .map_err(|_| format!("{LIQUIDITY_FLOOR} is not set"))?
-        .parse()
-        .map_err(|_| format!("{LIQUIDITY_FLOOR} is not a number"))?)
+    Ok(number(LIQUIDITY_FLOOR)?)
+}
+
+/// Reads the account at the broker once and logs how much of it came, without its amounts and names. `off_bps` is what
+/// cash and holdings at our prices miss of the broker's own sum. Prices may be 15 minutes old, so it isn't 0.
+fn read_account() -> Result<(), Box<dyn Error>> {
+    let start = Instant::now();
+    let mut broker = Reader::connect(&setting(GATEWAY)?, number(GATEWAY_CLIENT)?, &setting(ACCOUNT)?)?;
+    let account = broker.account()?;
+    let held = broker.held()?;
+    let prices = broker.prices(&held.keys().cloned().collect())?;
+    let orders = broker.orders()?;
+    let worth = |(name, shares): (&String, &u64)| prices.get(name).map(|price| price * *shares as f64);
+    // `None` as soon as one holding has no price.
+    let sum = held
+        .iter()
+        .map(worth)
+        .sum::<Option<f64>>()
+        .map(|sum| sum + account.cash);
+    let off_bps = sum
+        .filter(|_| account.worth > 0.0)
+        .map(|sum| (sum / account.worth - 1.0) * 10_000.0);
+    info!(
+        held = held.len(),
+        priced = prices.len(),
+        off_bps,
+        orders = orders.len(),
+        open = orders.iter().filter(|of| of.open).count(),
+        ours = orders.iter().filter(|of| Key::read(&of.key).is_some()).count(),
+        ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "account read"
+    );
+    off_bps.ok_or("a holding has no price or the account is worth nothing, so nothing was compared")?;
+    Ok(())
 }
 
 /// Builds one recorded day's features and returns whether every one matches the recorded value.
@@ -313,6 +364,10 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
         && command == "write-features"
     {
         write_features(Path::new(folder), Path::new(out))?;
+        return Ok(Outcome::Same);
+    }
+    if args == ["account"] {
+        read_account()?;
         return Ok(Outcome::Same);
     }
     let [command, folder, days @ ..] = args else {

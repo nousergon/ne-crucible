@@ -1,5 +1,6 @@
 //! What a trading day needs of a broker, and nothing else. Whoever trades through it never sees which broker it is.
 
+pub mod ib;
 pub mod pretend;
 pub mod summary;
 
@@ -106,7 +107,7 @@ pub struct Known {
     pub order: Order,
     pub stop: Option<f64>,
     pub filled: u64,
-    /// The mean price of the filled shares. 0 while there are none.
+    /// The mean price of the filled shares. 0 only while there are none.
     pub average: f64,
     /// Whether it can still be filled. One that isn't open and not whole was refused or ended early.
     pub open: bool,
@@ -119,7 +120,7 @@ pub trait Broker {
     fn held(&mut self) -> Result<ByName<u64>, Fault>;
     /// The last prices. A name without one is missing.
     fn prices(&mut self, names: &BTreeSet<String>) -> Result<ByName<f64>, Fault>;
-    /// All orders that are open, and all that ended today, also those of others.
+    /// All orders that are open, and all that ended today, also those of others. Some that ended earlier may be there too.
     fn orders(&mut self) -> Result<Vec<Known>, Fault>;
     /// Returns once the broker has the order. After a fault nobody knows whether it has: ask for `orders`.
     fn place(&mut self, ticket: &Ticket) -> Result<(), Fault>;
