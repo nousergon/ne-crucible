@@ -236,13 +236,18 @@ fn assemble(
     let cash = cash.ok_or_else(|| Fault::Input("the recorded book has no cash".into()))?;
     let held = book.rows.iter().map(|row| (row.ticker.clone(), row.previous_weight));
     let solved = book.optimizer.solved;
-    let left_out = solved
-        .aim_adjustment
-        .zip(solved.rebalance_band)
-        .map(|(adjusted, band)| {
+    let left_out = match (solved.aim_adjustment, solved.rebalance_band) {
+        (Some(adjusted), Some(band)) => {
             let kept = band.held.into_iter().map(|of| of.ticker);
-            kept.chain(adjusted.entries_deferred).collect()
-        });
+            Some(kept.chain(adjusted.entries_deferred).collect())
+        }
+        (None, None) => None,
+        _ => {
+            return Err(Fault::Input(
+                "the recorded book says only a part of what it left out".into(),
+            ));
+        }
+    };
     let churn = &solved.churn_controls;
     let mut ages: BTreeMap<String, u32> = churn
         .protected
