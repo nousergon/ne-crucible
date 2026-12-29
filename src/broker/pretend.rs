@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Account, Broker, Key, Kind, Known, Ticket};
+use super::{Account, Broker, Key, Known, Ticket, usable};
 use crate::{
     Fault,
     orders::{ByName, Order, Side},
@@ -39,7 +39,9 @@ impl Pretend {
 
     /// A new price. Stops that it reaches are filled at it, as at a real broker, where a stop promises no price.
     pub fn price(&mut self, name: &str, at: f64) -> Result<(), Fault> {
-        usable(name, at)?;
+        if !usable(at) {
+            return Err(Fault::Input("invalid price".into()));
+        }
         self.prices.insert(name.to_owned(), at);
         for i in 0..self.orders.len() {
             let of = &self.orders[i];
@@ -111,13 +113,6 @@ impl Pretend {
     }
 }
 
-fn usable(name: &str, at: f64) -> Result<(), Fault> {
-    if at.is_finite() && at > 0.0 {
-        return Ok(());
-    }
-    Err(Fault::Input(format!("{name} can't cost {at}")))
-}
-
 impl Broker for Pretend {
     fn account(&mut self) -> Result<Account, Fault> {
         self.up()?;
@@ -155,13 +150,8 @@ impl Broker for Pretend {
         if self.came.contains(&key) {
             return Err(Fault::Input(format!("{key} went twice")));
         }
-        if matches!(ticket.key.kind, Kind::Stop(_)) != ticket.stop.is_some() || ticket.shares == 0 {
-            return Err(Fault::Input(format!("{key} is no order")));
-        }
+        ticket.validate()?;
         let name = ticket.key.name.clone();
-        if let Some(stop) = ticket.stop {
-            usable(&name, stop)?;
-        }
         let refused = self.refused.contains(&name);
         self.came.insert(key.clone());
         self.orders.push(Known {
@@ -207,6 +197,7 @@ impl Broker for Pretend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::Kind;
 
     fn ticket(name: &str, kind: Kind, shares: u64, stop: Option<f64>) -> Ticket {
         Ticket {
