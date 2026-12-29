@@ -28,7 +28,7 @@ use uuid::Uuid;
 const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | score ARCHIVE RECIPES NAME DAY | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
-/// A Python with the libraries of `model/`. Operator configuration.
+/// A Python with the libraries of `model/`, if it isn't the one that a release is installed with.
 const PYTHON: &str = "NE_CRUCIBLE_PYTHON";
 /// Where the broker's gateway listens, the number of this program there, and the account. Operator configuration.
 const GATEWAY: &str = "NE_CRUCIBLE_GATEWAY";
@@ -380,7 +380,11 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
         }
         [command, archive, recipes, name, day] if command == "score" => {
             let start = Instant::now();
-            let archive = Archive::new(Path::new(archive), Path::new(&setting(PYTHON)?));
+            let python = match std::env::var_os(PYTHON) {
+                Some(python) => python.into(),
+                None => std::env::current_exe()?.with_file_name("python"),
+            };
+            let archive = Archive::new(Path::new(archive), &python);
             let recipe = Recipe::read(Path::new(recipes), name)?;
             for (name, stocks, rows_learned) in archive.score(&recipe, Date::parse(day)?)? {
                 info!(day, name, stocks, rows_learned, "scored");
