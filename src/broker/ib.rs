@@ -7,12 +7,12 @@ use std::{
 };
 
 use ibapi::{
-    Error, Notice, WireTime,
+    Error, WireTime,
     accounts::{AccountSummary, AccountSummaryResult, AccountSummaryTags, Position, PositionUpdate},
     client::blocking::Client,
     contracts::{Contract, SecurityType},
     market_data::{MarketDataType, realtime::Quote},
-    notices::TwsLink,
+    notices::{Notice, TwsLink},
     orders::{
         Action, ApiOnly, CompletedOrder, Execution, ExecutionFilter, Executions, OrderStatus, OrderStatusKind,
         OrderType, Orders,
