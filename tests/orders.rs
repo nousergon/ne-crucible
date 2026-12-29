@@ -447,7 +447,7 @@ fn a_fill_that_does_not_fit_is_believed() {
 
 #[test]
 fn the_stops_at_the_broker_are_others() {
-    run(include_str!("orders/stops.json"), 12, |case| {
+    run(include_str!("orders/stops.json"), 13, |case| {
         let changes = stops(&read::<Holdings>(case)).unwrap();
         let place = changes
             .place
