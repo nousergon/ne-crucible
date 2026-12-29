@@ -60,8 +60,13 @@ pub fn protect(
     let mut placed = BTreeSet::new();
     let mut left = tries;
     loop {
-        let (orders, held) = settled(broker, |broker| broker.held(), pause, tries)?;
-        let prices = broker.prices(&held.keys().cloned().collect())?;
+        // The prices too, because an order may come or be filled while they are asked for.
+        let ask = |broker: &mut dyn Broker| {
+            let held = broker.held()?;
+            let prices = broker.prices(&held.keys().cloned().collect())?;
+            Ok((held, prices))
+        };
+        let (orders, (held, prices)) = settled(broker, ask, pause, tries)?;
         let changes = stops(&holdings(day, below, held, prices, &orders))?;
         // The broker can't end what it doesn't know.
         let key = |id: &String| {
@@ -183,8 +188,10 @@ mod tests {
         falls: Option<f64>,
         /// With each orders of `held`, so many shares of the open order that isn't a stop are filled just before it.
         fills: Vec<u64>,
-        /// After so many more questions about orders and holdings, that order is filled.
+        /// After so many more questions about orders, holdings and prices, that order is filled.
         whole_after: Option<usize>,
+        /// After so many more, somebody else sells four shares of AAA.
+        sells_after: Option<usize>,
         others: Vec<Known>,
         /// What it says a name costs, if it isn't the price at which it fills orders. `None` if it has no price.
         quotes: ByName<Option<f64>>,
@@ -201,7 +208,12 @@ mod tests {
             if self.whole_after == Some(0) {
                 self.inner.fill("AAA", 5)?;
             }
-            self.whole_after = self.whole_after.and_then(|left| left.checked_sub(1));
+            if self.sells_after == Some(0) {
+                self.others.push(sells("AAA", None));
+            }
+            for left in [&mut self.whole_after, &mut self.sells_after] {
+                *left = left.and_then(|left| left.checked_sub(1));
+            }
             Ok(())
         }
     }
@@ -221,6 +233,7 @@ mod tests {
         }
 
         fn prices(&mut self, names: &BTreeSet<String>) -> Result<ByName<f64>, Fault> {
+            self.asked()?;
             let mut prices = self.inner.prices(names)?;
             for (name, quote) in &self.quotes {
                 prices.remove(name);
@@ -281,6 +294,7 @@ mod tests {
             falls: None,
             fills: Vec::new(),
             whole_after: None,
+            sells_after: None,
             others: Vec::new(),
             quotes: ByName::new(),
             once: false,
@@ -595,8 +609,8 @@ mod tests {
 
     #[test]
     fn a_fill_is_shown_and_its_holding_without_a_stop_is_not() -> Result<(), Fault> {
-        // One look asks for orders, holdings and orders again. The buy is filled before one of these, or after all.
-        for (after, filled) in [(0, true), (1, true), (2, true), (3, false)] {
+        // One look asks for orders, holdings, prices and orders again. The buy is filled before one of these, or after all.
+        for (after, filled) in [(0, true), (1, true), (2, true), (3, true), (4, false)] {
             let mut broker = busy()?;
             broker.inner.held.clear();
             broker.inner.slow.insert("AAA".into());
@@ -611,6 +625,17 @@ mod tests {
     }
 
     #[test]
+    fn a_sell_that_comes_while_prices_are_asked_sells_the_shares_of_the_new_stop() -> Result<(), Fault> {
+        for after in 0..4 {
+            let mut broker = busy()?;
+            broker.sells_after = Some(after);
+            assert!(protected(&mut broker)?.is_empty());
+            assert_eq!(open(&mut broker)?, stop(DAY, 1, 6), "{after}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_name_bought_while_another_gets_its_stop_has_no_price_and_stays_without() -> Result<(), Fault> {
         let mut broker = busy()?;
         broker.inner.held = [("BBB".to_owned(), 10)].into();
@@ -618,7 +643,7 @@ mod tests {
         broker.inner.slow.insert("AAA".into());
         place(&mut broker, DAY, Kind::Buy, 5)?;
         // After the first look.
-        broker.whole_after = Some(3);
+        broker.whole_after = Some(4);
         assert!(both(&mut broker)?.is_empty());
         assert_eq!(broker.inner.held.get("AAA"), Some(&5));
         assert_eq!(open(&mut broker)?.len(), 2);
