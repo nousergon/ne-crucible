@@ -190,11 +190,13 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
         if shares > 0 && buy && forced {
             return Err(Refused::BuysAForcedName(name.clone()));
         }
-        // Only what will go counts against the limit for the day. A forced name is on the list already.
+        // A forced name is on the list already.
         if shares == 0 || forced || (buy && of.no_buys) {
             continue;
         }
-        session += shares as f64 * price;
+        if !buy {
+            session += shares as f64 * price;
+        }
         let (side, list) = if buy {
             (Side::Buy, &mut buys)
         } else {
@@ -206,9 +208,21 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
             shares,
         });
     }
+    // A sale that is cut at the largest order leaves less room for the buys than the weights say.
+    let worth = |name: &String, shares: u64| shares as f64 * price(&of.prices, name).unwrap_or(0.0);
+    let stays: f64 = of.held.keys().map(|name| worth(name, held(name))).sum();
+    let mut room = of.money - stays + orders.iter().map(|sale| worth(&sale.name, sale.shares)).sum::<f64>();
+    for buy in &mut buys {
+        let price = worth(&buy.name, 1);
+        buy.shares = buy.shares.min((room.max(0.0) / price + ROUNDING).floor() as u64);
+        room -= buy.shares as f64 * price;
+        session += buy.shares as f64 * price;
+    }
+    // Only what will go counts against the limit for the day.
     if session > of.max_session + ROUNDING {
         return Err(Refused::OverALimit("all orders together".into()));
     }
+    buys.retain(|buy| buy.shares > 0);
     orders.append(&mut buys);
     Ok(Plan { orders, at_once })
 }

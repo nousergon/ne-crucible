@@ -33,7 +33,7 @@ pub fn cut(yaml: &str) -> Result<Cut, Fault> {
         ranker: String,
         params: std::collections::BTreeMap<String, f64>,
     }
-    let file: File = serde_yaml_ng::from_str(yaml).map_err(|e| Fault::Input(e.to_string()))?;
+    let file: File = serde_yaml_ng::from_str(yaml)?;
     if file.ranker != "attractiveness_blend" {
         return Err(Fault::Input(format!("the ranker {} is not built", file.ranker)));
     }

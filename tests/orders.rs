@@ -125,6 +125,22 @@ fn a_buy_that_will_not_go_holds_back_a_sell() {
     assert_eq!(of(gone), Ok(json!([["AAA", "sell", 30], ["BBB", "buy", 30]])));
 }
 
+#[test]
+fn a_sale_that_is_cut_leaves_more_in_the_book_than_it_may_hold() {
+    let of = inputs(
+        &json!({"money": 1000.0, "band": 0.02, "max_order": 500.0, "max_session": 980.0, "gap": 0.2,
+        "weights": {"AAA": 0.0, "BBB": 0.3, "CCC": 0.5}, "held": {"AAA": 100},
+        "prices": {"AAA": 10.0, "BBB": 10.0, "CCC": 30.0}}),
+    );
+    let orders: Vec<Value> = plan(&of).unwrap().orders.iter().map(row).collect();
+    let expected = [
+        json!(["AAA", "sell", 50]),
+        json!(["BBB", "buy", 30]),
+        json!(["CCC", "buy", 6]),
+    ];
+    assert_eq!(orders, expected);
+}
+
 /// Each of these lies exactly on a limit in decimals and just beside it in the computer.
 #[test]
 fn a_limit_that_is_met_exactly_counts_as_missed() {

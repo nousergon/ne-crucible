@@ -10,6 +10,7 @@ pub mod funds;
 pub mod hard_risk;
 pub mod lineup;
 pub mod model;
+pub mod morning;
 pub mod opening;
 pub mod orders;
 pub mod portfolio;
@@ -36,13 +37,22 @@ pub enum Fault {
     #[error("the optimizer failed: {0}")]
     Solver(String),
     #[error(transparent)]
+    Refused(#[from] orders::Refused),
+    #[error(transparent)]
     File(#[from] std::io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
-    Yaml(#[from] serde_yaml_ng::Error),
-    #[error(transparent)]
     Parquet(#[from] parquet::errors::ParquetError),
     #[error(transparent)]
     Arrow(#[from] arrow::error::ArrowError),
+}
+
+/// Only where it is. The reader's own words quote the setting, and an operator's settings don't belong in a log.
+impl From<serde_yaml_ng::Error> for Fault {
+    fn from(error: serde_yaml_ng::Error) -> Self {
+        let place = error.location();
+        let place = place.map(|at| format!(" at line {}, column {}", at.line(), at.column()));
+        Self::Input(format!("the settings can't be read{}", place.unwrap_or_default()))
+    }
 }
