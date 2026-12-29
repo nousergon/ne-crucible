@@ -67,9 +67,15 @@ fn relative(path: &Path) -> Result<(), Fault> {
     }
 }
 
-fn inside(store: &Path, path: &Path, directory: bool) -> Result<PathBuf, Fault> {
-    let path = path.canonicalize().map_err(io_fault("collected path resolution"))?;
-    if !path.starts_with(store) || path == store {
+/// A file or a folder of the store, by its name in there.
+fn inside(store: &Path, name: impl AsRef<Path>, directory: bool) -> Result<PathBuf, Fault> {
+    // Whoever calls may have written the store's own path in any way.
+    let store = store.canonicalize().map_err(io_fault("collected store resolution"))?;
+    let path = store
+        .join(name)
+        .canonicalize()
+        .map_err(io_fault("collected path resolution"))?;
+    if !path.starts_with(&store) || path == store {
         return Err(Fault::Input(
             "collected path resolves outside its store directory".into(),
         ));
@@ -85,8 +91,7 @@ fn inside(store: &Path, path: &Path, directory: bool) -> Result<PathBuf, Fault> 
 /// The highest-numbered publication of the requested day, not a table of a different day.
 pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
     let asked = date(day)?;
-    let store = store.canonicalize().map_err(io_fault("collected store resolution"))?;
-    let folder = inside(&store, &store.join(PUBLICATIONS), true)?;
+    let folder = inside(store, PUBLICATIONS, true)?;
     let mut numbers = BTreeSet::new();
     let (mut latest, mut found) = (None, None);
     for entry in fs::read_dir(folder).map_err(io_fault("collected publication directory"))? {
@@ -103,7 +108,7 @@ pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
         if !numbers.insert(number) {
             return Err(Fault::Input("collected publication: repeated record number".into()));
         }
-        let path = inside(&store, &path, false)?;
+        let path = inside(store, &path, false)?;
         let bytes = fs::read(path).map_err(io_fault("collected publication read"))?;
         let record: Record = serde_json::from_slice(&bytes)
             .map_err(|_| Fault::Input("collected publication decode: serde_json::Error".into()))?;
@@ -124,7 +129,7 @@ pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
         let latest = latest.map_or_else(|| "no published day".into(), |(_, on)| format!("newest day is {on}"));
         Fault::Input(format!("no collected publication for {asked}; {latest}"))
     })?;
-    let resolve = |path: PathBuf| inside(&store, &store.join(path), false);
+    let resolve = |path: PathBuf| inside(store, path, false);
     Ok(Published {
         day: record.day,
         prices: resolve(record.prices)?,
@@ -453,7 +458,7 @@ fn register(store: &Path) -> Result<Vec<Security>, Fault> {
 }
 
 fn json<T: DeserializeOwned>(store: &Path, name: &str, what: &str) -> Result<T, Fault> {
-    let path = inside(store, &store.join(name), false)?;
+    let path = inside(store, name, false)?;
     let bytes = fs::read(path).map_err(io_fault("collected file read"))?;
     serde_json::from_slice(&bytes).map_err(|_| Fault::Input(format!("collected {what} decode: serde_json::Error")))
 }
@@ -461,7 +466,7 @@ fn json<T: DeserializeOwned>(store: &Path, name: &str, what: &str) -> Result<T, 
 /// The names of all files with the numbers of a company. They are listed, so that a folder or a file that can't be read
 /// isn't taken for a company without filings.
 fn filings(store: &Path) -> Result<BTreeSet<OsString>, Fault> {
-    let folder = inside(store, &store.join("filings"), true)?;
+    let folder = inside(store, "filings", true)?;
     let files = fs::read_dir(folder).map_err(io_fault("collected filings folder"))?;
     let names = files.map(|file| file.map(|file| file.file_name()));
     names
@@ -471,7 +476,7 @@ fn filings(store: &Path) -> Result<BTreeSet<OsString>, Fault> {
 
 /// The numbers of a company's reports. Other filings, such as those about an offering, say less checked things.
 fn facts(store: &Path, file: &str) -> Result<Vec<Fact>, Fault> {
-    let file = inside(store, &store.join("filings").join(file), false)?;
+    let file = inside(store, Path::new("filings").join(file), false)?;
     // A balance has no start. Some companies leave it out elsewhere too, and then the number says nothing.
     let texts = ["concept", "unit", "end", "filed", "accession", "form"];
     let mut facts = Vec::new();
@@ -505,10 +510,9 @@ fn figures(
     published: &Published,
     bars: &[Bar],
 ) -> Result<BTreeMap<String, BTreeMap<&'static str, f64>>, Fault> {
-    let store = store.canonicalize().map_err(io_fault("collected store resolution"))?;
     let on = date(&published.day)?;
-    let register = register(&store)?;
-    let (securities, splits, filings) = (by_ticker(&register, on)?, splits(published)?, filings(&store)?);
+    let register = register(store)?;
+    let (securities, splits, filings) = (by_ticker(&register, on)?, splits(published)?, filings(store)?);
     let mut all = BTreeMap::new();
     for bar in bars.iter().filter(|bar| bar.day == published.day) {
         // Of one that isn't in the register nobody knows the company.
@@ -520,7 +524,7 @@ fn figures(
         if !filings.contains(OsStr::new(&file)) {
             continue;
         }
-        let facts = facts(&store, &file)?;
+        let facts = facts(store, &file)?;
         // The adjustments have the newest ticker on all days, as the prices do.
         let splits = splits.get(&bar.ticker).map_or(&[][..], Vec::as_slice);
         let figures = company::figures(&facts, on, bar.close, splits);
@@ -550,14 +554,13 @@ fn funds(store: &Path, published: &Published) -> Result<BTreeMap<String, feature
             failed: bool,
         },
     }
-    let store = store.canonicalize().map_err(io_fault("collected store resolution"))?;
     let on = date(&published.day)?;
-    let Collected { days, since } = json(&store, "holdings.json", "holdings")?;
+    let Collected { days, since } = json(store, "holdings.json", "holdings")?;
     let none = || Fault::Input("collected holdings: not all days of two quarters are there".into());
     let quarter = funds::newest(on)?;
     let before = quarter.quarter_end_before().ok_or_else(none)?;
 
-    let register = register(&store)?;
+    let register = register(store)?;
     let stocks = by_cusip(&register, on)?;
     let mut papers = Vec::new();
     let mut seen = BTreeSet::new();
@@ -569,7 +572,7 @@ fn funds(store: &Path, published: &Published) -> Result<BTreeMap<String, feature
         for day in (1..=last.days_since(end)).map(|after| end.days_later(after)) {
             match days.get(&day) {
                 Some(Day::Listed { reports, failed: false }) => {
-                    let (of_day, mut accessions) = day_papers(&store, day, &stocks)?;
+                    let (of_day, mut accessions) = day_papers(store, day, &stocks)?;
                     // The file is the one that ne-data counted, and it repeats no other day's reports.
                     if accessions.len() != *reports || !seen.is_disjoint(&accessions) {
                         return Err(none());
@@ -592,7 +595,7 @@ fn day_papers(
     listed: Date,
     stocks: &BTreeMap<&str, &String>,
 ) -> Result<(Vec<Paper>, BTreeSet<String>), Fault> {
-    let file = inside(store, &store.join(format!("holdings/{listed}.parquet")), false)?;
+    let file = inside(store, format!("holdings/{listed}.parquet"), false)?;
     let texts = ["holders", "accession", "period", "filed", "cusip", "kind"];
     let mut seen = BTreeSet::new();
     let mut papers = Vec::new();
@@ -1287,7 +1290,8 @@ mod tests {
                 volume: 10.0,
             };
             let mut bars = [bar(NAME), bar("OTHER")];
-            let known = in_shares_of(&store.0, Date::parse(DAY).unwrap(), &mut bars);
+            // Not the shortest way to the store.
+            let known = in_shares_of(&store.0.join("panel/.."), Date::parse(DAY).unwrap(), &mut bars);
             let [this, other] = bars.map(|bar| [bar.high, bar.low, bar.close, bar.volume]);
             assert_eq!(other, [9.0, 6.0, 8.0, 10.0]);
             known.map(|known| (known, this)).ok()
