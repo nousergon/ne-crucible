@@ -133,29 +133,26 @@ pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
     })
 }
 
-/// The listed names' price history, including the publication day. Raw nulls remain unknown (NaN).
+/// The listed names' price history, including the publication day. A null, a price that isn't above 0 and a volume below 0 are unknown (NaN).
 pub fn bars(published: &Published) -> Result<Vec<Bar>, Fault> {
     let last = date(&published.day)?;
     let rows = recorded::panel_rows(&published.prices, Some("listed")).map_err(unreadable("prices"))?;
     let mut found = false;
     let mut seen = BTreeSet::new();
     let mut bars = Vec::new();
-    for (bar, listed) in rows {
+    for (mut bar, listed) in rows {
         let on = date(&bar.day)?;
         if on > last || bar.ticker.trim().is_empty() {
             return Err(Fault::Input("collected prices: invalid row identity".into()));
         }
-        if [bar.high, bar.low, bar.close, bar.volume]
-            .iter()
-            .any(|v| v.is_infinite())
-        {
-            return Err(Fault::Input("collected prices: infinite raw value".into()));
+        // A vendor gives 0 for a money fund or a stock without a trade. One such value may not stop the whole day.
+        for price in [&mut bar.high, &mut bar.low, &mut bar.close] {
+            if !is_price(*price) {
+                *price = f64::NAN;
+            }
         }
-        // A price of 0 would be a loss of all, and make the volume in dollars and every return after it wrong.
-        if [bar.high, bar.low, bar.close].iter().any(|price| *price <= 0.0) || bar.volume < 0.0 {
-            return Err(Fault::Input(
-                "collected prices: a price or a volume that can't be".into(),
-            ));
+        if !(bar.volume.is_finite() && bar.volume >= 0.0) {
+            bar.volume = f64::NAN;
         }
         match listed {
             Some(1.0) => {
@@ -993,22 +990,21 @@ mod tests {
     fn invalid_rows_cannot_count_as_day_coverage_or_enter_history() {
         let store = Store::new();
         store.publish("00000001", DAY, PRICES);
-        for (day, ticker, listed, high) in [
-            (Some(DAY), Some(NAME), None, 4.0),
-            (None, Some(NAME), Some(true), 4.0),
-            (Some("invalid-day"), Some(NAME), Some(true), 4.0),
-            (Some(OTHER), Some(NAME), Some(true), 4.0),
-            (Some(DAY), None, Some(true), 4.0),
-            (Some(DAY), Some(NAME), Some(true), f64::INFINITY),
+        for (day, ticker, listed) in [
+            (Some(DAY), Some(NAME), None),
+            (None, Some(NAME), Some(true)),
+            (Some("invalid-day"), Some(NAME), Some(true)),
+            (Some(OTHER), Some(NAME), Some(true)),
+            (Some(DAY), None, Some(true)),
         ] {
-            store.table(vec![day], vec![ticker], vec![listed], high, None);
+            store.table(vec![day], vec![ticker], vec![listed], 4.0, None);
             let fault = store.bars().unwrap_err().to_string();
             assert!(!fault.contains("no rows") && !fault.contains("invalid-day"));
         }
     }
 
     #[test]
-    fn a_price_or_a_volume_that_can_not_be_enters_history() {
+    fn a_price_of_0_enters_history_or_stops_the_day() {
         let store = Store::new();
         store.publish("00000001", DAY, PRICES);
         let of = |numbers: [f64; 4]| {
@@ -1018,14 +1014,22 @@ mod tests {
             let listed = Arc::new(BooleanArray::from(vec![true])) as ArrayRef;
             let columns = [("trading_day", text(DAY)), ("ticker", text(NAME)), ("listed", listed)];
             store.write(PRICES, columns.into_iter().chain(numbers).collect());
-            store.bars()
+            let bars = store.bars().unwrap();
+            let [bar] = bars.as_slice() else { panic!("one row") };
+            [bar.high, bar.low, bar.close, bar.volume]
         };
         // Nobody may have traded it.
-        assert!(of([4.0, 2.0, 3.0, 0.0]).is_ok());
-        for (column, bad) in [(0, 0.0), (1, 0.0), (2, 0.0), (0, -1.0), (1, -1.0), (2, -1.0), (3, -1.0)] {
+        assert_eq!(of([4.0, 2.0, 3.0, 0.0]), [4.0, 2.0, 3.0, 0.0]);
+        let bad = [(0, 0.0), (1, 0.0), (2, 0.0), (0, -1.0), (1, -1.0), (2, -1.0), (3, -1.0)];
+        for (column, bad) in bad.into_iter().chain((0..4).map(|column| (column, f64::INFINITY))) {
             let mut numbers = [4.0, 2.0, 3.0, 5.0];
             numbers[column] = bad;
-            assert!(of(numbers).is_err(), "{numbers:?}");
+            for (place, (read, given)) in of(numbers).into_iter().zip(numbers).enumerate() {
+                assert!(
+                    if place == column { read.is_nan() } else { read == given },
+                    "{numbers:?}"
+                );
+            }
         }
     }
 
