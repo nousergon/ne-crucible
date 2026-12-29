@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use crate::{
     Fault,
-    orders::{ByName, NEAREST_STOP, ROUNDING, price},
+    orders::{ByName, NEAREST_STOP, ROUNDING, is_price, price},
 };
 
 /// A stop that is open at the broker.
@@ -74,7 +74,7 @@ pub fn stops(of: &Holdings) -> Result<Changes, Fault> {
         }
         // Down to the cent, so that it is never nearer to the price than it should be.
         let at = price(&of.prices, name).map(|price| (price * (1.0 - of.below) * 100.0 + ROUNDING).floor() / 100.0);
-        match at.filter(|at| *at > 0.0) {
+        match at.filter(|at| is_price(*at)) {
             Some(price) => changes.place.push(Place {
                 name: name.clone(),
                 shares,

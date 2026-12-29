@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     Fault,
-    orders::{ByName, Order, Side},
+    orders::{ByName, Order, Side, is_price},
 };
 
 /// The account at the other end, so that nobody trades in the wrong one.
@@ -28,6 +28,19 @@ pub enum Kind {
     Sell,
     /// Sells once the price has fallen to it. The number tells the stops of one name and day apart.
     Stop(u32),
+}
+
+impl Kind {
+    pub fn side(self) -> Side {
+        match self {
+            Kind::Buy => Side::Buy,
+            Kind::Sell | Kind::Stop(_) => Side::Sell,
+        }
+    }
+
+    pub fn is_stop(self) -> bool {
+        matches!(self, Kind::Stop(_))
+    }
 }
 
 /// The name of an order of ours, which the broker keeps with it. The same order always has the same one, so after a
@@ -79,7 +92,7 @@ impl Key {
             kind,
         };
         // A second way to write the same key would let one order go twice.
-        (key.text() == text).then_some(key)
+        (key.text() == text && !name.is_empty()).then_some(key)
     }
 }
 
@@ -92,11 +105,13 @@ pub struct Ticket {
 }
 
 impl Ticket {
-    pub fn side(&self) -> Side {
-        match self.key.kind {
-            Kind::Buy => Side::Buy,
-            Kind::Sell | Kind::Stop(_) => Side::Sell,
+    pub fn check(&self) -> Result<(), Fault> {
+        let stop = self.stop.is_some() == self.key.kind.is_stop() && self.stop.is_none_or(is_price);
+        let key = Key::read(&self.key.text()).as_ref() == Some(&self.key);
+        if !key || self.shares == 0 || !stop {
+            return Err(Fault::Input("this is no whole order".into()));
         }
+        Ok(())
     }
 }
 
@@ -118,18 +133,14 @@ impl Known {
     /// Our key, or `None` for an order of somebody else. An order that can't be as the broker says is a fault.
     pub fn ours(&self) -> Result<Option<Key>, Fault> {
         if self.filled > self.order.shares {
-            return Err(Fault::Input(format!("{} has more filled than ordered", self.key)));
+            return Err(Fault::Input("an order has more filled than ordered".into()));
         }
         let Some(key) = Key::read(&self.key) else {
             return Ok(None);
         };
-        let side = match key.kind {
-            Kind::Buy => Side::Buy,
-            Kind::Sell | Kind::Stop(_) => Side::Sell,
-        };
-        let stop = matches!(key.kind, Kind::Stop(_));
-        if key.name != self.order.name || side != self.order.side || stop != self.stop.is_some() {
-            return Err(Fault::Input(format!("{} doesn't match its order", self.key)));
+        let kind = key.kind;
+        if key.name != self.order.name || kind.side() != self.order.side || kind.is_stop() != self.stop.is_some() {
+            return Err(Fault::Input("a key of ours doesn't match its order".into()));
         }
         Ok(Some(key))
     }
