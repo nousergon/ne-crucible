@@ -171,8 +171,10 @@ pub const COMPANY_COLUMNS: [&str; 12] = [
     "eps_growth_3y_ratio",
     "capex_growth_5y_ratio",
     "payout_ratio",
-    "sector_earliest_snapshot_backfill_raw",
+    SECTOR_AGE,
 ];
+/// The one of them that doesn't come from a company's filings.
+pub const SECTOR_AGE: &str = "sector_earliest_snapshot_backfill_raw";
 
 const NAN: f64 = f64::NAN;
 
