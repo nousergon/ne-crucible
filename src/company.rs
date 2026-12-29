@@ -104,6 +104,16 @@ const CURRENT_ASSETS: &[&str] = &["AssetsCurrent"];
 const CURRENT_LIABILITIES: &[&str] = &["LiabilitiesCurrent"];
 const SHARES: &[&str] = &["dei:EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding"];
 const AVERAGE_SHARES: &[&str] = &["WeightedAverageNumberOfDilutedSharesOutstanding"];
+/// What a balance sheet says of debt: all long-term debt, what of it is due later than within a year, and what is due
+/// within it. Then all that is due within a year, short-term debt alone, and commercial paper, which is a part of that.
+const DEBT: [&[&str]; 6] = [
+    &["LongTermDebt"],
+    &["LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations"],
+    &["LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent"],
+    &["DebtCurrent"],
+    &["ShortTermBorrowings"],
+    &["CommercialPaper"],
+];
 /// Every balance sheet has it.
 const ASSETS: &[&str] = &["Assets"];
 
@@ -130,7 +140,7 @@ fn plain(concept: &str) -> &str {
 
 /// Whether `figures` looks at such a number. A filing has some thousand others.
 pub fn reads(concept: &str) -> bool {
-    READ.iter().any(|names| names.contains(&plain(concept)))
+    READ.iter().chain(&DEBT).any(|names| names.contains(&plain(concept)))
 }
 
 /// A company that reports no more isn't kept at its last numbers for longer than this.
@@ -139,6 +149,8 @@ const OLDEST: i64 = 400;
 const YEAR: [i64; 4] = [364, 365, 366, 371];
 /// So many days away from the same day of another year does a year of weeks end.
 const WEEK: f64 = 7.0;
+/// Reports round. Numbers for the same debt that are apart by at most this share of all debt are equal.
+const ROUNDED: f64 = 0.01;
 /// No growth above this is believed.
 const MOST_GROWTH: f64 = 2.0;
 
@@ -152,7 +164,7 @@ type Spans = BTreeMap<(Date, Date), Said>;
 
 /// What was known about one company on a day.
 struct Known<'a> {
-    /// All that was filed, also what can't be. Only so does `silent` see all that there is.
+    /// All that was filed, also what can't be. Only so does `named` see all that there is.
     facts: Vec<&'a Fact>,
     on: Date,
     /// The day of its newest balance sheet. What it has, owes and earns is of this day or of the twelve months until it, so
@@ -233,10 +245,11 @@ impl Known<'_> {
         whole.map(|((_, end), said)| (end, said)).collect()
     }
 
-    /// Whether no report has any number about these since a day, not even one that can't be used.
-    fn silent(&self, names: &[&str], since: Date) -> bool {
-        let of = |fact: &&Fact| names.contains(&plain(&fact.concept)) && fact.start.max(Some(fact.end)) >= Some(since);
-        !self.facts.iter().any(of)
+    /// All numbers that any report has about these since a day, also those that can't be used.
+    fn named(&self, names: &[&str], since: Date) -> impl Iterator<Item = &Fact> {
+        let of =
+            move |fact: &&Fact| names.contains(&plain(&fact.concept)) && fact.start.max(Some(fact.end)) >= Some(since);
+        self.facts.iter().copied().filter(of)
     }
 
     /// A company that paid none doesn't say so. So its dividends are 0 if it has the cash flow statements of the twelve months
@@ -244,9 +257,49 @@ impl Known<'_> {
     fn dividends(&self) -> Option<f64> {
         let none = || {
             let (_, first) = self.months(FROM_OPERATIONS)?;
-            self.silent(DIVIDENDS, first).then_some(0.0)
+            self.named(DIVIDENDS, first).next().is_none().then_some(0.0)
         };
         self.year(DIVIDENDS).or_else(none)
+    }
+
+    /// All that it borrowed. That has three parts: long-term debt that is due later, long-term debt that is due within a
+    /// year, and short-term debt. A report names some of them or sums of two.
+    ///
+    /// The parts come from what is named. A company without short-term debt, or with none due soon, doesn't say so, so what
+    /// isn't named counts as none, but long-term debt must be named. Then every number about debt must be what the parts
+    /// say, or nobody knows.
+    fn debt(&self) -> Option<f64> {
+        let day = self.day?;
+        let mut named = DEBT.iter().flat_map(|names| self.named(names, day));
+        let usable = |fact: &Fact| fact.can_be() && fact.unit == "USD" && fact.start.is_none() && fact.value >= 0.0;
+        if !named.all(usable) {
+            return None;
+        }
+        let said = DEBT.map(|names| {
+            let of_day = self.named(names, day).filter(|fact| fact.end == day);
+            of_day.map(|fact| fact.value).collect::<Vec<_>>()
+        });
+        let most = |values: &Vec<f64>| values.iter().copied().reduce(f64::max);
+        let [long, later, soon, due, short, paper] = said.each_ref().map(most);
+        let without = |sum: Option<f64>, part: Option<f64>| Some(sum? - part?);
+        let soon = soon.or(without(long, later)).or(without(due, short));
+        if soon.is_none() && long.is_some() && due.is_some() {
+            // How much of it is in both isn't said.
+            return None;
+        }
+        let soon = soon.unwrap_or(0.0);
+        let later = later.or(without(long, Some(soon)))?;
+        let short = short.or(without(due, Some(soon))).or(paper).unwrap_or(0.0);
+        let paper = paper.unwrap_or(0.0);
+
+        let all = later + soon + short;
+        let near = |a: f64, b: f64| (a - b).abs() <= ROUNDED * all;
+        let parts = [later + soon, later, soon, soon + short, short, paper];
+        let agree = |(of, part): (&Vec<f64>, f64)| of.iter().all(|value| near(*value, part));
+        let least = [(later, 0.0), (soon, 0.0), (short, paper)];
+        let fits =
+            said.iter().zip(parts).all(agree) && least.iter().all(|(part, least)| part >= least || near(*part, *least));
+        fits.then_some(all)
     }
 
     /// By how much the newest whole year is above the one so many years before, for each year between.
@@ -332,9 +385,12 @@ fn over(value: f64, of: f64) -> Option<f64> {
 type Figure = fn(&Known<'_>) -> Option<f64>;
 
 /// How each input that comes from filings is computed.
-const FIGURES: [(&str, Figure); 10] = [
+const FIGURES: [(&str, Figure); 11] = [
     (RETURN_ON_EQUITY, |of| {
         Some(over(of.year(INCOME)?, of.balance(EQUITY)?)?.clamp(-1.0, 1.0))
+    }),
+    (DEBT_TO_EQUITY, |of| {
+        Some((over(of.debt()?, of.balance(EQUITY)?)? / 2.0).clamp(-3.0, 3.0))
     }),
     (GROSS_MARGIN, |of| {
         Some(over(of.gross_profit()?, of.year(REVENUE)?)?.clamp(0.0, 1.0))
@@ -454,6 +510,7 @@ mod tests {
         facts.extend([
             at("Assets", 1000.0),
             at("StockholdersEquity", 100.0),
+            at("LongTermDebt", 50.0),
             at("AssetsCurrent", 90.0),
             at("LiabilitiesCurrent", 60.0),
             count(SHARES[0], None, "2026-09-30", 100.0),
@@ -483,6 +540,7 @@ mod tests {
     fn a_figure_that_is_never_computed_or_wrong() {
         let expected = [
             (RETURN_ON_EQUITY, 0.2),
+            (DEBT_TO_EQUITY, 0.25),
             (GROSS_MARGIN, 0.4),
             (CURRENT_RATIO, 0.5),
             (PRICE_TO_EARNINGS, 50.0 / 30.0),
@@ -731,6 +789,99 @@ mod tests {
     }
 
     #[test]
+    fn a_debt_that_counts_twice_or_not() {
+        // It has 100 that is due later, 10 of its long-term debt that is due soon, and 5 of short-term debt, 3 of them paper.
+        const ALL: [f64; 6] = [110.0, 100.0, 10.0, 15.0, 5.0, 3.0];
+        let debt = |values: [Option<f64>; 6]| {
+            let mut facts = without(DEBT[0][0]);
+            let named = DEBT
+                .iter()
+                .zip(values)
+                .filter_map(|(names, value)| Some(at(names[0], value?)));
+            facts.extend(named);
+            let ratio = figure(&facts, DEBT_TO_EQUITY);
+            (!ratio.is_nan()).then_some((ratio * 200.0).round())
+        };
+        for named in 0..64 {
+            let has = |i: usize| named >> i & 1 == 1;
+            let (long, later, soon, due, short, paper) = (has(0), has(1), has(2), has(3), has(4), has(5));
+            // Only if nothing else tells them does what isn't named count as none.
+            let short_term = match (due || short, paper) {
+                (true, _) => 5.0,
+                (false, true) => 3.0,
+                (false, false) => 0.0,
+            };
+            let expected = match (long, later) {
+                (false, false) => None,
+                (true, false) if due && !soon && !short => None,
+                (false, true) if !due && !soon => Some(100.0 + short_term),
+                _ => Some(110.0 + short_term),
+            };
+            let values = std::array::from_fn(|i| has(i).then_some(ALL[i]));
+            assert_eq!(debt(values), expected, "{values:?}");
+        }
+        let some = |values: [f64; 6]| debt(values.map(|value| (!value.is_nan()).then_some(value)));
+        const NO: f64 = f64::NAN;
+        for contradiction in [
+            [NO, 100.0, 10.0, 8.0, NO, NO],
+            [NO, 100.0, NO, 5.0, 10.0, NO],
+            [NO, 100.0, NO, 5.0, NO, 10.0],
+            [NO, 100.0, NO, NO, 5.0, 8.0],
+            [NO, 100.0, 10.0, 25.0, 5.0, NO],
+            [90.0, 100.0, NO, NO, NO, NO],
+            [110.0, 100.0, NO, 5.0, NO, NO],
+            [110.0, 100.0, NO, 12.0, NO, 5.0],
+            [110.0, 100.0, 20.0, NO, NO, NO],
+            [9.0, NO, 15.0, NO, NO, NO],
+            [9.0, NO, NO, 15.0, 0.0, NO],
+            [NO, -100.0, NO, NO, NO, NO],
+            [1000.0, NO, NO, NO, -5.0, NO],
+        ] {
+            assert_eq!(some(contradiction), None, "{contradiction:?}");
+        }
+        assert_eq!(some([110.0, 100.0, 9.9, NO, NO, NO]), Some(110.0), "a rounded number");
+        // Three reports of one number, the first and the last too far apart, in whatever order.
+        for values in [[100.0, 101.0, 102.0], [101.0, 100.0, 102.0], [102.0, 101.0, 100.0]] {
+            let facts = without(DEBT[0][0]).into_iter();
+            let facts: Vec<Fact> = facts.chain(values.map(|value| at(DEBT[0][0], value))).collect();
+            assert!(figure(&facts, DEBT_TO_EQUITY).is_nan(), "{values:?}");
+        }
+        // Paper that is said to be none and also 10.
+        for paper in [[0.0, 10.0], [10.0, 0.0]] {
+            let papers = paper.map(|value| at("CommercialPaper", value));
+            let facts: Vec<Fact> = whole().into_iter().chain(papers).collect();
+            assert!(figure(&facts, DEBT_TO_EQUITY).is_nan(), "{paper:?}");
+        }
+        // What a later day says is another debt.
+        let later = Fact {
+            end: date(ON),
+            filed: date(ON),
+            ..at(DEBT[0][0], 999.0)
+        };
+        let papers = [at("ShortTermBorrowings", 20.0), at("CommercialPaper", 10.0)];
+        let facts: Vec<Fact> = whole().into_iter().chain(papers).chain([later]).collect();
+        assert!(!figure(&facts, DEBT_TO_EQUITY).is_nan());
+        // Beside a number that can't be used or says something else, one that can isn't sure either.
+        for names in DEBT {
+            for name in names {
+                let foreign = Fact {
+                    unit: "EUR".into(),
+                    ..at(name, 1.0)
+                };
+                let span = Fact {
+                    start: Some(date("2025-10-01")),
+                    ..at(name, 1.0)
+                };
+                // The last says something else than the number before it.
+                for of in [foreign, span, at(name, f64::NAN), at(name, 999.0)] {
+                    let facts: Vec<Fact> = whole().into_iter().chain([at(name, 1.0), of]).collect();
+                    assert!(figure(&facts, DEBT_TO_EQUITY).is_nan(), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_ratio_to_nothing_or_less_that_looks_like_a_number() {
         let of = |concept: &str, value: f64| {
             let mut facts = whole();
@@ -739,7 +890,7 @@ mod tests {
             facts
         };
         let less = of("StockholdersEquity", -100.0);
-        assert!(figure(&less, RETURN_ON_EQUITY).is_nan());
+        assert!(figure(&less, RETURN_ON_EQUITY).is_nan() && figure(&less, DEBT_TO_EQUITY).is_nan());
         assert!(figure(&of("Revenues", 0.0), GROSS_MARGIN).is_nan());
         assert!(figure(&of("NetIncomeLoss", 0.0), PRICE_TO_EARNINGS).is_nan());
         assert!(figure(&of("StockholdersEquity", 0.0), PRICE_TO_BOOK).is_nan());
