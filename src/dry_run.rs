@@ -303,10 +303,15 @@ fn trade(
     journal: &Path,
     run_id: String,
 ) -> Result<Done, Fault> {
-    let Prices { ways, closes, priced } = prices(of, last);
+    let Prices {
+        ways,
+        closes,
+        priced,
+        traded,
+    } = prices(of, last);
     let mut paid_out = 0.0;
     // Before the session a broker turns a holding and its stop into the new shares.
-    let mut before: ByName<Held> = ByName::new();
+    let mut opening: ByName<Held> = ByName::new();
     for (name, held) in last.into_iter().flat_map(|last| &last.held) {
         let night = of.night(name);
         // A dividend changes neither what a holding cost nor its stop.
@@ -325,7 +330,7 @@ fn trade(
                 ..stop
             });
             let (shares, cost, price) = (whole as u64, price(held.cost), of.next(name, held.price));
-            before.insert(
+            opening.insert(
                 name.clone(),
                 Held {
                     shares,
@@ -336,14 +341,17 @@ fn trade(
             );
         }
     }
-    let shares = before.iter().map(|(name, of)| (name.clone(), of.shares)).collect();
-    let paid = before.iter().map(|(name, of)| (name.clone(), of.cost)).collect();
+    let shares = opening.iter().map(|(name, of)| (name.clone(), of.shares)).collect();
+    let paid = opening.iter().map(|(name, of)| (name.clone(), of.cost)).collect();
     let clock = Clock::new(OPEN, USUAL_CLOSE);
     let cash = last.map_or(limits.cash, |last| last.cash) + paid_out;
     let mut market = Market::new(ACCOUNT, cash, shares, ways, &clock)?.with_paid(paid);
     let mut old = BTreeSet::new();
-    for (name, of) in &before {
-        let Some(stop) = of.stop else { continue };
+    for (name, of) in &opening {
+        // Where nobody traded no stop is reached, also if a dividend put the last price under it. It stays for the next day.
+        let Some(stop) = of.stop.filter(|_| traded.contains(name)) else {
+            continue;
+        };
         let day = stop.day.to_string();
         old.insert(day.clone());
         market.place(&Ticket {
@@ -431,7 +439,10 @@ fn trade(
         let cost = price(market.paid(), &name);
         let cost = cost.ok_or_else(|| Fault::Input("nobody knows what a holding cost".into()))?;
         let price = price(&closes, &name).ok_or_else(|| Fault::Input("a holding never had a price".into()))?;
-        let mut stop = None;
+        let mut stop = opening
+            .get(&name)
+            .filter(|_| !traded.contains(&name))
+            .and_then(|of| of.stop);
         for (key, of) in &orders {
             if let (Some(key), Some(price)) = (key, of.stop)
                 && let Kind::Stop(number) = key.kind
@@ -510,6 +521,8 @@ struct Prices {
     closes: ByName<f64>,
     /// Those with a close on the day itself.
     priced: BTreeSet<String>,
+    /// Those with any price on the day itself.
+    traded: BTreeSet<String>,
 }
 
 fn prices(of: &Known, last: Option<&Done>) -> Prices {
@@ -533,10 +546,14 @@ fn prices(of: &Known, last: Option<&Done>) -> Prices {
         close: at,
     };
     let mut ways: ByName<Way> = closes.iter().map(|(name, at)| (name.clone(), still(*at))).collect();
-    let mut priced = BTreeSet::new();
+    let (mut priced, mut traded) = (BTreeSet::new(), BTreeSet::new());
     for bar in of.prices {
         let valid = |price: f64| Some(price).filter(|price| is_price(*price));
         let (low, high, close) = (valid(bar.low), valid(bar.high), valid(bar.close));
+        if low.or(high).or(close).is_none() {
+            continue;
+        }
+        traded.insert(bar.ticker.clone());
         let Some(before) = closes.get(&bar.ticker).copied().or(close) else {
             continue;
         };
@@ -559,7 +576,12 @@ fn prices(of: &Known, last: Option<&Done>) -> Prices {
             priced.insert(bar.ticker.clone());
         }
     }
-    Prices { ways, closes, priced }
+    Prices {
+        ways,
+        closes,
+        priced,
+        traded,
+    }
 }
 
 #[cfg(test)]
@@ -734,10 +756,10 @@ mod tests {
         let still = traded_after(&split, false, SECOND, Some(&first), &bars, &went)?.held["AAA"];
         assert_eq!((still.shares, still.price, still.stop.unwrap().price), (100, 5.0, 4.5));
 
-        // One pays a twentieth. The other becomes two companies, and the broker counts what it cost and its stop anew. Neither
+        // One pays so much that its last price is under its stop. The other becomes two companies, and the broker counts what it cost and its stop anew. Neither
         // has a price on the day, so the book is worth as much as before.
         let pays = Night {
-            dividend: 0.95,
+            dividend: 0.85,
             ..Night::QUIET
         };
         let spins = Night {
@@ -747,12 +769,12 @@ mod tests {
         let went = [("AAA", [f64::NAN; 3]), ("BBB", [f64::NAN; 3])];
         let night = [("AAA", pays), ("BBB", spins)];
         let third = traded_after(&night, true, SECOND, Some(&first), &bars, &went)?;
-        assert!((third.paid_out - 25.0 - 100.0).abs() < 1e-9 && third.cash == first.cash + third.paid_out);
+        assert!((third.paid_out - 75.0 - 100.0).abs() < 1e-9 && third.cash == first.cash + third.paid_out);
         let of = |name: &str| {
             let of = third.held[name];
             (of.shares, of.cost, of.price, of.stop.unwrap().price)
         };
-        assert_eq!((of("AAA"), of("BBB")), ((50, 10.0, 9.5, 9.0), (40, 7.5, 7.5, 6.75)));
+        assert_eq!((of("AAA"), of("BBB")), ((50, 10.0, 8.5, 9.0), (40, 7.5, 7.5, 6.75)));
         Ok(())
     }
 

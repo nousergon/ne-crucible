@@ -304,15 +304,14 @@ fn adjusted(published: &Published) -> Result<Vec<Adjusted>, Fault> {
         let day = date(&day)?;
         let split = match (kind.as_str(), state.as_str()) {
             ("split", "applied") if *price > 0.0 && *volume > 0.0 => true,
-            ("dividend", "applied") if *price > 0.0 && *price <= 1.0 => false,
+            ("dividend", "applied") if *price > 0.0 && *price <= 1.0 && *volume == 1.0 => false,
             ("split" | "dividend", "unseen" | "withdrawn") => continue,
             _ => return Err(wrong()),
         };
         // The vendor's volumes don't show every change of the number. A stock isn't worth more for it, so a higher price
         // means fewer shares.
         let shares = match split {
-            true if price * volume > 1.0 + 1e-6 => 1.0 / price,
-            true => *volume,
+            true => volume.min(1.0 / price),
             false => 1.0,
         };
         if !seen.insert((ticker.clone(), day, split)) {
@@ -1421,12 +1420,14 @@ mod tests {
         }
         assert!(row(split, 0.5, 0.0).is_err() && row(split, 0.0, 2.0).is_err());
         let pays = [Some(NAME), Some(DAY), Some("dividend"), Some("applied")];
-        assert!(row(pays, 0.0, 1.0).is_err() && row(pays, 1.1, 1.0).is_err());
+        assert!(row(pays, 0.0, 1.0).is_err() && row(pays, 1.1, 1.0).is_err() && row(pays, 0.9, 2.0).is_err());
 
         // Twice on a day, on whichever one.
         for kind in ["split", "dividend"] {
-            let twice = ([Some(NAME), Some(PRIOR), Some(kind), Some("applied")], 0.5, 2.0);
-            adjust(&store, &[twice, twice]);
+            let once = ([Some(NAME), Some(PRIOR), Some(kind), Some("applied")], 0.5, 1.0);
+            adjust(&store, &[once]);
+            assert!(store.figures().is_ok());
+            adjust(&store, &[once, once]);
             assert!(store.figures().is_err());
         }
     }
