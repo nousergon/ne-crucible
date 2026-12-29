@@ -39,7 +39,7 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 | `write-features STORE DAY OUT_FILE` | The same for the stocks that are in an index on the day, from a copy of ne-data's store and nothing else |
 | `dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE]` | Trades a day that is over at a pretended broker, from what was known before it. See below |
 | `score ARCHIVE RECIPES NAME DAY` | Scores a day's stocks. [Scores](#scores) says how |
-| `evening STORE ARCHIVE RECIPES NAME OTHER_SCORES OUT_FILE` | Makes the features and scores of each published day that the archive still lacks, the oldest first, from the archive's first scores on. `OUT_FILE` has a row for each of the newest ten days: how many stocks and rows, how long it took, and how alike another engine's `OTHER_SCORES/DAY.json` rank the stocks. Run again after a failure, it goes on where it stopped |
+| `evening STORE ARCHIVE RECIPES NAME OTHER_SCORES OUT_FILE` | Makes the features and scores of each published day that isn't done in the archive, the oldest first. The days before the first published one must be there. `OUT_FILE` has a row for each of the newest ten days: how many stocks and rows, how long it took, and how alike another engine's `OTHER_SCORES/DAY.json` rank the stocks. Run again after a failure, it goes on where it stopped. An archive is for one `NAME` |
 | `account` | Reads the account at Interactive Brokers once and logs how much of it came. It never sends an order |
 
 `ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.

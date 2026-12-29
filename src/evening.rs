@@ -1,11 +1,11 @@
-//! What an evening adds to the archive: the features and scores of each day that ne-data has published since the archive's
-//! first scores. Then it says how alike these scores and those of another engine rank the stocks.
+//! What an evening adds to the archive: the features and scores of each day that ne-data has published and that isn't done.
+//! Then it says how alike these scores and those of another engine rank the stocks.
 //!
-//! `days/DAY.json` in the archive says what came of a day. It is written last, so a day without it isn't done, and the next
-//! evening does it again: what is there already must come out the same.
+//! `days/DAY.json` in the archive says what came of a day. It is written last, so a day without it isn't done, and is made
+//! anew from what is published then. A day that is done stays as it is. An archive is for one recipe and those it learns from.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     time::Instant,
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::{
-    Fault,
+    Fault, alone,
     broker::journal,
     calendar::Date,
     learn::{self, Archive},
@@ -26,21 +26,31 @@ use crate::{
 /// So many days are in the record of an evening, so one that is made up for later is still seen.
 const SHOWN: usize = 10;
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+/// What came of a day.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Done {
-    day: Date,
+pub struct Came {
     stocks: usize,
     /// How many rows the model learned from.
     rows_learned: usize,
     ms: u64,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Done {
+    day: Date,
+    /// All that the recipe says, as in the scores.
+    recipe: String,
+    came: Came,
+}
+
 /// A day in the record of an evening.
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Row {
+    day: Date,
     #[serde(flatten)]
-    done: Done,
+    came: Came,
     /// The rank correlation with the other engine's scores, once it has some for the day. 1 is the same order.
     alike: Option<f64>,
     /// Over so many stocks, those that both have.
@@ -51,71 +61,95 @@ fn unusable(fault: &io::Error) -> Fault {
     Fault::Input(format!("the evening's files can't be used: {:?}", fault.kind()))
 }
 
-fn there(file: &Path) -> Result<bool, Fault> {
-    file.try_exists().map_err(|fault| unusable(&fault))
-}
-
 fn done_of(archive: &Archive, day: Date) -> PathBuf {
     archive.folder.join("days").join(format!("{day}.json"))
 }
 
-/// Does each of these published days that isn't done yet, the oldest first. `features` writes a day's features to a file. If
-/// a trading day is missing between them, its successors can't be scored, and that is a fault.
+/// Removes a file that a run before may have left.
+pub fn clear(file: &Path) -> Result<(), Fault> {
+    match fs::remove_file(file) {
+        Err(fault) if fault.kind() != io::ErrorKind::NotFound => Err(unusable(&fault)),
+        _ => Ok(()),
+    }
+}
+
+/// The days that are done, each looked at, because one that only seems done would never be made.
+fn done(archive: &Archive, recipe: &Recipe) -> Result<BTreeMap<Date, Came>, Fault> {
+    let mut all = BTreeMap::new();
+    for day in learn::files(&archive.folder.join("days"), ".json")? {
+        let text = fs::read(done_of(archive, day)).map_err(|fault| unusable(&fault))?;
+        let done: Option<Done> = journal::whole(&text);
+        let done = done.filter(|done| done.day == day && done.recipe == recipe.said);
+        let done = done.ok_or_else(|| {
+            Fault::Input(format!(
+                "the archive doesn't say what came of {day}, or it is of another recipe"
+            ))
+        })?;
+        all.insert(day, done.came);
+    }
+    Ok(all)
+}
+
+/// Does each of these published days that isn't done yet, the oldest first, and gives all that are done. `features` writes a
+/// day's features to a file. If a trading day is missing between them, its successors can't be scored, and that is a fault.
 pub fn catch_up(
     published: &BTreeSet<Date>,
     archive: &Archive,
     recipe: &Recipe,
     features: impl Fn(Date, &Path) -> Result<(), Fault>,
-) -> Result<(), Fault> {
-    // The past before it came from elsewhere.
-    let first = archive.scored(recipe)?.first().copied();
-    let first = first.ok_or_else(|| Fault::Input("the archive has no scores to go on from".into()))?;
-    if published.range(first..).next().is_none() {
-        return Err(Fault::Input(
-            "nothing is published since the archive's first scores".into(),
-        ));
+) -> Result<BTreeMap<Date, Came>, Fault> {
+    let _alone = alone(&archive.folder)?;
+    let mut all = done(archive, recipe)?;
+    if published.is_empty() {
+        return Err(Fault::Input("nothing is published".into()));
     }
-    for day in published.range(first..) {
-        let (start, file) = (Instant::now(), done_of(archive, *day));
-        if there(&file)? {
+    for day in published {
+        if all.contains_key(day) {
             continue;
         }
-        let of_day = archive.features_of(*day);
-        if !there(&of_day)? {
-            features(*day, &of_day)?;
+        let start = Instant::now();
+        // From a run that was cut short. The day may have been published again since.
+        for file in archive.files_of(recipe, *day) {
+            clear(&file)?;
         }
+        features(*day, &archive.features_of(*day))?;
         // The last one is the recipe itself.
         let mut last = None;
-        for (name, stocks, rows_learned) in archive.score(recipe, *day)? {
+        for (name, stocks, rows_learned) in archive.score_alone(recipe, *day)? {
             info!(%day, name, stocks, rows_learned, "scored");
             last = Some((stocks, rows_learned));
         }
         let (stocks, rows_learned) = last.ok_or_else(|| Fault::Input("a day has no scores".into()))?;
-        let done = Done {
-            day: *day,
+        let came = Came {
             stocks,
             rows_learned,
             ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         };
+        let done = Done {
+            day: *day,
+            recipe: recipe.said.clone(),
+            came: came.clone(),
+        };
         fs::create_dir_all(archive.folder.join("days")).map_err(|fault| unusable(&fault))?;
-        model::save(&file, &serde_json::to_vec(&done)?)?;
+        model::save(&done_of(archive, *day), &serde_json::to_vec(&done)?)?;
+        all.insert(*day, came);
     }
-    Ok(())
+    Ok(all)
 }
 
-/// The newest days that are done. `others` has the other engine's scores, a file `DAY.json` for each day. They may come later
-/// than ours, but if there are none for any of these days, or they can't be compared, that is a fault.
-pub fn record(archive: &Archive, recipe: &Recipe, others: &Path) -> Result<Vec<Row>, Fault> {
-    let days = learn::files(&archive.folder.join("days"), ".json")?;
+/// The newest of the days that are done. `others` has the other engine's scores, a file `DAY.json` for each day. They may
+/// come later than ours, but if there are none for any of these days, or they can't be compared, that is a fault.
+pub fn record(
+    done: BTreeMap<Date, Came>,
+    archive: &Archive,
+    recipe: &Recipe,
+    others: &Path,
+) -> Result<Vec<Row>, Fault> {
     let mut rows = Vec::new();
-    for day in days.into_iter().rev().take(SHOWN) {
-        let text = fs::read(done_of(archive, day)).map_err(|fault| unusable(&fault))?;
-        let done: Option<Done> = journal::whole(&text);
-        let done = done.filter(|done| done.day == day);
-        let done = done.ok_or_else(|| Fault::Input(format!("the archive doesn't say what came of {day}")))?;
+    for (day, came) in done.into_iter().rev().take(SHOWN) {
         let theirs = others.join(format!("{day}.json"));
         let (mut alike, mut stocks_in_both) = (None, None);
-        if there(&theirs)? {
+        if theirs.try_exists().map_err(|fault| unusable(&fault))? {
             let (ours, theirs) = (
                 archive.scores(recipe, day)?.alpha,
                 model::read_scores(&theirs, &day.to_string())?.alpha,
@@ -127,7 +161,8 @@ pub fn record(archive: &Archive, recipe: &Recipe, others: &Path) -> Result<Vec<R
             stocks_in_both = Some(ours.keys().filter(|name| theirs.contains_key(*name)).count());
         }
         rows.push(Row {
-            done,
+            day,
+            came,
             alike,
             stocks_in_both,
         });
@@ -153,52 +188,58 @@ mod tests {
 
     #[test]
     fn a_day_that_came_late_or_was_cut_short_is_passed_over() {
-        // The days 0 and 1 are the past, and day 1 has the first scores.
-        let files = Files::new(1);
-        let (archive, recipe) = (files.archive(), recipe(&[(NAME, FORMULA)]));
+        // Day 0 is the past.
+        let files = Files::new(0);
+        let (archive, first) = (files.archive(), recipe(&[(NAME, FORMULA)]));
         let made = RefCell::new(Vec::new());
         let features = |on: Date, _: &Path| {
             let at = (0..9).find(|at| day(*at) == on).unwrap();
-            files.features(at, &[1, 2, 3], |n| n as f64);
+            // Each time as many stocks as days were made.
+            let stocks: Vec<usize> = (1..made.borrow().len() + 2).collect();
+            files.features(at, &stocks, |n| n as f64);
             made.borrow_mut().push(at);
             Ok(())
         };
-        let catch_up = |of: &[usize]| catch_up(&days(of), &archive, &recipe, features);
-        assert!(catch_up(&[1]).is_err());
-        archive.score(&recipe, day(1)).unwrap();
-        assert!(catch_up(&[]).is_err() && catch_up(&[0]).is_err());
+        let catch_up = |of: &[usize]| catch_up(&days(of), &archive, &first, features);
+        let listed = || learn::files(&files.0.join("days"), ".json").unwrap();
+        assert!(catch_up(&[]).is_err());
 
         // Day 3 isn't published yet, so day 4 can't be scored.
-        assert!(
-            catch_up(&[0, 1, 2, 4])
-                .unwrap_err()
-                .to_string()
-                .contains("lacks a file")
-        );
-        assert_eq!(learn::files(&files.0.join("days"), ".json").unwrap(), days(&[1, 2]));
-        fs::remove_file(files.0.join("features").join(format!("{}.parquet", day(4)))).unwrap();
-        catch_up(&[0, 1, 2, 3, 4]).unwrap();
-        assert_eq!(
-            learn::files(&files.0.join("days"), ".json").unwrap(),
-            days(&[1, 2, 3, 4])
-        );
-        assert_eq!(*made.borrow(), [2, 4, 3, 4]);
+        let missing = catch_up(&[1, 2, 4]).unwrap_err().to_string();
+        assert!(missing.contains("lacks a file"));
+        assert_eq!(listed(), days(&[1, 2]));
+        let all = catch_up(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(listed(), days(&[1, 2, 3, 4]));
+        assert_eq!(*made.borrow(), [1, 2, 4, 3, 4]);
+        let stocks: Vec<usize> = all.values().map(|came| came.stocks).collect();
+        assert_eq!(stocks, [1, 2, 4, 5]);
 
-        // The run ended before it said that day 4 is done. Its scores are there and stay.
+        // The run ended before it said that day 4 is done, and the day has been published again since.
         fs::remove_file(done_of(&archive, day(4))).unwrap();
-        catch_up(&[1, 2, 3, 4]).unwrap();
-        assert!(done_of(&archive, day(4)).exists() && made.borrow().len() == 4);
+        assert_eq!(catch_up(&[1, 2, 3, 4]).unwrap()[&day(4)].stocks, 6);
+        assert_eq!(archive.scores(&first, day(4)).unwrap().alpha.len(), 6);
+        assert_eq!(made.borrow().len(), 6);
+
+        // What only seems done, and what another recipe did.
+        let other = recipe(&[("other", FORMULA)]);
+        assert!(super::catch_up(&days(&[1, 2, 3, 4]), &archive, &other, features).is_err());
+        fs::copy(done_of(&archive, day(2)), done_of(&archive, day(1))).unwrap();
+        assert!(catch_up(&[1, 2, 3, 4]).is_err());
     }
 
     #[test]
     fn an_evening_says_all_is_well_without_a_comparison() {
-        let files = Files::new(3);
+        let files = Files::new(0);
         let (archive, recipe) = (files.archive(), recipe(&[(NAME, FORMULA)]));
-        archive.score(&recipe, day(1)).unwrap();
-        catch_up(&days(&[1, 2, 3]), &archive, &recipe, |_, _| unreachable!()).unwrap();
+        let features = |on: Date, _: &Path| {
+            let at = (0..9).find(|at| day(*at) == on).unwrap();
+            files.features(at, &[1, 2, 3], |n| n as f64);
+            Ok(())
+        };
+        let done = catch_up(&days(&[1, 2, 3]), &archive, &recipe, features).unwrap();
         let theirs = files.0.join("theirs");
         fs::create_dir(&theirs).unwrap();
-        let record = || record(&archive, &recipe, &theirs);
+        let record = || record(done.clone(), &archive, &recipe, &theirs);
         assert!(record().is_err());
 
         // The size is what the recipe ranks by, and S4 is only here.
@@ -211,16 +252,14 @@ mod tests {
         };
         other(2, r#"{"S1": 0.1, "S2": 0.3, "S3": 0.2, "S4": 9.0}"#);
         let rows = record().unwrap();
-        let of = |row: &Row| (row.done.day, row.done.stocks, row.alike, row.stocks_in_both);
+        let of = |row: &Row| (row.day, row.came.stocks, row.alike, row.stocks_in_both);
         assert_eq!(of(&rows[0]), (day(3), 3, None, None));
         assert_eq!(of(&rows[1]), (day(2), 3, Some(0.5), Some(3)));
         assert_eq!(rows.len(), 3);
-        assert_eq!(serde_json::to_value(&rows[1]).unwrap()["day"], day(2).to_string());
+        let row = serde_json::to_value(&rows[1]).unwrap();
+        assert!(row["day"] == day(2).to_string() && row["stocks"] == 3);
 
         other(3, r#"{"S1": 0.1, "S2": 0.1, "S3": 0.1}"#);
-        assert!(record().is_err());
-        fs::remove_file(theirs.join(format!("{}.json", day(3)))).unwrap();
-        fs::copy(done_of(&archive, day(1)), done_of(&archive, day(2))).ok();
         assert!(record().is_err());
     }
 }

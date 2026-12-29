@@ -414,13 +414,15 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
             let (store, floor) = (Path::new(store), liquidity_floor()?);
             let archive = open(archive)?;
             let recipe = Recipe::read(Path::new(recipes), name)?;
-            evening::catch_up(&collected::days(store)?, &archive, &recipe, |day, file| {
+            // If this evening fails, there is no record, and not that of an earlier one.
+            evening::clear(Path::new(out))?;
+            let done = evening::catch_up(&collected::days(store)?, &archive, &recipe, |day, file| {
                 let day = day.to_string();
                 let of = collected::day(store, &day)?;
                 let built = features::build(&of.bars, &day, &of.companies, floor)?;
                 model::write_features(file, &built, &of.companies)
             })?;
-            let rows = evening::record(&archive, &recipe, Path::new(others))?;
+            let rows = evening::record(done, &archive, &recipe, Path::new(others))?;
             model::save(Path::new(out), &serde_json::to_vec(&rows)?)?;
             return Ok(Outcome::Same);
         }

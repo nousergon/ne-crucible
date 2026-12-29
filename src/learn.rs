@@ -72,6 +72,11 @@ impl Archive {
     pub fn score(&self, recipe: &Recipe, day: Date) -> Result<Vec<Scored>, Fault> {
         // Two runs at once would each miss what the other writes.
         let _alone = alone(&self.folder)?;
+        self.score_alone(recipe, day)
+    }
+
+    /// The same for one that already has the archive alone.
+    pub(crate) fn score_alone(&self, recipe: &Recipe, day: Date) -> Result<Vec<Scored>, Fault> {
         let mut recipes = Vec::new();
         in_order(recipe, &mut recipes);
         let mut past = self.past(&recipes, day)?;
@@ -163,9 +168,12 @@ impl Archive {
         })
     }
 
-    /// The days that this recipe has scored.
-    pub fn scored(&self, recipe: &Recipe) -> Result<BTreeSet<Date>, Fault> {
-        files(&self.folder.join("scores").join(&recipe.name), ".json")
+    /// Where the day's features are, and its scores by this recipe and by those it learns from.
+    pub(crate) fn files_of(&self, recipe: &Recipe, day: Date) -> Vec<PathBuf> {
+        let mut recipes = Vec::new();
+        in_order(recipe, &mut recipes);
+        let scores = recipes.into_iter().map(|recipe| self.scores_of(recipe, day));
+        scores.chain([self.features_of(day)]).collect()
     }
 
     pub fn features_of(&self, day: Date) -> PathBuf {
@@ -376,7 +384,7 @@ fn in_order<'a>(recipe: &'a Recipe, all: &mut Vec<&'a Recipe>) {
     }
 }
 
-/// Reads what is listed. Afterwards the list must still be the same. As no file is ever replaced, all of it was there then
+/// Reads what is listed. Afterwards the list must still be the same. As only a run that has the archive alone replaces a file, all of it was there then
 /// at one moment.
 fn steady<L: PartialEq, R>(
     list: impl Fn() -> Result<L, Fault>,
