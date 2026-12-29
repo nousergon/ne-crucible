@@ -68,6 +68,7 @@ pub fn protect(
                 key,
                 shares: of.shares,
                 stop: Some(of.price),
+                sized: of.price,
             })?;
             placed.insert(of.name.clone());
             continue;
@@ -253,6 +254,7 @@ mod tests {
             },
             shares,
             stop: kind.is_stop().then_some(80.0),
+            sized: 100.0,
         })
     }
 
