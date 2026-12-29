@@ -101,12 +101,13 @@ const LONG_DEBT_LATER: &[&str] = &["LongTermDebtNoncurrent", "LongTermDebtAndCap
 const LONG_DEBT_SOON: &[&str] = &["LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent"];
 /// All that is due within a year: that part and short-term debt.
 const DEBT_SOON: &[&str] = &["DebtCurrent"];
-/// Commercial paper is a part of short-term debt, and mostly all of it for those who name only that.
-const SHORT_DEBT: &[&str] = &["ShortTermBorrowings", "CommercialPaper"];
+const SHORT_DEBT: &[&str] = &["ShortTermBorrowings"];
+/// A part of short-term debt, and all of it for those who name no other.
+const PAPER: &[&str] = &["CommercialPaper"];
 /// Every balance sheet has it.
 const ASSETS: &[&str] = &["Assets"];
 
-const READ: [&[&str]; 20] = [
+const READ: [&[&str]; 21] = [
     INCOME,
     REVENUE,
     GROSS_PROFIT,
@@ -126,6 +127,7 @@ const READ: [&[&str]; 20] = [
     LONG_DEBT_SOON,
     DEBT_SOON,
     SHORT_DEBT,
+    PAPER,
     ASSETS,
 ];
 
@@ -258,11 +260,12 @@ impl Known<'_> {
         }
         let soon = of(LONG_DEBT_SOON);
         let long = of(LONG_DEBT).or_else(|| Some(later? + soon.unwrap_or(0.0)))?;
-        let short = match (of(SHORT_DEBT), due) {
-            (Some(short), _) => short,
-            // Some of what is due may be long-term debt, and that is counted already.
-            (None, Some(due)) => Some(due - soon?).filter(|short| *short >= 0.0)?,
-            (None, None) => 0.0,
+        let short = match (due, soon) {
+            // All that is due, without the part of the long-term debt, which is counted already.
+            (Some(due), Some(soon)) => Some(due - soon).filter(|short| *short >= 0.0)?,
+            // Nobody says how large that part is, so only a total of the rest will do.
+            (Some(_), None) => of(SHORT_DEBT)?,
+            (None, _) => of(SHORT_DEBT).or_else(|| of(PAPER)).unwrap_or(0.0),
         };
         Some(long + short)
     }
@@ -747,7 +750,7 @@ mod tests {
             figure(&facts, DEBT_TO_EQUITY) * 200.0
         };
         let (long, later, soon) = (LONG_DEBT[0], LONG_DEBT_LATER[0], LONG_DEBT_SOON[0]);
-        let (due, short, paper) = (DEBT_SOON[0], SHORT_DEBT[0], SHORT_DEBT[1]);
+        let (due, short, paper) = (DEBT_SOON[0], SHORT_DEBT[0], PAPER[0]);
         for (parts, owed) in [
             (&[(ALL_DEBT[0], 115.0), (later, 1.0), (due, 1.0)][..], 115.0),
             (&[(later, 100.0), (due, 15.0), (soon, 10.0), (short, 5.0)], 115.0),
@@ -759,6 +762,7 @@ mod tests {
             (&[(long, 110.0), (later, 100.0), (soon, 10.0), (short, 5.0)], 115.0),
             (&[(long, 110.0), (short, 5.0), (due, 15.0)], 115.0),
             (&[(long, 110.0), (soon, 10.0), (due, 15.0)], 115.0),
+            (&[(long, 110.0), (soon, 10.0), (due, 15.0), (paper, 3.0)], 115.0),
             (&[(long, 110.0)], 110.0),
         ] {
             assert!((debt(parts) - owed).abs() < 1e-9, "{parts:?}");
@@ -770,6 +774,7 @@ mod tests {
             &[(due, 15.0)],
             // Nobody says how much of what is due is in the long-term debt, or it can't be.
             &[(long, 110.0), (due, 15.0)],
+            &[(long, 110.0), (due, 15.0), (paper, 3.0)],
             &[(long, 110.0), (soon, 20.0), (due, 15.0)],
         ] {
             assert!(debt(parts).is_nan(), "{parts:?}");
