@@ -73,23 +73,44 @@ impl Archive {
         if !day.is_trading_day()? {
             return Err(fault("scores are for a trading day"));
         }
-        // Another run could add scores of an earlier day while this one learns, which would then have them only in part.
+        // Another run could add scores of an earlier day while this one learns.
         let _alone = alone(&self.folder)?;
-        let mut done = Vec::new();
-        self.score_after(recipe, day, &mut done)?;
-        Ok(done)
+        let mut made = Vec::new();
+        self.make(recipe, day, &mut made)?;
+        // Everything is looked at before the first is written, so a fault in one recipe leaves nothing of the others.
+        let mut new = Vec::new();
+        for of in &made {
+            match self.scores(of.recipe, day)? {
+                Some(before) if before == of.scores => (),
+                Some(_) => return Err(fault("the day has other scores already")),
+                None => new.push(of),
+            }
+        }
+        for of in new {
+            let file = self.scores_of(of.recipe, day);
+            let folder = file.parent().map_or(Ok(()), fs::create_dir_all);
+            folder.map_err(|fault| unusable(&fault))?;
+            model::write_scores(&file, &day.to_string(), of.scores.clone(), &of.recipe.said)?;
+        }
+        let scored = |of: Made| (of.recipe.name.clone(), of.scores.alpha.len(), of.learned);
+        Ok(made.into_iter().map(scored).collect())
     }
 
-    fn score_after(&self, recipe: &Recipe, day: Date, done: &mut Vec<Scored>) -> Result<(), Fault> {
+    /// The day's scores by the recipes that this one learns from, and then by itself.
+    fn make<'a>(&self, recipe: &'a Recipe, day: Date, made: &mut Vec<Made<'a>>) -> Result<(), Fault> {
         for other in &recipe.others {
-            self.score_after(other, day, done)?;
+            self.make(other, day, made)?;
         }
-        if done.iter().any(|(name, ..)| *name == recipe.name) {
+        if made.iter().any(|of| of.recipe.name == recipe.name) {
             return Ok(());
         }
         let mut rows = self
-            .rows(recipe, day)?
-            .ok_or_else(|| fault("the day has no features"))?;
+            .features(day, &recipe.columns[..recipe.features])?
+            .ok_or_else(|| missing(day))?;
+        for other in &recipe.others {
+            let of = made.iter().find(|of| of.recipe.name == other.name);
+            add(&mut rows, &of.ok_or_else(|| missing(day))?.scores);
+        }
         let all = rows.len();
         rows.retain(|_, values| values.iter().all(|value| value.is_finite()));
         enough(all - rows.len(), all, recipe)?;
@@ -105,17 +126,12 @@ impl Archive {
                 (self.ask(recipe, kind, params, &known, &rows)?, known.labels.len())
             }
         };
-        done.push((recipe.name.clone(), scores.alpha.len(), learned));
-        match self.scores(recipe, day)? {
-            Some(before) if before == scores => Ok(()),
-            Some(_) => Err(fault("the day has other scores already")),
-            None => {
-                let file = self.scores_of(recipe, day);
-                let made = file.parent().map_or(Ok(()), fs::create_dir_all);
-                made.map_err(|fault| unusable(&fault))?;
-                model::write_scores(&file, &day.to_string(), scores, &recipe.said)
-            }
-        }
+        made.push(Made {
+            recipe,
+            scores,
+            learned,
+        });
+        Ok(())
     }
 
     fn scores_of(&self, recipe: &Recipe, day: Date) -> PathBuf {
@@ -139,20 +155,19 @@ impl Archive {
         }
     }
 
-    /// The recipe's columns for each stock that the day has. Nothing if a file of the day isn't there, but every file
-    /// that is there must be right.
+    /// The recipe's columns for each stock that an earlier day has. Nothing if a file of the day isn't there, but every
+    /// file that is there must be right.
     fn rows(&self, recipe: &Recipe, day: Date) -> Result<Option<Rows>, Fault> {
-        let mut rows = self.features(day, &recipe.columns[..recipe.features])?;
+        let Some(mut rows) = self.features(day, &recipe.columns[..recipe.features])? else {
+            return Ok(None);
+        };
         for other in &recipe.others {
-            let scores = self.scores(other, day)?;
-            rows = rows.zip(scores).map(|(mut rows, scores)| {
-                for (name, values) in &mut rows {
-                    values.push(scores.alpha.get(name).copied().unwrap_or(f64::NAN));
-                }
-                rows
-            });
+            let Some(scores) = self.scores(other, day)? else {
+                return Ok(None);
+            };
+            add(&mut rows, &scores);
         }
-        Ok(rows)
+        Ok(Some(rows))
     }
 
     /// These columns of the features table for each stock, or nothing if the day has no file.
@@ -163,7 +178,8 @@ impl Archive {
         }
         let wrong = |what: &str| Fault::Input(format!("the features of {day} {what}"));
         let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
-        let read = recorded::rows(&file, &["ticker", "trading_day"], &columns)
+        let table = fs::File::open(&file).map_err(|fault| unusable(&fault))?;
+        let read = recorded::rows_of(table, &["ticker", "trading_day"], &columns, DataType::is_numeric)
             .map_err(|_| wrong("can't be read, or lack a column"))?;
         let mut rows = Rows::new();
         for (words, values) in read {
@@ -188,24 +204,31 @@ impl Archive {
     fn known(&self, recipe: &Recipe, day: Date) -> Result<Known, Fault> {
         let mut sessions = self.sessions(day)?;
         sessions.truncate(sessions.len().saturating_sub(day.sessions()? % recipe.anew));
-        let today = self.features(day, &[])?;
-        let names: Vec<String> = today
-            .ok_or_else(|| fault("the day has no features"))?
-            .into_keys()
-            .collect();
+        let today = self.features(day, &[])?.ok_or_else(|| missing(day))?;
+        let names: Vec<String> = today.into_keys().collect();
         let moved = sessions
             .iter()
-            .map(|session| Ok(self.features(*session, &[MOVED.into()])?.unwrap_or_default()))
+            .map(|session| {
+                self.features(*session, &[MOVED.into()])?
+                    .ok_or_else(|| missing(*session))
+            })
             .collect::<Result<Vec<_>, Fault>>()?;
         let settled = sessions.len().saturating_sub(recipe.ahead);
         let mut known = Known {
             columns: vec![Vec::new(); recipe.columns.len()],
             labels: Vec::new(),
         };
-        let mut days = 0;
+        let (mut days, mut first) = (0, None);
         for (at, session) in sessions[..settled].iter().enumerate() {
-            // A day that isn't in the archive has no rows, and that counts as rows with a gap.
-            let rows = self.rows(recipe, *session)?.unwrap_or_default();
+            // It begins with the first day that also has the scores it learns from. After that a day that lacks something is
+            // no gap: the scores would be others once somebody adds it.
+            let Some(rows) = self.rows(recipe, *session)? else {
+                if first.is_some() {
+                    return Err(missing(*session));
+                }
+                continue;
+            };
+            first.get_or_insert(at);
             let before = known.labels.len();
             for name in &names {
                 let Some(values) = rows.get(name) else { continue };
@@ -231,7 +254,7 @@ impl Archive {
         if days < recipe.days {
             return Err(fault("the archive has too few days whose result is there"));
         }
-        let all = settled * names.len();
+        let all = (settled - first.unwrap_or(settled)) * names.len();
         enough(all - known.labels.len(), all, recipe)?;
         let same = |column: &Vec<f64>| column.iter().all(|value| *value == column[0]);
         if known.columns.iter().any(same) || same(&known.labels) {
@@ -295,7 +318,7 @@ impl Archive {
         given.map_err(broken)?;
         let unsure = kind == "bayesian_ridge";
         let wanted: &[&str] = if unsure { &["score", "spread"] } else { &["score"] };
-        let scores = recorded::rows_of(Bytes::from(ended.stdout), &[], wanted)
+        let scores = recorded::rows_of(Bytes::from(ended.stdout), &[], wanted, DataType::is_numeric)
             .map_err(|_| fault("the model program's scores can't be read"))?;
         if scores.len() != rows.len() {
             return Err(fault("the model gave another number of scores than it was asked for"));
@@ -309,6 +332,25 @@ impl Archive {
             spread: unsure.then(|| of(1)),
         })
     }
+}
+
+/// What a recipe says of the day, before anything is written.
+struct Made<'a> {
+    recipe: &'a Recipe,
+    scores: Scores,
+    /// From so many rows.
+    learned: usize,
+}
+
+/// One more column: what another recipe says of each stock.
+fn add(rows: &mut Rows, scores: &Scores) {
+    for (name, values) in rows {
+        values.push(scores.alpha.get(name).copied().unwrap_or(f64::NAN));
+    }
+}
+
+fn missing(day: Date) -> Fault {
+    Fault::Input(format!("the archive lacks a file of {day}"))
 }
 
 /// The rows to learn from: a column of numbers for each of the recipe's, and what came of each row.
@@ -486,9 +528,14 @@ mod tests {
         files.features(5, &[1, 2, 3, 4], |n| moved(n, 5));
         assert!(files.known(&line, 5).unwrap_err().contains("gap"));
         files.features(5, &[1, 2, 3], |n| moved(n, 5));
-        // A whole day that isn't there counts as well.
+        // A whole day that isn't there is no gap, or the scores would change once it is.
         fs::remove_file(files.features_of(1)).unwrap();
-        assert!(files.known(&line, 5).is_err());
+        assert!(
+            files
+                .known(&line, 5)
+                .unwrap_err()
+                .contains("lacks a file of 2026-03-03")
+        );
     }
 
     #[test]
@@ -521,8 +568,13 @@ mod tests {
         let files = Files::new(1);
         let second = FORMULA.replace("features: [size]", "inputs: ['predictions[first]']");
         let second = second.replace("{size:", "{'predictions[first]':");
+        let broken = second.clone();
         let second = recipe(&[("second", &second), ("first", FORMULA)]);
         let score = || files.archive().score(&second, day(1));
+        // The one behind it could be scored, but it isn't written if this one can't.
+        let mut broken = recipe(&[("broken", &broken), ("first", FORMULA)]);
+        broken.gaps = -1.0;
+        assert!(files.archive().score(&broken, day(1)).is_err() && !files.0.join("scores").exists());
         assert_eq!(score().unwrap(), [("first".into(), 3, 0), ("second".into(), 3, 0)]);
         let scores = files.archive().scores(&second, day(1)).unwrap().unwrap();
         // 2 * (2 * 3 + 1) + 1
@@ -544,8 +596,21 @@ mod tests {
             files.archive().score(&line.others[0], day(at)).unwrap();
         }
         assert_eq!(files.known(&line, 5).unwrap().labels.len(), 12);
-        // Of another day, then of the same recipe as it was once.
+        // Learning begins with the first day that has these scores, and after that none may lack them.
         let of = |at| files.archive().scores_of(&line.others[0], day(at));
+        let hidden = files.0.join("hidden");
+        fs::rename(of(0), &hidden).unwrap();
+        assert_eq!(files.known(&line, 5).unwrap().labels.len(), 9);
+        fs::rename(&hidden, of(0)).unwrap();
+        fs::rename(of(1), &hidden).unwrap();
+        assert!(
+            files
+                .known(&line, 5)
+                .unwrap_err()
+                .contains("lacks a file of 2026-03-03")
+        );
+        fs::rename(&hidden, of(1)).unwrap();
+        // Of another day, then of the same recipe as it was once.
         let right = fs::read(of(1)).unwrap();
         fs::copy(of(2), of(1)).unwrap();
         assert!(files.known(&line, 5).unwrap_err().contains("scores of 2026-03-03"));
@@ -556,10 +621,12 @@ mod tests {
     }
 
     #[test]
-    fn an_endless_number_passes_for_a_gap_or_as_many_gaps_as_allowed_are_too_many() {
+    fn an_endless_number_passes_for_a_gap_or_a_day_for_a_number_or_as_many_gaps_as_allowed_are_too_many() {
         let files = Files::new(1);
         files.features(1, &[1, 2, 3], |n| if n == 2 { f64::NEG_INFINITY } else { 0.0 });
         assert!(files.archive().features(day(1), &[MOVED.into()]).is_err());
+        // Read as numbers these would be days since 1970.
+        assert!(files.archive().features(day(1), &["trading_day".into()]).is_err());
         let line = LINE.replace("{features", "{max_incomplete_row_ratio: 0.29, features");
         let line = recipe(&[("line", &line)]);
         assert!(enough(29, 100, &line).is_ok() && enough(30, 100, &line).is_err());

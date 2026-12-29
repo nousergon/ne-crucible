@@ -82,6 +82,7 @@ from others also put their past scores there. Score one day first: its file show
 - **A result is what a holder earned** as a share of the price: the sum of the daily logarithmic moves, with splits and
   dividends taken out, turned into a simple return. The ratio of two prices would show a split as a loss.
 - **Gaps are counted, not filled.** If more rows are missing than the recipe allows, nothing is scored.
+- **No trading day may be missing**, or the scores would change once somebody adds it.
 - **A file that is there must be right.** One of another day or from another recipe is a fault and not a gap.
 - **Nothing is kept but the scores.** The same archive always gives the same ones, so a second run on a day checks the
   first. A run that is killed while it writes can leave a `.partial-` file, which nothing reads.
