@@ -1,5 +1,6 @@
 //! What a trading day needs of a broker, and nothing else. Whoever trades through it never sees which broker it is.
 
+pub mod journal;
 pub mod pretend;
 pub mod summary;
 
