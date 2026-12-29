@@ -4,12 +4,14 @@
 //! or 2 if at least one day was not built or the arguments are wrong. `ne-crucible account` reads the account at the
 //! broker once.
 
-use std::{error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
+use std::{collections::BTreeMap, error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
 
 use ne_crucible::{
     PRODUCT,
     broker::ib::{Holding, Reader},
-    features, model,
+    collected,
+    features::{self, Bar, Company},
+    model,
     portfolio::Day,
     rankings, recorded,
     risk::Risk,
@@ -19,7 +21,7 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | account";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// Where the broker's gateway listens, the number of this program there, and the account. Operator configuration.
@@ -329,12 +331,16 @@ fn compare_session(folder: &Path) -> Result<bool, Box<dyn Error>> {
     Ok(same)
 }
 
-/// Builds one recorded day's features and writes them where the model reads them.
-fn write_features(folder: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
-    let day = recorded::read_features(folder)?;
-    let built = features::build(&day.bars, &day.day, &day.companies, liquidity_floor()?)?;
-    model::write_features(out, &built, &day.companies)?;
-    info!(day = %day.day, file = %out.display(), names = built.tickers.len(), "features written");
+/// Builds one day's features and writes them where the model reads them.
+fn write_features(
+    day: &str,
+    bars: &[Bar],
+    companies: &BTreeMap<String, Company>,
+    out: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let built = features::build(bars, day, companies, liquidity_floor()?)?;
+    model::write_features(out, &built, companies)?;
+    info!(day, file = %out.display(), names = built.tickers.len(), "features written");
     Ok(())
 }
 
@@ -355,11 +361,18 @@ enum Outcome {
 
 /// The program. It gets what it needs from its caller, so a test can call it.
 fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
-    if let [command, folder, out] = args
-        && command == "write-features"
-    {
-        write_features(Path::new(folder), Path::new(out))?;
-        return Ok(Outcome::Same);
+    match args {
+        [command, folder, out] if command == "write-features" => {
+            let of = recorded::read_features(Path::new(folder))?;
+            write_features(&of.day, &of.bars, &of.companies, Path::new(out))?;
+            return Ok(Outcome::Same);
+        }
+        [command, store, day, out] if command == "write-features" => {
+            let of = collected::day(Path::new(store), day)?;
+            write_features(day, &of.bars, &of.companies, Path::new(out))?;
+            return Ok(Outcome::Same);
+        }
+        _ => (),
     }
     if args == ["account"] {
         read_account()?;
