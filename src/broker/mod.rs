@@ -206,13 +206,16 @@ pub fn settled<T>(
     pause: &mut dyn FnMut(),
     tries: usize,
 ) -> Result<(Orders, T), Fault> {
-    let mut before = broker.orders()?;
+    let read = |broker: &mut dyn Broker| -> Result<Orders, Fault> {
+        let orders = broker.orders()?.into_iter();
+        orders.map(|of| Ok((of.ours()?, of))).collect()
+    };
+    let mut before = read(broker)?;
     for _ in 0..=tries {
         let answer = ask(broker)?;
-        let after = broker.orders()?;
+        let after = read(broker)?;
         if before.len() == after.len() && after.iter().all(|of| before.contains(of)) {
-            let after = after.into_iter().map(|of| Ok((of.ours()?, of)));
-            return Ok((after.collect::<Result<_, Fault>>()?, answer));
+            return Ok((after, answer));
         }
         before = after;
         pause();

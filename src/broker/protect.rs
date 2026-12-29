@@ -183,11 +183,25 @@ mod tests {
         falls: Option<f64>,
         /// With each orders of `held`, so many shares of the open order that isn't a stop are filled just before it.
         fills: Vec<u64>,
+        /// After so many more questions about orders and holdings, that order is filled.
+        whole_after: Option<usize>,
         others: Vec<Known>,
+        /// Only the first answer has them.
+        once: bool,
         /// It joins the others once we have placed something or asked it to end.
         joins: Option<Known>,
         /// It takes no new order.
         deaf: bool,
+    }
+
+    impl Busy {
+        fn asked(&mut self) -> Result<(), Fault> {
+            if self.whole_after == Some(0) {
+                self.inner.fill("AAA", 5)?;
+            }
+            self.whole_after = self.whole_after.and_then(|left| left.checked_sub(1));
+            Ok(())
+        }
     }
 
     impl Broker for Busy {
@@ -196,6 +210,7 @@ mod tests {
         }
 
         fn held(&mut self) -> Result<ByName<u64>, Fault> {
+            self.asked()?;
             if !self.fills.is_empty() && self.fills[0] > 0 {
                 self.inner.fill("AAA", self.fills[0])?;
             }
@@ -208,6 +223,7 @@ mod tests {
         }
 
         fn orders(&mut self) -> Result<Vec<Known>, Fault> {
+            self.asked()?;
             for (key, left) in &mut self.ending {
                 if *left == 0 {
                     self.inner.cancel(key)?;
@@ -219,6 +235,9 @@ mod tests {
                 of.ending = self.ending.iter().any(|(key, _)| key.text() == of.key);
             }
             orders.extend(self.others.clone());
+            if self.once {
+                self.others.clear();
+            }
             Ok(orders)
         }
 
@@ -254,7 +273,9 @@ mod tests {
             ending: Vec::new(),
             falls: None,
             fills: Vec::new(),
+            whole_after: None,
             others: Vec::new(),
+            once: false,
             joins: None,
             deaf: false,
         })
@@ -558,38 +579,32 @@ mod tests {
             ("AAA", Some(80.0), 3, 0.0),
             ("AAA", Some(80.0), 3, f64::NAN),
         ] {
-            let mut broker = busy()?;
-            broker.others.push(Known {
-                key: key.into(),
-                order: Order {
-                    name: name.into(),
-                    side: Side::Sell,
-                    shares: 4,
-                },
-                stop,
-                filled,
-                average,
-                open: true,
-                confirmed: true,
-                ending: false,
-            });
-            assert!(protected(&mut broker).is_err());
-            assert!(broker.ending.is_empty() && open(&mut broker)?.is_empty());
+            for once in [false, true] {
+                let mut broker = busy()?;
+                broker.once = once;
+                broker.others.push(Known {
+                    key: key.into(),
+                    filled,
+                    average,
+                    ..sells(name, stop)
+                });
+                assert!(protected(&mut broker).is_err(), "{name} {stop:?} {filled} {once}");
+                assert!(broker.ending.is_empty() && open(&mut broker)?.is_empty());
+            }
         }
         Ok(())
     }
 
     #[test]
     fn a_fill_is_shown_and_its_holding_without_a_stop_is_not() -> Result<(), Fault> {
-        // A buy is filled before one of the answers, each time a later one.
-        for wait in 0..6 {
+        // One look asks for orders, holdings and orders again. The buy is filled before one of these, or after all.
+        for (after, filled) in [(0, true), (1, true), (2, true), (3, false)] {
             let mut broker = busy()?;
             broker.inner.held.clear();
             broker.inner.slow.insert("AAA".into());
             place(&mut broker, DAY, Kind::Buy, 5)?;
             broker.inner.refused.insert("AAA".into());
-            broker.fills = vec![0; wait];
-            broker.fills.push(5);
+            broker.whole_after = Some(after);
             let seen = protect(
                 &mut broker,
                 DAY,
@@ -598,8 +613,8 @@ mod tests {
                 &mut || {},
                 5,
             )?;
-            let filled = seen.orders.iter().any(|(_, of)| of.filled > 0);
-            assert_eq!(filled, !seen.lacking.is_empty(), "{wait}");
+            assert_eq!(seen.orders.iter().any(|(_, of)| of.filled == 5), filled, "{after}");
+            assert_eq!(!seen.lacking.is_empty(), filled, "{after}");
         }
         Ok(())
     }
