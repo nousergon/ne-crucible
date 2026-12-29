@@ -40,6 +40,7 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 | `dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE]` | Trades a day that is over at a pretended broker, from what was known before it. See below |
 | `score ARCHIVE RECIPES NAME DAY` | Scores a day's stocks. [Scores](#scores) says how |
 | `evening STORE ARCHIVE RECIPES NAME OTHER_SCORES OUT_FILE` | Makes the features and scores of each published day that isn't done in the archive, the oldest first. It goes on from the first day that `score` has scored by `NAME`: what is before that is the past, and must be there. `OUT_FILE` has a row for each of the newest ten days: how many stocks and rows, how long it took, and how alike another engine's `OTHER_SCORES/DAY.json` rank the stocks. Run again after a failure, it goes on where it stopped. An archive is for one `NAME` |
+| `book STORE ARCHIVE RECIPES NAME SETTINGS OUT_FILE` | After `evening`, trades each day that is done and later than the book, in a `dry-run` that goes on from the day before. The book is in `ARCHIVE/book/` and begins with cash alone on the newest day. `OUT_FILE` has a row for each of its newest ten days: worth, holdings, orders, and whether somebody should look at the day |
 | `account` | Reads the account at Interactive Brokers once and logs how much of it came. It never sends an order |
 
 `ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.

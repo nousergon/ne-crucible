@@ -24,8 +24,8 @@ use crate::{
     recipe::Recipe,
 };
 
-/// So many days are in the record of an evening, so one that is made up for later is still seen.
-const SHOWN: usize = 10;
+/// So many days are in a record, so one that is made up for later is still seen.
+pub(crate) const SHOWN: usize = 10;
 
 /// What came of a day.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -75,7 +75,7 @@ pub fn clear(file: &Path) -> Result<(), Fault> {
 }
 
 /// The days that are done, each looked at, because one that only seems done would never be made.
-fn done(archive: &Archive, recipe: &Recipe) -> Result<BTreeMap<Date, Came>, Fault> {
+pub(crate) fn done(archive: &Archive, recipe: &Recipe) -> Result<BTreeMap<Date, Came>, Fault> {
     let mut all = BTreeMap::new();
     for day in learn::files(&archive.folder.join("days"), ".json")? {
         let text = fs::read(done_of(archive, day)).map_err(|fault| unusable(&fault))?;

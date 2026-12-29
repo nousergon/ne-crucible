@@ -2,13 +2,13 @@
 //! features, universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
 //! line per day and exits with 0 if every day is the same, 1 if at least one day differs and every day was built,
 //! or 2 if at least one day was not built or the arguments are wrong. `ne-crucible account` reads the account at the
-//! broker once, `write-features` makes a day's features, `score` scores a day's stocks, and `evening` does both for each
-//! day that is still missing.
+//! broker once, `write-features` makes a day's features, `score` scores a day's stocks, `evening` does both for each
+//! day that is still missing, and `book` trades them in the new engine's own book.
 
 use std::{collections::BTreeMap, error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
 
 use ne_crucible::{
-    PRODUCT,
+    PRODUCT, book,
     broker::ib::{Holding, Reader},
     calendar::Date,
     collected,
@@ -28,7 +28,7 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME DAY | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES OUT_FILE | account";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME DAY | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES OUT_FILE | book STORE ARCHIVE RECIPES NAME SETTINGS OUT_FILE | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// A Python with the libraries of `model/`, if it isn't the one that a release is installed with.
@@ -423,6 +423,24 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
                 model::write_features(file, &built, &of.companies)
             })?;
             let rows = evening::record(done, &archive, &recipe, Path::new(others))?;
+            model::save(Path::new(out), &serde_json::to_vec(&rows)?)?;
+            return Ok(Outcome::Same);
+        }
+        [command, store, archive, recipes, name, settings, out] if command == "book" => {
+            let floor = liquidity_floor()?;
+            let archive = open(archive)?;
+            let recipe = Recipe::read(Path::new(recipes), name)?;
+            evening::clear(Path::new(out))?;
+            let rows = book::catch_up(&archive, &recipe, |scores, day, last, out| {
+                let files = dry_run::Files {
+                    store: Path::new(store),
+                    scores,
+                    settings: Path::new(settings),
+                    last,
+                    out,
+                };
+                dry_run(&files, &day.to_string(), floor)
+            })?;
             model::save(Path::new(out), &serde_json::to_vec(&rows)?)?;
             return Ok(Outcome::Same);
         }

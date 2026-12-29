@@ -185,7 +185,7 @@ impl Archive {
         self.folder.join("features").join(format!("{day}.parquet"))
     }
 
-    fn scores_of(&self, recipe: &Recipe, day: Date) -> PathBuf {
+    pub(crate) fn scores_of(&self, recipe: &Recipe, day: Date) -> PathBuf {
         self.folder
             .join("scores")
             .join(&recipe.name)
@@ -468,7 +468,7 @@ fn table(recipe: &Recipe, said: &str, known: &Known, rows: &Rows) -> Result<Vec<
     writer.into_inner()
 }
 
-fn unusable(fault: &std::io::Error) -> Fault {
+pub(crate) fn unusable(fault: &std::io::Error) -> Fault {
     Fault::Input(format!("the archive can't be used: {:?}", fault.kind()))
 }
 
