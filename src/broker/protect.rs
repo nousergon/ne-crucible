@@ -43,8 +43,8 @@ fn end(broker: &mut dyn Broker, key: &Key, pause: &mut dyn FnMut(), tries: usize
 /// no price for it, or the broker didn't confirm it, or the one of this call is gone again. It was refused, or it sold and
 /// the broker may be slow to say so, and another one could sell the same shares again. The next call looks anew.
 ///
-/// Stops that could sell shares twice end first. A harmless old one ends only while each stop that this call placed is in
-/// place and no other is in doubt, so a broker which takes none leaves one more holding without at most.
+/// Stops that could sell shares twice end first. A harmless old one ends only while every holding has a stop, old or new,
+/// and each one that this call placed is still there. So a broker which takes none leaves one more without at most.
 pub fn protect(
     broker: &mut dyn Broker,
     day: &str,
@@ -88,14 +88,16 @@ pub fn protect(
             .iter()
             .filter(|(_, of)| of.open && !of.confirmed && of.stop.is_some());
         let mut lacking: BTreeSet<String> = doubtful.map(|(_, of)| of.order.name.clone()).collect();
-        let mut old = changes.replace.iter().filter_map(|text| Key::read(text));
-        let next = old.find(|key| !had(&key.name));
-        if let Some(key) = next.filter(|_| lacking.is_empty() && placed.iter().all(in_place)) {
-            end(broker, &key, pause, tries)?;
-            continue;
+        let wanted = changes.place.iter().map(|of| &of.name).chain(&changes.without);
+        let mut bare = wanted.clone().filter(|name| !open_stops(&answer, name).any(in_place));
+        if lacking.is_empty() && bare.next().is_none() && placed.iter().all(in_place) {
+            let mut old = changes.replace.iter().filter_map(|text| Key::read(text));
+            if let Some(key) = old.find(|key| !had(&key.name)) {
+                end(broker, &key, pause, tries)?;
+                continue;
+            }
         }
-        lacking.extend(changes.place.into_iter().map(|of| of.name));
-        lacking.extend(changes.without);
+        lacking.extend(wanted.cloned());
         return Ok(lacking.into_iter().collect());
     }
 }
@@ -406,6 +408,10 @@ mod tests {
         let mut broker = two()?;
         broker.inner.refused.insert("AAA".into());
         assert_eq!(both(&mut broker)?, ["AAA", "BBB"]);
+        assert_eq!(open(&mut broker)?.len(), 1);
+        // And there is no price for another one in the next call.
+        let prices = [("BBB".to_owned(), 100.0)].into();
+        assert_eq!(protect(&mut broker, DAY, 0.2, &prices, &mut || {}, 5)?, ["AAA", "BBB"]);
         assert_eq!(open(&mut broker)?.len(), 1);
         // It sells at once, so the holding is gone.
         let mut broker = two()?;
