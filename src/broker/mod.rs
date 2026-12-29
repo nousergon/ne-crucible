@@ -107,7 +107,8 @@ pub struct Known {
     pub order: Order,
     pub stop: Option<f64>,
     pub filled: u64,
-    /// The mean price of the filled shares. 0 while there are none.
+    /// The mean price of the filled shares. 0 while there are none, or if the broker no longer knows it, as of an
+    /// earlier day.
     pub average: f64,
     /// Whether it can still be filled. One that isn't open and not whole was refused or ended early.
     pub open: bool,

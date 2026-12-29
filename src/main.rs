@@ -156,6 +156,9 @@ fn read_account() -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let mut broker = Reader::connect(&setting(GATEWAY)?, number(GATEWAY_CLIENT)?, &setting(ACCOUNT)?)?;
     let account = broker.account()?;
+    if account.worth <= 0.0 {
+        return Err("the account is worth nothing, so there is nothing to compare".into());
+    }
     let held = broker.held()?;
     let prices = broker.prices(&held.keys().cloned().collect())?;
     let orders = broker.orders()?;
