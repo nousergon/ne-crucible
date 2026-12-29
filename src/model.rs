@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use crate::{
     Fault,
+    calendar::Date,
     features::{Company, Features},
 };
 
@@ -75,44 +76,17 @@ pub const COLUMNS: [&str; 51] = [
 /// The one text column.
 pub const SECTOR: &str = "sector_raw";
 
-/// Days from 1970-01-01 to a `YYYY-MM-DD` day.
-fn epoch_days(day: &str) -> Result<i32, Fault> {
-    let bad = || Fault::Input(format!("{day} is not a day"));
-    let mut parts = day.split('-').map(|p| p.parse::<i64>().map_err(|_| bad()));
-    let (y, m, d) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(y), Some(m), Some(d), None) => (y?, m?, d?),
-        _ => return Err(bad()),
-    };
-    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-    let days_in_month = match m {
-        2 if leap => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        1..=12 => 31,
-        _ => 0,
-    };
-    if !(1900..=9999).contains(&y) || !(1..=days_in_month).contains(&d) {
-        return Err(bad());
-    }
-    // Howard Hinnant's days_from_civil.
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    i32::try_from(era * 146_097 + doe - 719_468).map_err(|_| bad())
-}
-
 /// Writes the day's features where the model reads them. A file already there is never replaced: a day's
 /// files are written once, so a later run can't change what an earlier decision read.
 pub fn write_features(path: &Path, features: &Features, companies: &BTreeMap<String, Company>) -> Result<(), Fault> {
     let rows = features.tickers.len();
+    let day = Date::parse(&features.day)?.since_1970()?;
     let mut fields = vec![
         Field::new("trading_day", DataType::Date32, false),
         Field::new("ticker", DataType::Utf8, false),
     ];
     let mut arrays: Vec<ArrayRef> = vec![
-        Arc::new(Date32Array::from(vec![epoch_days(&features.day)?; rows])),
+        Arc::new(Date32Array::from(vec![day; rows])),
         Arc::new(StringArray::from(features.tickers.clone())),
     ];
     for name in COLUMNS {
@@ -180,16 +154,10 @@ pub fn read_scores(path: &Path, day: &str) -> Result<Scores, Fault> {
     }
     let file: File = serde_json::from_slice(&std::fs::read(path)?)?;
     if file.schema_version != "arm_predictions.v1" {
-        return Err(Fault::Input(format!(
-            "the scores are {}, not arm_predictions.v1",
-            file.schema_version
-        )));
+        return Err(Fault::Input("the scores are not arm_predictions.v1".into()));
     }
     if file.trading_day != day {
-        return Err(Fault::Input(format!(
-            "the scores are for {}, not {day}",
-            file.trading_day
-        )));
+        return Err(Fault::Input("the scores are for another day".into()));
     }
     if file.predicted_alpha.is_empty() || file.predicted_alpha.values().any(|a| !a.is_finite()) {
         return Err(Fault::Input(
@@ -205,31 +173,4 @@ pub fn read_scores(path: &Path, day: &str) -> Result<Scores, Fault> {
         alpha: file.predicted_alpha,
         spread: file.predicted_alpha_std,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_day_that_does_not_exist_written_as_another() {
-        // February 30 or a year far out of range would otherwise land on some other day, or overflow.
-        for day in [
-            "2026-02-30",
-            "2025-02-29",
-            "2026-04-31",
-            "99999999999999-01-01",
-            "2026-13-01",
-        ] {
-            assert!(epoch_days(day).is_err(), "{day}");
-        }
-        assert!(epoch_days("2024-02-29").is_ok());
-    }
-
-    #[test]
-    fn a_day_written_one_day_off() {
-        assert_eq!(epoch_days("1970-01-01").unwrap(), 0);
-        assert_eq!(epoch_days("2000-03-01").unwrap(), 11_017);
-        assert_eq!(epoch_days("2026-12-23").unwrap(), 20_810);
-    }
 }

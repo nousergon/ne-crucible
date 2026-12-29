@@ -143,6 +143,11 @@ impl Date {
         Ok(!weekend && !HOLIDAYS.contains(&self.to_string().as_str()))
     }
 
+    /// In days, as Parquet counts them.
+    pub fn since_1970(self) -> Result<i32, Fault> {
+        i32::try_from(self.0).map_err(|_| Fault::Input("the date is too far away".into()))
+    }
+
     pub fn next(self) -> Self {
         Self(self.0 + 1)
     }
@@ -166,6 +171,8 @@ mod tests {
         }
         for text in [
             "2026-02-30",
+            "2025-02-29",
+            "99999999999999-01-01",
             "2026-13-01",
             "26-01-01",
             "2026-1-01",
@@ -175,6 +182,13 @@ mod tests {
         ] {
             let fault = Date::parse(text).unwrap_err().to_string();
             assert!(!fault.contains(text), "{fault}");
+        }
+    }
+
+    #[test]
+    fn a_day_written_one_day_off() {
+        for (text, days) in [("1970-01-01", 0), ("2000-03-01", 11_017), ("2026-12-23", 20_810)] {
+            assert_eq!(Date::parse(text).unwrap().since_1970().unwrap(), days);
         }
     }
 

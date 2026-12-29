@@ -50,21 +50,16 @@ fn quarter_end(text: &str) -> Result<Date, Fault> {
     Ok(date)
 }
 
-fn previous_quarter_end(quarter: &str) -> Result<String, Fault> {
-    let year = quarter
-        .get(..4)
-        .and_then(|y| y.parse::<i64>().ok())
-        .ok_or_else(|| Fault::Input(format!("{quarter} is not a date")))?;
-    let previous = match quarter.get(5..) {
-        Some("03-31") => format!("{:04}-12-31", year - 1),
-        Some("06-30") => format!("{year:04}-03-31"),
-        Some("09-30") => format!("{year:04}-06-30"),
-        Some("12-31") => format!("{year:04}-09-30"),
-        _ => {
-            return Err(Fault::Input(format!("{quarter} is not the last day of a quarter")));
-        }
-    };
-    Ok(previous)
+/// Of one that `quarter_end` took.
+fn previous_quarter_end(quarter: &str) -> Option<String> {
+    let year = quarter.get(..4)?.parse::<i64>().ok()?;
+    match quarter.get(5..)? {
+        "03-31" => Some(format!("{:04}-12-31", year - 1)),
+        "06-30" => Some(format!("{year:04}-03-31")),
+        "09-30" => Some(format!("{year:04}-06-30")),
+        "12-31" => Some(format!("{year:04}-09-30")),
+        _ => None,
+    }
 }
 
 fn filed_late(period: Date, filed: Date) -> bool {
@@ -94,8 +89,8 @@ fn add_row<'a>(report: &mut Report<'a>, paper: &'a Paper) {
 pub fn counts(papers: &[Paper], quarter: &str, before: &str) -> Result<BTreeMap<String, features::Funds>, Fault> {
     let quarter_date = quarter_end(quarter)?;
     let before_date = quarter_end(before)?;
-    if before != previous_quarter_end(quarter)? {
-        return Err(Fault::Input(format!("{before} is not the quarter before {quarter}")));
+    if previous_quarter_end(quarter).as_deref() != Some(before) {
+        return Err(Fault::Input("the quarters don't follow each other".into()));
     }
 
     let mut fund_ids: BTreeMap<Vec<u64>, usize> = BTreeMap::new();
@@ -331,7 +326,8 @@ mod tests {
     #[test]
     fn a_quarter_pair_that_is_not_two_neighbouring_quarter_ends() {
         assert!(counts(&[], "2026-04-30", BEFORE).is_err());
-        assert!(counts(&[], QUARTER, "2025-09-30").is_err());
+        let fault = counts(&[], QUARTER, "2025-09-30").unwrap_err().to_string();
+        assert!(!fault.contains("2025"), "{fault}");
         assert!(counts(&[], BEFORE, QUARTER).is_err());
     }
 }
