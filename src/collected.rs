@@ -296,6 +296,73 @@ fn splits(published: &Published) -> Result<BTreeMap<String, Vec<Split>>, Fault> 
     Ok(all)
 }
 
+/// One became `to / from` shares.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Announced {
+    Object { from: f64, to: f64 },
+}
+
+#[derive(Deserialize)]
+struct Days(#[serde(deserialize_with = "once")] BTreeMap<Date, Announced>);
+
+/// The splits that the vendor has named, also those of the next two weeks.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum List {
+    Object {
+        /// The last day on which it was asked.
+        through: Option<Date>,
+        #[serde(deserialize_with = "once")]
+        by_symbol: BTreeMap<String, Days>,
+    },
+}
+
+/// Puts prices from before `day` into shares of that day, for what splits over night. A broker does the same with a holding
+/// before the session. The volume stays, because the vendor also writes a spin-off this way. It is false if the list is too
+/// old to say what splits, and then nothing is changed.
+pub fn in_shares_of(store: &Path, day: Date, bars: &mut [Bar]) -> Result<bool, Fault> {
+    let List::Object { through, by_symbol } = json(store, "splits.json", "splits")?;
+    // ne-data says so itself when its list is older than that.
+    if through.is_none_or(|asked| asked < day.days_later(-5)) {
+        return Ok(false);
+    }
+    let mut today = BTreeMap::new();
+    for (ticker, Days(days)) in &by_symbol {
+        if let Some(Announced::Object { from, to }) = days.get(&day) {
+            let shares = to / from;
+            if !(is_price(*from) && is_price(*to) && is_price(shares)) {
+                return Err(Fault::Input("collected splits: one that can't be".into()));
+            }
+            today.insert(ticker, shares);
+        }
+    }
+    for bar in bars {
+        if let Some(shares) = today.get(&bar.ticker) {
+            for price in [&mut bar.high, &mut bar.low, &mut bar.close] {
+                *price /= shares;
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// So many shares of a day became of one from the day before, for each stock that split between them. A list of that day
+/// says it, so nobody knew all of it before. In a spin-off nothing happens to the shares.
+pub fn became(published: &Published, day: Date) -> Result<BTreeMap<String, f64>, Fault> {
+    let mut became = BTreeMap::new();
+    for (ticker, splits) in splits(published)? {
+        for split in splits.iter().filter(|split| split.day == day) {
+            if became.insert(ticker.clone(), split.shares).is_some() {
+                return Err(Fault::Input(
+                    "collected adjustments: a stock splits twice in a day".into(),
+                ));
+            }
+        }
+    }
+    Ok(became)
+}
+
 /// JSON lets a key be there twice, and then nobody knows which one is right.
 pub(crate) fn once<'de, D, K, T>(from: D) -> Result<BTreeMap<K, T>, D::Error>
 where
@@ -1199,6 +1266,48 @@ mod tests {
         rows[0].0[2] = "";
         store.reports(&rows);
         assert!(store.figures().unwrap()[NAME]["roe_ratio"].is_nan());
+    }
+
+    #[test]
+    fn a_split_over_night_looks_like_a_fall() {
+        let store = Store::new();
+        let of = |list: &str| {
+            fs::write(store.0.join("splits.json"), list).unwrap();
+            let bar = |ticker: &str| Bar {
+                day: PRIOR.into(),
+                ticker: ticker.into(),
+                high: 9.0,
+                low: 6.0,
+                close: 8.0,
+                volume: 10.0,
+            };
+            let mut bars = [bar(NAME), bar("OTHER")];
+            let known = in_shares_of(&store.0, Date::parse(DAY).unwrap(), &mut bars);
+            let [this, other] = bars.map(|bar| [bar.high, bar.low, bar.close, bar.volume]);
+            assert_eq!(other, [9.0, 6.0, 8.0, 10.0]);
+            known.map(|known| (known, this)).ok()
+        };
+        let list = |through: &str, day: &str, from: f64| {
+            json!({"through": through, "by_symbol": {NAME: {"2020-02-11": {"from": 1, "to": 7}, day: {"from": from, "to": 3}}},
+                "withdrawn": {}})
+            .to_string()
+        };
+        let same = [9.0, 6.0, 8.0, 10.0];
+        assert_eq!(
+            of(&list("2026-02-06", DAY, 2.0)),
+            Some((true, [6.0, 4.0, 8.0 / 1.5, 10.0]))
+        );
+        for other in [PRIOR, OTHER] {
+            assert_eq!(of(&list(PRIOR, other, 2.0)), Some((true, same)));
+        }
+        assert_eq!(of(&list("2026-02-05", DAY, 2.0)), Some((false, same)));
+        assert_eq!(of(r#"{"by_symbol": {}}"#), Some((false, same)));
+        assert_eq!(of(&list(PRIOR, DAY, 0.0)), None);
+        let twice = r#"{"through": "2026-02-10", "by_symbol": {"A": {}, "A": {}}}"#;
+        assert_eq!(of(twice), None);
+        // Nobody has said which of the two is the old number.
+        let bare = r#"{"through": "2026-02-10", "by_symbol": {"A": {"2026-02-11": [1, 2]}}}"#;
+        assert_eq!(of(bare), None);
     }
 
     #[test]
