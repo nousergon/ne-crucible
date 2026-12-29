@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::calendar::Date;
+use crate::{calendar::Date, orders::is_price};
 
 // By their names in the feature table and in the model.
 pub const RETURN_ON_EQUITY: &str = "roe_ratio";
@@ -77,6 +77,10 @@ const REVENUE: &[&str] = &[
 ];
 const GROSS_PROFIT: &[&str] = &["GrossProfit"];
 const COST: &[&str] = &["CostOfRevenue", "CostOfGoodsAndServicesSold"];
+const FROM_OPERATIONS: &[&str] = &[
+    "NetCashProvidedByUsedInOperatingActivities",
+    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+];
 const INVESTED: &[&str] = &[
     "PaymentsToAcquirePropertyPlantAndEquipment",
     "PaymentsToAcquireProductiveAssets",
@@ -93,19 +97,24 @@ const EQUITY: &[&str] = &[
 
 const CURRENT_ASSETS: &[&str] = &["AssetsCurrent"];
 const CURRENT_LIABILITIES: &[&str] = &["LiabilitiesCurrent"];
+const SHARES: &[&str] = &["dei:EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding"];
+const AVERAGE_SHARES: &[&str] = &["WeightedAverageNumberOfDilutedSharesOutstanding"];
 /// Every balance sheet has it.
 const ASSETS: &[&str] = &["Assets"];
 
-const READ: [&[&str]; 10] = [
+const READ: [&[&str]; 13] = [
     INCOME,
     REVENUE,
     GROSS_PROFIT,
     COST,
+    FROM_OPERATIONS,
     INVESTED,
     PER_SHARE,
     EQUITY,
     CURRENT_ASSETS,
     CURRENT_LIABILITIES,
+    SHARES,
+    AVERAGE_SHARES,
     ASSETS,
 ];
 
@@ -139,9 +148,11 @@ type Spans = BTreeMap<(Date, Date), Said>;
 struct Known<'a> {
     facts: Vec<&'a Fact>,
     on: Date,
-    /// The day of its newest balance sheet. All figures but growth are of this day or of the twelve months until it, so
-    /// that none mixes two reports.
+    /// The day of its newest balance sheet. What it has, owes and earns is of this day or of the twelve months until it, so
+    /// that no figure mixes two reports.
     day: Option<Date>,
+    /// The price of a share as it was at the end of `on`.
+    close: Option<f64>,
     splits: &'a [Split],
 }
 
@@ -230,6 +241,32 @@ impl Known<'_> {
         (before > 0.0 && now > 0.0).then_some(grown.min(MOST_GROWTH))
     }
 
+    /// The newest count of all shares, with its day and that of its filing. Mostly it is on the first page of a filing and
+    /// newer than the balance sheet.
+    ///
+    /// A company with several classes of shares names no count of them all. Then the average until the balance sheet stands
+    /// for it, over the shortest time that there is: a quarter, or the year in a 10-K, which has no other.
+    fn shares(&self) -> Option<(f64, Date, Date)> {
+        let day = self.day?;
+        let counts = self.series(SHARES, "shares").into_iter();
+        let mut counts = counts.filter(|((start, end), _)| start.is_none() && *end >= day);
+        let averages = self.spans(AVERAGE_SHARES, "shares").into_iter();
+        let mut averages = averages.filter(|((_, end), _)| *end == day);
+        // Both are sorted by their days, so the last is the newest and the shortest.
+        let count = counts.next_back().map(|((_, end), said)| (end, said));
+        let (end, (count, filed)) = count.or_else(|| Some((day, averages.next_back()?.1)))?;
+        (count > 0.0).then_some((count, end, filed))
+    }
+
+    /// What all shares cost on the day that is asked for.
+    fn worth(&self) -> Option<f64> {
+        let (count, end, filed) = self.shares()?;
+        // Of a split between the two days nobody says whether it is in the count.
+        let sure = !self.splits.iter().any(|of| of.day > end && of.day <= filed);
+        let today = split(self.splits, filed, self.on).filter(|_| sure)?;
+        Some(self.close? * count * today)
+    }
+
     fn gross_profit(&self) -> Option<f64> {
         let named = self.year(GROSS_PROFIT);
         named.or_else(|| Some(self.year(REVENUE)? - self.year(COST)?))
@@ -255,6 +292,11 @@ fn split(splits: &[Split], day: Date, on: Date) -> Option<f64> {
         .product()
 }
 
+/// A share of nothing isn't a number, and must not look like a very large one.
+fn share(value: f64, of: f64) -> Option<f64> {
+    (of != 0.0).then_some(value / of)
+}
+
 fn over(value: f64, of: f64) -> Option<f64> {
     (of > 0.0).then_some(value / of)
 }
@@ -262,7 +304,7 @@ fn over(value: f64, of: f64) -> Option<f64> {
 type Figure = fn(&Known<'_>) -> Option<f64>;
 
 /// How each input that comes from filings is computed.
-const FIGURES: [(&str, Figure); 6] = [
+const FIGURES: [(&str, Figure); 9] = [
     (RETURN_ON_EQUITY, |of| {
         Some(over(of.year(INCOME)?, of.balance(EQUITY)?)?.clamp(-1.0, 1.0))
     }),
@@ -272,18 +314,28 @@ const FIGURES: [(&str, Figure); 6] = [
     (CURRENT_RATIO, |of| {
         Some((over(of.balance(CURRENT_ASSETS)?, of.balance(CURRENT_LIABILITIES)?)? / 3.0).clamp(0.0, 3.0))
     }),
+    (PRICE_TO_EARNINGS, |of| {
+        Some((share(of.worth()?, of.year(INCOME)?)? / 30.0).clamp(-3.0, 3.0))
+    }),
+    (PRICE_TO_BOOK, |of| {
+        Some((share(of.worth()?, of.balance(EQUITY)?)? / 5.0).clamp(-3.0, 3.0))
+    }),
+    (FREE_CASH_YIELD, |of| {
+        Some(over(of.year(FROM_OPERATIONS)? - of.year(INVESTED)?, of.worth()?)?.clamp(-0.5, 0.5))
+    }),
     (REVENUE_GROWTH, |of| of.growth(REVENUE, "USD", 3, &[])),
     (EARNINGS_GROWTH, |of| of.growth(PER_SHARE, "USD/shares", 3, of.splits)),
     (INVESTMENT_GROWTH, |of| of.growth(INVESTED, "USD", 5, &[])),
 ];
 
 /// The company inputs of a stock on a day that `FIGURES` has. What can't be computed is NaN. A fact counts from the day of its filing on, unless
-/// it can't be.
-pub fn figures(facts: &[Fact], on: Date, splits: &[Split]) -> BTreeMap<&'static str, f64> {
+/// it can't be. `close` is the price at the end of the day, for one share as it was that day.
+pub fn figures(facts: &[Fact], on: Date, close: f64, splits: &[Split]) -> BTreeMap<&'static str, f64> {
     let mut known = Known {
         facts: facts.iter().filter(|fact| fact.filed <= on && fact.can_be()).collect(),
         on,
         day: None,
+        close: Some(close).filter(|close| is_price(*close)),
         splits,
     };
     let sheets = known.series(ASSETS, "USD").into_keys();
@@ -332,6 +384,18 @@ mod tests {
         }
     }
 
+    /// Of shares, filed at the end of October.
+    fn count(concept: &str, start: Option<&str>, end: &str, value: f64) -> Fact {
+        Fact {
+            concept: concept.into(),
+            unit: "shares".into(),
+            start: start.map(date),
+            end: date(end),
+            filed: date("2026-10-30"),
+            ..at("", value)
+        }
+    }
+
     /// Twelve months until the end of September, as a report has them.
     fn months(concept: &str, value: f64) -> Vec<Fact> {
         vec![
@@ -349,6 +413,7 @@ mod tests {
             ("NetIncomeLoss", 20.0),
             ("Revenues", 100.0),
             ("CostOfRevenue", 60.0),
+            (FROM_OPERATIONS[0], 30.0),
             (CAPEX, 10.0),
         ]
         .into_iter()
@@ -359,6 +424,7 @@ mod tests {
             at("StockholdersEquity", 100.0),
             at("AssetsCurrent", 90.0),
             at("LiabilitiesCurrent", 60.0),
+            count(SHARES[0], None, "2026-09-30", 100.0),
             over("Revenues", "2022-01-01", "2022-12-31", 50.0),
             over(CAPEX, "2020-01-01", "2020-12-31", 5.0),
         ]);
@@ -378,7 +444,7 @@ mod tests {
     }
 
     fn figure(facts: &[Fact], name: &str) -> f64 {
-        figures(facts, date(ON), &[])[name]
+        figures(facts, date(ON), 10.0, &[])[name]
     }
 
     #[test]
@@ -387,11 +453,14 @@ mod tests {
             (RETURN_ON_EQUITY, 0.2),
             (GROSS_MARGIN, 0.4),
             (CURRENT_RATIO, 0.5),
+            (PRICE_TO_EARNINGS, 50.0 / 30.0),
+            (PRICE_TO_BOOK, 2.0),
+            (FREE_CASH_YIELD, 0.02),
             (REVENUE_GROWTH, 2.0_f64.powf(1.0 / 3.0) - 1.0),
             (EARNINGS_GROWTH, 2.0_f64.powf(1.0 / 3.0) - 1.0),
             (INVESTMENT_GROWTH, 2.0_f64.powf(1.0 / 5.0) - 1.0),
         ];
-        let figures = figures(&whole(), date(ON), &[]);
+        let figures = figures(&whole(), date(ON), 10.0, &[]);
         assert_eq!(figures.len(), expected.len());
         for (name, value) in expected {
             assert!((figures[name] - value).abs() < 1e-12, "{name} {}", figures[name]);
@@ -510,11 +579,11 @@ mod tests {
             filed: date(ON),
             ..at("Assets", 1000.0)
         });
-        for (name, figure) in figures(&facts, date(ON), &[]) {
+        for (name, figure) in figures(&facts, date(ON), 10.0, &[]) {
             assert!(figure.is_nan() || name.contains("growth"), "{name}");
         }
         // It reports no more.
-        let later = figures(&whole(), date("2027-12-24"), &[]);
+        let later = figures(&whole(), date("2027-12-24"), 10.0, &[]);
         assert!(later.values().all(|figure| figure.is_nan()));
     }
 
@@ -527,7 +596,7 @@ mod tests {
         });
         let grown = |day, shares| {
             let day = date(day);
-            figures(&facts, date(ON), &[Split { day, shares }])[EARNINGS_GROWTH]
+            figures(&facts, date(ON), 10.0, &[Split { day, shares }])[EARNINGS_GROWTH]
         };
         let years = |times: f64| times.powf(1.0 / 3.0) - 1.0;
         // The older year is from before the split, the newer one from after it: it earns four times as much.
@@ -544,6 +613,50 @@ mod tests {
     }
 
     #[test]
+    fn a_share_count_of_an_old_day_or_of_a_longer_time_than_needed() {
+        let mut facts = without(SHARES[0]);
+        let book = |facts: &[Fact]| figure(facts, PRICE_TO_BOOK);
+        // Of an older balance sheet, and an average until then.
+        facts.push(count(SHARES[1], None, "2026-06-30", 10.0));
+        facts.push(count(AVERAGE_SHARES[0], Some("2026-04-01"), "2026-06-30", 10.0));
+        assert!(book(&facts).is_nan());
+        // The average of the quarter goes before the longer one.
+        facts.push(count(AVERAGE_SHARES[0], Some("2026-07-01"), "2026-09-30", 125.0));
+        facts.push(count(AVERAGE_SHARES[0], Some("2026-01-01"), "2026-09-30", 140.0));
+        assert_eq!(book(&facts), 2.5);
+        // Any count goes before it, and the newest first, whatever its name.
+        facts.push(count(SHARES[1], None, "2026-09-30", 75.0));
+        assert_eq!(book(&facts), 1.5);
+        for (name, day, value) in [(SHARES[0], "2026-10-20", 50.0), (SHARES[1], "2026-10-21", 25.0)] {
+            facts.push(count(name, None, day, value));
+            assert_eq!(book(&facts), value / 50.0);
+        }
+        facts.push(count(SHARES[1], None, "2026-10-22", 0.0));
+        assert!(book(&facts).is_nan());
+    }
+
+    #[test]
+    fn a_price_or_a_split_that_changes_what_the_shares_cost_in_a_wrong_way() {
+        let priced = [PRICE_TO_EARNINGS, PRICE_TO_BOOK, FREE_CASH_YIELD];
+        for close in [0.0, -10.0, f64::NAN, f64::INFINITY] {
+            for (name, figure) in figures(&whole(), date(ON), close, &[]) {
+                assert_eq!(figure.is_nan(), priced.contains(&name), "{close} {name}");
+            }
+        }
+        let book = |day, shares| {
+            let day = date(day);
+            figures(&whole(), date(ON), 10.0, &[Split { day, shares }])[PRICE_TO_BOOK]
+        };
+        // After the filing, on the day of the count, and still to come.
+        assert_eq!(book("2026-12-01", 1.25), 2.5);
+        assert_eq!(book("2026-09-30", 1.25), 2.0);
+        assert_eq!(book("2026-12-28", 1.25), 2.0);
+        // Between the count and its filing nobody knows.
+        assert!(book("2026-10-01", 1.25).is_nan() && book("2026-10-30", 1.25).is_nan());
+        assert!(book("2026-12-01", 0.0).is_nan() && book("2026-12-01", f64::NAN).is_nan());
+    }
+
+    #[test]
     fn a_ratio_to_nothing_or_less_that_looks_like_a_number() {
         let of = |concept: &str, value: f64| {
             let mut facts = whole();
@@ -554,6 +667,8 @@ mod tests {
         let less = of("StockholdersEquity", -100.0);
         assert!(figure(&less, RETURN_ON_EQUITY).is_nan());
         assert!(figure(&of("Revenues", 0.0), GROSS_MARGIN).is_nan());
+        assert!(figure(&of("NetIncomeLoss", 0.0), PRICE_TO_EARNINGS).is_nan());
+        assert!(figure(&of("StockholdersEquity", 0.0), PRICE_TO_BOOK).is_nan());
     }
 
     #[test]
@@ -579,14 +694,20 @@ mod tests {
             start: Some(date("2026-10-01")),
             ..of("NetIncomeLoss", 7.0)
         });
-        assert_eq!(figures(&facts, date(ON), &[]), figures(&whole(), date(ON), &[]));
+        assert_eq!(
+            figures(&facts, date(ON), 10.0, &[]),
+            figures(&whole(), date(ON), 10.0, &[])
+        );
     }
 
     #[test]
     fn a_number_that_a_figure_needs_is_not_read() {
         let mut read = whole();
         read.retain(|fact| reads(&fact.concept));
-        assert_eq!(figures(&read, date(ON), &[]), figures(&whole(), date(ON), &[]));
+        assert_eq!(
+            figures(&read, date(ON), 10.0, &[]),
+            figures(&whole(), date(ON), 10.0, &[])
+        );
         assert!(!reads("us-gaap:Goodwill"));
     }
 }
