@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Account, Broker, Key, Kind, Known, Ticket};
+use super::{Account, Broker, Key, Known, Ticket};
 use crate::{
     Fault,
     orders::{ByName, Order, Side},
@@ -155,20 +155,15 @@ impl Broker for Pretend {
         if self.came.contains(&key) {
             return Err(Fault::Input(format!("{key} went twice")));
         }
-        if matches!(ticket.key.kind, Kind::Stop(_)) != ticket.stop.is_some() || ticket.shares == 0 {
-            return Err(Fault::Input(format!("{key} is no order")));
-        }
+        ticket.check()?;
         let name = ticket.key.name.clone();
-        if let Some(stop) = ticket.stop {
-            usable(&name, stop)?;
-        }
         let refused = self.refused.contains(&name);
         self.came.insert(key.clone());
         self.orders.push(Known {
             key: key.clone(),
             order: Order {
                 name: name.clone(),
-                side: ticket.side(),
+                side: ticket.key.kind.side(),
                 shares: ticket.shares,
             },
             stop: ticket.stop,
@@ -207,6 +202,7 @@ impl Broker for Pretend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::Kind;
 
     fn ticket(name: &str, kind: Kind, shares: u64, stop: Option<f64>) -> Ticket {
         Ticket {
@@ -217,6 +213,7 @@ mod tests {
             },
             shares,
             stop,
+            sized: 100.0,
         }
     }
 

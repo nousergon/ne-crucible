@@ -1,23 +1,22 @@
-//! A whole trading day at a broker: what goes, when, and what is there at the end. A start in the middle of the day goes
-//! on where the last run stopped, by what the broker knows and by what is written down.
+//! A whole trading day at a broker: what goes, when, and what is there at the end. Between two steps it remembers nothing
+//! that the broker or the journal knows, so a start in the middle of the day is like any other step.
 
 use std::collections::BTreeSet;
 
-use tracing::{info, warn};
+use tracing::{info, info_span, warn};
 
 use super::{
-    Broker, Key, Kind, Known, Ticket,
-    follow::Follow,
-    journal::{Journal, Written},
+    Broker, Key, Known, Moment, Ticket,
+    journal::{Journal, Logged, Written},
+    moment,
     protect::{free, protect},
-    settled,
     summary::{self, Row},
 };
 use crate::{
     Fault,
-    orders::{ByName, Order, Side},
-    timing::{Reason, Time, Timing},
-    trading_day::{TradingDay, Waiting},
+    orders::{ByName, Side},
+    timing::{Time, Timing},
+    trading_day::{Go, Gone, TradingDay, Waiting},
 };
 
 /// What the day needs beside a broker.
@@ -32,11 +31,11 @@ pub trait World {
 
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// Such as 2026-03-06.
-    pub day: String,
     /// The only account that this may trade in.
     pub account: String,
     pub timing: Timing,
+    /// Cash that no buy may touch.
+    pub cash_kept: f64,
     pub max_order: f64,
     pub max_session: f64,
     /// How far under the price a stop is, as a share of it.
@@ -50,6 +49,7 @@ pub struct Settings {
 /// What there is at the end of a run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct End {
+    /// Also of each stop, with what it sold.
     pub rows: Vec<Row>,
     /// Keys of orders that are written down and that the broker doesn't know. They may have gone or not, and never go
     /// again. A person must look.
@@ -62,200 +62,204 @@ pub struct End {
 }
 
 struct Desk<'a> {
-    broker: &'a mut dyn Broker,
+    broker: Logged<'a>,
     world: &'a mut dyn World,
-    journal: &'a Journal,
     set: &'a Settings,
+    /// The holdings and orders for which the stops are right.
+    protected: (ByName<u64>, Vec<(Option<Key>, Known)>),
 }
 
-/// Trades one day. `orders` in the order of the plan, and the first `at_once` of them don't wait for a good moment. The
-/// market must be open. A name that has an order of today already gets no second one, also if the plan has changed.
+/// Trades the day of the journal by the orders of the plan, in their order. A name that has an order of this day already
+/// gets no second one, also if the plan has changed.
 pub fn run(
     broker: &mut dyn Broker,
     world: &mut dyn World,
     journal: &Journal,
     set: &Settings,
     orders: Vec<Waiting>,
-    at_once: usize,
 ) -> Result<End, Fault> {
+    let _span = info_span!("trading day", day = journal.day, run = set.run).entered();
     if broker.account()?.id != set.account {
         return Err(Fault::Rule("the broker has another account than the settings".into()));
     }
+    if !set.cash_kept.is_finite() {
+        return Err(Fault::Input("the cash that is kept isn't usable".into()));
+    }
     let mut desk = Desk {
-        broker,
+        broker: Logged {
+            broker,
+            journal,
+            run: &set.run,
+        },
         world,
-        journal,
         set,
+        protected: Default::default(),
     };
-    let end = desk.trade(orders, at_once);
-    if let Err(fault) = &end {
-        warn!(step = "the day broke off", fault = %fault);
-        // A stop may have made way for a sell that never went.
-        if let Err(fault) = desk.protect() {
-            warn!(step = "stops are unsure", fault = %fault);
-        }
+    let end = desk.trade(orders);
+    // A stop may have made way for a sell that never went. The caller tells the first fault.
+    if end.is_err() && desk.protect().is_err() {
+        warn!(step = "nobody knows whether each holding has a stop");
     }
     end
 }
 
 impl Desk<'_> {
-    fn trade(&mut self, orders: Vec<Waiting>, at_once: usize) -> Result<End, Fault> {
-        let written = self.journal.read()?;
-        let gone = written.iter().map(order).collect::<Result<Vec<_>, _>>()?;
-        let (cash, known) = self.start(&written)?;
-        let planned: ByName<f64> = orders.iter().map(|of| (of.order.name.clone(), of.sized)).collect();
-        let mut first = orders;
-        let mut later = first.split_off(at_once.min(first.len()));
-        let new = |of: &Waiting| gone.iter().all(|gone| gone.name != of.order.name);
-        first.retain(new);
-        later.retain(new);
-        let mut waits: BTreeSet<String> = later.iter().map(|of| of.order.name.clone()).collect();
-
+    fn trade(&mut self, mut orders: Vec<Waiting>) -> Result<End, Fault> {
         let set = self.set;
-        let mut day = TradingDay::new(set.timing.clone(), cash, set.max_order, set.max_session, later)?;
-        for (order, of) in gone.into_iter().zip(&written) {
-            // Also one that the broker doesn't know: it may have gone, so its money isn't free.
-            day.sent(order, of.sized)?;
-        }
-        let mut follow = Follow::new(&set.day);
-        follow.tell(&known, &mut day)?;
-
-        let mut goes = true;
-        for of in first {
-            day.sent(of.order.clone(), of.sized)?;
-            goes = goes && self.send(&of.order, of.sized, None, &mut day)?;
-        }
-        self.protect()?;
-        while goes && (!waits.is_empty() || self.open()?) {
-            let Some(at) = self.world.minute() else { break };
-            let mut names = waits.clone();
-            names.extend(self.broker.held()?.into_keys());
-            let prices = self.broker.prices(&names)?;
-            let mut new = follow.tell(&self.broker.orders()?, &mut day)?;
-            for side in [Side::Sell, Side::Buy] {
-                let now = match side {
-                    Side::Sell => day.sells(at, prices.clone()),
-                    // The money of a sell that was filled just now is there already.
-                    Side::Buy => day.buys()?,
-                };
-                for go in now {
-                    waits.remove(&go.order.name);
-                    let sized = planned.get(&go.order.name).copied().unwrap_or(0.0);
-                    goes = goes && self.send(&go.order, sized, Some(go.reason), &mut day)?;
-                }
-                new |= follow.tell(&self.broker.orders()?, &mut day)?;
+        let mut unsent: BTreeSet<String> = orders.iter().map(|of| of.order.name.clone()).collect();
+        let (_, now) = self.protect()?;
+        let went = traded(&self.broker.journal.compare(&now)?.0);
+        orders.retain(|of| !went.contains(&of.order.name));
+        let mut day = TradingDay::new(set.timing.clone(), set.max_order, set.max_session, orders)?;
+        let mut halted = false;
+        while !halted {
+            let mut now = self.look()?;
+            let ours = |(key, of): &(Option<Key>, Known)| of.open && of.stop.is_none() && key.is_some();
+            if day.waiting().next().is_none() && !now.orders.iter().any(ours) {
+                break;
             }
-            if new {
+            let Some(at) = self.world.minute() else { break };
+            let mut names = names(&now);
+            names.extend(day.waiting().cloned());
+            day.minute(at, self.broker.prices(&names)?);
+            halted = self.world.halted()?;
+            while !halted && let Some(go) = day.next(now.cash - set.cash_kept, &self.taken(&now)?) {
+                let key = Key::of(&self.broker.journal.day, &go.order);
+                halted = !self.send(go)?;
+                now = self.look()?;
+                // The buys come next in the same minute, and need the money of a sell.
+                for _ in 0..set.tries {
+                    let sells = |(of, known): &(Option<Key>, Known)| known.open && of.as_ref() == Some(&key);
+                    if key.kind.side() == Side::Buy || !now.orders.iter().any(sells) {
+                        break;
+                    }
+                    self.world.pause();
+                    now = self.look()?;
+                }
+            }
+            now = self.look()?;
+            if (&now.held, &now.orders) != (&self.protected.0, &self.protected.1) {
                 self.protect()?;
             }
         }
-        self.end(planned, !goes)
-    }
-
-    /// The cash before today's first order, and the orders of the same moment.
-    fn start(&mut self, written: &[Written]) -> Result<(f64, Vec<Known>), Fault> {
-        let mut pause = || self.world.pause();
-        let (known, account) = settled(self.broker, |broker| broker.account(), &mut pause, self.set.tries)?;
-        let mut cash = account.cash;
-        for of in known.iter().filter(|of| self.traded(of)) {
-            if written.iter().all(|written| written.key != of.key) {
-                return Err(Fault::Rule(format!("{} went and isn't written down", of.key)));
-            }
-            if of.filled > 0 && !(of.average.is_finite() && of.average > 0.0) {
-                return Err(Fault::Input(format!("nobody knows what {} cost", of.key)));
-            }
-            let paid = of.filled as f64 * of.average;
-            cash += match of.order.side {
-                Side::Buy => paid,
-                Side::Sell => -paid,
-            };
+        let (without_stop, now) = self.protect()?;
+        let (written, unknown) = self.broker.journal.compare(&now)?;
+        for name in &traded(&written) {
+            unsent.remove(name);
         }
-        Ok((cash, known))
-    }
-
-    /// Whether it is a buy or a sell of ours of this day. Stops aren't.
-    fn traded(&self, of: &Known) -> bool {
-        Key::read(&of.key).is_some_and(|key| key.day == self.set.day && !matches!(key.kind, Kind::Stop(_)))
-    }
-
-    fn open(&mut self) -> Result<bool, Fault> {
-        let known = self.broker.orders()?;
-        Ok(known.iter().any(|of| of.open && self.traded(of)))
-    }
-
-    /// Writes the order down and sends it. `false` if somebody stopped all orders.
-    fn send(&mut self, of: &Order, sized: f64, why: Option<Reason>, day: &mut TradingDay) -> Result<bool, Fault> {
-        if self.world.halted()? {
-            warn!(step = "halted", name = of.name);
-            return Ok(false);
-        }
-        let mut shares = of.shares;
-        if of.side == Side::Sell && shares > 0 {
-            // At the broker a stop holds the shares that it would sell. One may have sold them a moment ago.
-            shares = shares.min(free(self.broker, &of.name, &mut || self.world.pause(), self.set.tries)?);
-        }
-        if shares == 0 {
-            warn!(step = "nothing to send", name = of.name, planned = of.shares);
-            day.ended(&of.name)?;
-            return Ok(true);
-        }
-        let ticket = Ticket {
-            key: Key::of(&self.set.day, of),
-            shares,
-            stop: None,
-        };
-        self.journal.write(&ticket, sized, &self.set.run)?;
-        self.broker.place(&ticket)?;
-        info!(step = "sent", key = ticket.key.text(), shares, sized, why = ?why);
-        Ok(true)
-    }
-
-    /// Stops go also while all other orders are stopped, because they only protect. Answers with the names that have none.
-    fn protect(&mut self) -> Result<Vec<String>, Fault> {
-        let held = self.broker.held()?.into_keys().collect();
-        let prices = self.broker.prices(&held)?;
-        let (day, below, tries) = (&self.set.day, self.set.stop_below, self.set.tries);
-        let without = protect(self.broker, day, below, &prices, &mut || self.world.pause(), tries)?;
-        if !without.is_empty() {
-            warn!(step = "without a stop", names = ?without);
-        }
-        Ok(without)
-    }
-
-    fn end(&mut self, mut sized: ByName<f64>, halted: bool) -> Result<End, Fault> {
-        let without_stop = self.protect()?;
-        let known = self.broker.orders()?;
-        let written = self.journal.read()?;
-        let mut unsent: BTreeSet<String> = sized.keys().cloned().collect();
-        for of in &written {
-            let name = order(of)?.name;
-            unsent.remove(&name);
-            sized.insert(name, of.sized);
-        }
+        let sized = written.iter().filter(|of| !of.ticket.key.kind.is_stop());
+        let sized = sized.map(|of| (of.ticket.key.name.clone(), of.ticket.sized)).collect();
+        let known: Vec<Known> = now.orders.into_iter().map(|(_, of)| of).collect();
         Ok(End {
-            rows: summary::rows(&self.set.day, &known, &sized)?,
-            unknown: self.journal.unknown(&known)?.into_iter().map(|of| of.key).collect(),
+            rows: summary::rows(&self.broker.journal.day, &known, &sized)?,
+            unknown,
             without_stop,
             unsent: unsent.into_iter().collect(),
             halted,
         })
     }
+
+    fn look(&mut self) -> Result<Moment, Fault> {
+        moment(&mut self.broker, &mut || self.world.pause(), self.set.tries)
+    }
+
+    /// What orders take of the money and of the limit for the day.
+    fn taken(&self, now: &Moment) -> Result<Vec<Gone>, Fault> {
+        let (written, unknown) = self.broker.journal.compare(now)?;
+        let mut all = Vec::new();
+        for (key, of) in now.orders.iter().filter(|(_, of)| of.stop.is_none()) {
+            if of.filled > 0 && !(of.average.is_finite() && of.average > 0.0) {
+                return Err(Fault::Input(format!("nobody knows what {} cost", of.key)));
+            }
+            let written = written.iter().find(|written| Some(&written.ticket.key) == key.as_ref());
+            all.push(Gone {
+                side: of.order.side,
+                name: of.order.name.clone(),
+                open: if of.open { of.order.shares - of.filled } else { 0 },
+                paid: of.filled as f64 * of.average,
+                sized: written.map(|of| of.ticket.sized),
+            });
+        }
+        // They may have gone, so what they take isn't free.
+        for of in written.into_iter().map(|of| of.ticket) {
+            if !of.key.kind.is_stop() && unknown.contains(&of.key.text()) {
+                all.push(Gone {
+                    side: of.key.kind.side(),
+                    name: of.key.name,
+                    open: of.shares,
+                    paid: 0.0,
+                    sized: Some(of.sized),
+                });
+            }
+        }
+        Ok(all)
+    }
+
+    /// Writes the order down and sends it. `false` if somebody stopped all orders.
+    fn send(&mut self, go: Go) -> Result<bool, Fault> {
+        let Go { order, sized, reason } = go;
+        let key = Key::of(&self.broker.journal.day, &order);
+        let mut shares = order.shares;
+        if order.side == Side::Sell {
+            // At the broker a stop holds the shares that it would sell. One may have sold them a moment ago.
+            let pause = &mut || self.world.pause();
+            shares = shares.min(free(&mut self.broker, &order.name, pause, self.set.tries)?);
+        }
+        if shares == 0 {
+            warn!(step = "nothing to send", key = key.text(), planned = order.shares, reason = ?reason);
+            return Ok(true);
+        }
+        // As late as it can be, because the end of a stop takes a while.
+        if self.world.halted()? {
+            return Ok(false);
+        }
+        info!(step = "send", key = key.text(), shares, sized, reason = ?reason);
+        self.broker.place(&Ticket {
+            key,
+            shares,
+            stop: None,
+            sized,
+        })?;
+        Ok(true)
+    }
+
+    /// Stops go also while all other orders are stopped, because they only protect. Returns the names without one, and
+    /// the moment for which that is true.
+    fn protect(&mut self) -> Result<(Vec<String>, Moment), Fault> {
+        let names = names(&self.look()?);
+        let prices = self.broker.prices(&names)?;
+        let (day, below, tries) = (&self.broker.journal.day, self.set.stop_below, self.set.tries);
+        let pause = &mut || self.world.pause();
+        let (without, now) = protect(&mut self.broker, day, below, &prices, pause, tries)?;
+        if !without.is_empty() {
+            warn!(step = "held without a stop", names = ?without);
+        }
+        self.protected = (now.held.clone(), now.orders.clone());
+        Ok((without, now))
+    }
 }
 
-fn order(of: &Written) -> Result<Order, Fault> {
-    let key = Key::read(&of.key).ok_or_else(|| Fault::Input(format!("{} is no key of ours", of.key)))?;
-    Ok(Order {
-        name: key.name,
-        side: of.side,
-        shares: of.shares,
-    })
+/// Every name that is held or that an open order may bring.
+fn names(now: &Moment) -> BTreeSet<String> {
+    let open = now.orders.iter().filter(|(_, of)| of.open);
+    let ordered = open.map(|(_, of)| of.order.name.clone());
+    now.held.keys().cloned().chain(ordered).collect()
+}
+
+/// The names of the buys and sells. Stops aren't among them.
+fn traded(written: &[Written]) -> BTreeSet<String> {
+    let keys = written.iter().map(|of| &of.ticket.key);
+    keys.filter(|key| !key.kind.is_stop())
+        .map(|key| key.name.clone())
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        broker::{Account, pretend::Pretend},
+        broker::{Account, Kind, pretend::Pretend},
+        orders::Order,
         timing::Moments,
     };
 
@@ -265,7 +269,8 @@ mod tests {
     /// A day of so many minutes, late enough for every order to go.
     struct Minutes {
         left: u32,
-        halted: bool,
+        /// How many more times nobody has stopped the orders.
+        free: u32,
     }
 
     impl World for Minutes {
@@ -275,12 +280,14 @@ mod tests {
         }
         fn pause(&mut self) {}
         fn halted(&mut self) -> Result<bool, Fault> {
-            Ok(self.halted)
+            let halted = self.free == 0;
+            self.free = self.free.saturating_sub(1);
+            Ok(halted)
         }
     }
 
     fn world() -> Minutes {
-        Minutes { left: 3, halted: false }
+        Minutes { left: 3, free: 100 }
     }
 
     fn settings() -> Result<Settings, Fault> {
@@ -293,9 +300,9 @@ mod tests {
             near_price: 0.1,
         };
         Ok(Settings {
-            day: DAY.into(),
             account: "PAPER".into(),
             timing: Timing::new(moments, 9 * 3600, 16 * 3600)?,
+            cash_kept: 0.0,
             max_order: 1e6,
             max_session: 1e6,
             stop_below: 0.2,
@@ -306,6 +313,7 @@ mod tests {
 
     fn journal() -> Result<Journal, Fault> {
         let folder = std::env::temp_dir().join(format!("ne-crucible-run-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder)?;
         Journal::open(&folder, DAY)
     }
 
@@ -315,41 +323,68 @@ mod tests {
             order: Order { name, side, shares },
             sized: 100.0,
             support: None,
+            at_once: false,
         }
     }
 
-    /// 10 shares of AAA are held, BBB isn't, and each costs 100.
+    /// 10 shares of AAA are held, BBB and CCC aren't, and each costs 100.
     fn broker(cash: f64) -> Result<Pretend, Fault> {
         let mut broker = Pretend::new("PAPER", cash, [("AAA".to_owned(), 10)].into());
-        broker.price("AAA", 100.0)?;
-        broker.price("BBB", 100.0)?;
+        for name in ["AAA", "BBB", "CCC"] {
+            broker.price(name, 100.0)?;
+        }
         Ok(broker)
     }
 
     fn swap() -> Vec<Waiting> {
-        vec![waiting("AAA", Side::Sell, 10), waiting("BBB", Side::Buy, 10)]
+        vec![waiting("BBB", Side::Buy, 10), waiting("AAA", Side::Sell, 10)]
     }
 
-    fn stops(broker: &mut Pretend) -> Result<Vec<(String, u64)>, Fault> {
+    fn stops(broker: &mut dyn Broker) -> Result<Vec<(String, u64)>, Fault> {
         let open = broker.orders()?.into_iter().filter(|of| of.open && of.stop.is_some());
         Ok(open.map(|of| (of.order.name, of.order.shares)).collect())
     }
 
     #[test]
     fn a_buy_goes_before_its_sell_has_paid_or_a_holding_stays_without_a_stop() -> Result<(), Fault> {
-        for at_once in [0, 1] {
-            let mut broker = broker(0.0)?;
-            let end = run(&mut broker, &mut world(), &journal()?, &settings()?, swap(), at_once)?;
-            assert_eq!(broker.held, [("BBB".to_owned(), 10)].into());
-            assert_eq!(stops(&mut broker)?, [("BBB".to_owned(), 10)]);
-            assert_eq!(
-                end.rows
-                    .iter()
-                    .filter(|row| row.stop.is_none() && row.filled == 10)
-                    .count(),
-                2
-            );
-            assert!(end.unknown.is_empty() && end.without_stop.is_empty() && end.unsent.is_empty() && !end.halted);
+        let mut broker = broker(0.0)?;
+        let journal = journal()?;
+        let end = run(&mut broker, &mut world(), &journal, &settings()?, swap())?;
+        assert_eq!(broker.held, [("BBB".to_owned(), 10)].into());
+        assert_eq!(stops(&mut broker)?, [("BBB".to_owned(), 10)]);
+        assert_eq!(end.rows.iter().filter(|row| row.filled == 10).count(), 2);
+        assert!(end.unknown.is_empty() && end.without_stop.is_empty() && end.unsent.is_empty() && !end.halted);
+        assert_eq!(
+            journal.read()?.len(),
+            broker.orders()?.len(),
+            "stops are written down too"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cash_that_is_kept_or_that_other_open_buys_need_is_spent() -> Result<(), Fault> {
+        for (kept, of_yesterday, bought) in [(300.0, 0, 7), (0.0, 4, 6)] {
+            let mut broker = broker(1000.0)?;
+            if of_yesterday > 0 {
+                broker.slow.insert("CCC".into());
+                broker.place(&Ticket {
+                    key: Key {
+                        day: "2026-03-05".into(),
+                        name: "CCC".into(),
+                        kind: Kind::Buy,
+                    },
+                    shares: of_yesterday,
+                    stop: None,
+                    sized: 50.0,
+                })?;
+            }
+            let mut set = settings()?;
+            set.cash_kept = kept;
+            let mut plan = vec![waiting("BBB", Side::Buy, 10)];
+            plan[0].at_once = true;
+            run(&mut broker, &mut world(), &journal()?, &set, plan)?;
+            assert_eq!(broker.held.get("BBB"), Some(&bought));
         }
         Ok(())
     }
@@ -359,21 +394,21 @@ mod tests {
         let (set, journal) = (settings()?, journal()?);
         let mut broker = broker(1000.0)?;
         broker.slow.insert("BBB".into());
-        let plan = vec![waiting("BBB", Side::Buy, 8)];
-        run(&mut broker, &mut world(), &journal, &set, plan, 0)?;
+        run(
+            &mut broker,
+            &mut world(),
+            &journal,
+            &set,
+            vec![waiting("BBB", Side::Buy, 8)],
+        )?;
         broker.fill("BBB", 3)?;
-        // A new plan, made from what is held by now.
-        broker.price("CCC", 100.0)?;
+        // A new plan, made from what is held by now. The five that are open got dearer.
+        broker.price("BBB", 120.0)?;
         let plan = vec![waiting("BBB", Side::Buy, 5), waiting("CCC", Side::Buy, 9)];
-        let end = run(&mut broker, &mut world(), &journal, &set, plan, 0)?;
-        assert_eq!(broker.held.get("CCC"), Some(&2), "1000 less the 8 of BBB");
-        assert_eq!(
-            end.rows
-                .iter()
-                .filter(|row| row.name == "BBB" && row.stop.is_none())
-                .count(),
-            1
-        );
+        let end = run(&mut broker, &mut world(), &journal, &set, plan)?;
+        assert_eq!(broker.held.get("CCC"), Some(&1), "1000 less 3 * 100 and 5 * 120");
+        let bbb = end.rows.iter().filter(|row| row.name == "BBB" && row.stop.is_none());
+        assert_eq!(bbb.count(), 1);
         Ok(())
     }
 
@@ -387,11 +422,11 @@ mod tests {
             key: key.clone(),
             shares: 10,
             stop: None,
+            sized: 100.0,
         };
-        journal.write(&ticket, 100.0, "earlier")?;
-        broker.price("CCC", 100.0)?;
+        journal.write(&ticket, "earlier")?;
         let plan = vec![lost, waiting("CCC", Side::Buy, 10)];
-        let end = run(&mut broker, &mut world(), &journal, &set, plan, 0)?;
+        let end = run(&mut broker, &mut world(), &journal, &set, plan)?;
         assert_eq!(end.unknown, [key.text()]);
         assert_eq!(broker.held.get("BBB"), None);
         assert_eq!(broker.held.get("CCC"), Some(&5), "its money isn't free");
@@ -399,36 +434,32 @@ mod tests {
     }
 
     #[test]
-    fn an_order_goes_although_it_is_not_written_down() -> Result<(), Fault> {
+    fn an_order_goes_although_another_is_not_written_down() -> Result<(), Fault> {
         let mut broker = broker(1000.0)?;
-        broker.slow.insert("BBB".into());
         run(
             &mut broker,
             &mut world(),
             &journal()?,
             &settings()?,
             vec![waiting("BBB", Side::Buy, 5)],
-            0,
         )?;
         // The second run has another folder.
-        let again = run(&mut broker, &mut world(), &journal()?, &settings()?, swap(), 0);
-        assert!(again.is_err());
+        assert!(run(&mut broker, &mut world(), &journal()?, &settings()?, swap()).is_err());
         assert_eq!(broker.held.get("AAA"), Some(&10));
         Ok(())
     }
 
     #[test]
-    fn orders_go_after_somebody_stopped_them() -> Result<(), Fault> {
-        let mut broker = broker(1000.0)?;
-        let mut world = Minutes { left: 3, halted: true };
-        let end = run(&mut broker, &mut world, &journal()?, &settings()?, swap(), 1)?;
-        assert!(end.halted);
-        assert_eq!(end.unsent, ["AAA", "BBB"]);
-        assert_eq!(
-            stops(&mut broker)?,
-            [("AAA".to_owned(), 10)],
-            "what is held stays protected"
-        );
+    fn an_order_goes_after_somebody_stopped_them_or_takes_the_stop_with_it() -> Result<(), Fault> {
+        // At the start, and while the stop of the sell ends.
+        for free in [0, 1] {
+            let mut broker = broker(1000.0)?;
+            let mut world = Minutes { left: 3, free };
+            let end = run(&mut broker, &mut world, &journal()?, &settings()?, swap())?;
+            assert!(end.halted);
+            assert_eq!(end.unsent, ["AAA", "BBB"]);
+            assert_eq!(stops(&mut broker)?, [("AAA".to_owned(), 10)]);
+        }
         Ok(())
     }
 
@@ -436,78 +467,99 @@ mod tests {
     fn orders_go_to_another_account() -> Result<(), Fault> {
         let mut broker = broker(1000.0)?;
         broker.id = "LIVE".into();
-        assert!(run(&mut broker, &mut world(), &journal()?, &settings()?, swap(), 1).is_err());
+        assert!(run(&mut broker, &mut world(), &journal()?, &settings()?, swap()).is_err());
         assert!(broker.orders()?.is_empty());
         Ok(())
     }
 
-    /// Takes stops, and is gone when a sell comes.
-    struct Breaks(Pretend);
+    /// Something goes wrong when a sell comes near.
+    struct Unlucky {
+        inner: Pretend,
+        /// The price falls to this when the stop is asked to end.
+        falls: Option<f64>,
+        /// Nothing answers a sell.
+        deaf: bool,
+        /// Somebody else sells so many shares of AAA, and that is open.
+        others: u64,
+    }
 
-    impl Broker for Breaks {
+    impl Broker for Unlucky {
         fn account(&mut self) -> Result<Account, Fault> {
-            self.0.account()
+            self.inner.account()
         }
         fn held(&mut self) -> Result<ByName<u64>, Fault> {
-            self.0.held()
+            self.inner.held()
         }
         fn prices(&mut self, names: &BTreeSet<String>) -> Result<ByName<f64>, Fault> {
-            self.0.prices(names)
+            self.inner.prices(names)
         }
         fn orders(&mut self) -> Result<Vec<Known>, Fault> {
-            self.0.orders()
+            let mut orders = self.inner.orders()?;
+            if self.others > 0 {
+                orders.push(Known {
+                    key: "somebody".into(),
+                    order: Order {
+                        name: "AAA".into(),
+                        side: Side::Sell,
+                        shares: self.others,
+                    },
+                    stop: None,
+                    filled: 0,
+                    average: 0.0,
+                    open: true,
+                });
+            }
+            Ok(orders)
         }
         fn place(&mut self, ticket: &Ticket) -> Result<(), Fault> {
-            match ticket.key.kind {
-                Kind::Sell => Err(Fault::Input("the broker doesn't answer".into())),
-                _ => self.0.place(ticket),
+            if self.deaf && ticket.key.kind == Kind::Sell {
+                return Err(Fault::Input("the broker doesn't answer".into()));
             }
+            self.inner.place(ticket)
         }
         fn cancel(&mut self, key: &Key) -> Result<(), Fault> {
-            self.0.cancel(key)
+            if let Some(at) = self.falls {
+                self.inner.price(&key.name, at)?;
+            }
+            self.inner.cancel(key)
         }
+    }
+
+    fn unlucky(cash: f64) -> Result<Unlucky, Fault> {
+        Ok(Unlucky {
+            inner: broker(cash)?,
+            falls: None,
+            deaf: false,
+            others: 0,
+        })
     }
 
     #[test]
     fn a_holding_stays_without_a_stop_after_its_sell_broke_off() -> Result<(), Fault> {
-        let mut broker = Breaks(broker(0.0)?);
-        assert!(run(&mut broker, &mut world(), &journal()?, &settings()?, swap(), 0).is_err());
-        assert_eq!(stops(&mut broker.0)?, [("AAA".to_owned(), 10)]);
+        let mut broker = unlucky(0.0)?;
+        broker.deaf = true;
+        assert!(run(&mut broker, &mut world(), &journal()?, &settings()?, swap()).is_err());
+        assert_eq!(stops(&mut broker)?, [("AAA".to_owned(), 10)]);
         Ok(())
     }
 
-    /// Its stop sells 6 of the 10 shares while the run asks for its end.
-    struct Falls(Pretend);
-
-    impl Broker for Falls {
-        fn account(&mut self) -> Result<Account, Fault> {
-            self.0.account()
-        }
-        fn held(&mut self) -> Result<ByName<u64>, Fault> {
-            self.0.held()
-        }
-        fn prices(&mut self, names: &BTreeSet<String>) -> Result<ByName<f64>, Fault> {
-            self.0.prices(names)
-        }
-        fn orders(&mut self) -> Result<Vec<Known>, Fault> {
-            self.0.orders()
-        }
-        fn place(&mut self, ticket: &Ticket) -> Result<(), Fault> {
-            self.0.place(ticket)
-        }
-        fn cancel(&mut self, key: &Key) -> Result<(), Fault> {
-            self.0.cancel(key)?;
-            self.0.held.insert("AAA".into(), 4);
-            Ok(())
-        }
-    }
-
     #[test]
-    fn more_is_sold_than_the_stop_left() -> Result<(), Fault> {
-        let mut broker = Falls(broker(0.0)?);
-        let end = run(&mut broker, &mut world(), &journal()?, &settings()?, swap(), 0)?;
-        assert_eq!(broker.0.held, [("BBB".to_owned(), 4)].into());
-        assert!(end.unsent.is_empty());
+    fn shares_are_sold_that_the_stop_sold_or_that_another_order_sells() -> Result<(), Fault> {
+        let mut broker = unlucky(0.0)?;
+        broker.falls = Some(70.0);
+        let end = run(&mut broker, &mut world(), &journal()?, &settings()?, swap())?;
+        assert_eq!(
+            broker.inner.held,
+            [("BBB".to_owned(), 7)].into(),
+            "the stop brought 700"
+        );
+        assert!(end.rows.iter().any(|row| row.stop.is_some() && row.filled == 10));
+        assert_eq!(end.unsent, ["AAA"]);
+
+        let mut broker = unlucky(0.0)?;
+        broker.others = 4;
+        run(&mut broker, &mut world(), &journal()?, &settings()?, swap())?;
+        assert_eq!(broker.inner.held, [("AAA".to_owned(), 4), ("BBB".to_owned(), 6)].into());
         Ok(())
     }
 }

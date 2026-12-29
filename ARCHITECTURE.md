@@ -22,8 +22,7 @@ One row per module. A new module adds its row.
 | `src/small_order.rs` | The one small order on a day without any |
 | `src/timing.rs` | Whether now is a good moment for an order, and why |
 | `src/trading_day.rs` | The orders of a day, minute by minute, and the money that buys may spend |
-| `src/broker/mod.rs` | What a trading day needs of a broker, and the key that tells our orders apart |
-| `src/broker/follow.rs` | What is new in each answer of the broker, told to the trading day |
+| `src/broker/mod.rs` | What a trading day needs of a broker, what there is at one moment, and the key that tells our orders apart |
 | `src/broker/ib.rs` | An account at Interactive Brokers, read through its gateway |
 | `src/broker/journal.rs` | Each order written down before it goes, and which of them the broker doesn't know |
 | `src/broker/pretend.rs` | A broker that is only pretended, for tests and for days on which nothing may be sent |

@@ -47,6 +47,9 @@ pub struct Seen {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
+    /// It was never meant to wait.
+    #[serde(rename = "at once")]
+    AtOnce,
     #[serde(rename = "fell from high")]
     FellFromHigh,
     #[serde(rename = "rose from low")]
@@ -79,9 +82,13 @@ impl Timing {
         at >= self.set.all_from
     }
 
+    pub(crate) fn is_open(&self, at: Time) -> bool {
+        (self.open..self.close).contains(&at)
+    }
+
     /// Why the order goes now, or nothing if it waits. `sized` is the price at which its shares were counted.
     pub fn reason(&self, side: Side, at: Time, sized: f64, seen: &Seen) -> Option<Reason> {
-        if at < self.open || at >= self.close {
+        if !self.is_open(at) {
             return None;
         }
         let set = &self.set;

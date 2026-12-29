@@ -4,23 +4,24 @@
 //! meanwhile, such as a stop that is filled while it is being cancelled, is seen in the next look and needs no case of
 //! its own.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use super::{Broker, Key, Kind, Known, Ticket, settled};
+use super::{Broker, Key, Kind, Known, Moment, Ticket, moment};
 use crate::{
     Fault,
     orders::{ByName, Side},
     stops::{Holdings, Stop, stops},
 };
 
-/// Ends each open stop of ours on `name` and returns what is held then. Has it a stop still, it is a fault, and nothing
-/// may be sold: both could sell the same shares.
+/// Ends each open stop of ours on `name` and returns the shares that no other order sells then. Has it a stop still, it is
+/// a fault, and nothing may be sold: both could sell the same shares.
 pub fn free(broker: &mut dyn Broker, name: &str, pause: &mut dyn FnMut(), tries: usize) -> Result<u64, Fault> {
     for _ in 0..=tries {
-        let (answer, held) = look(broker, pause, tries)?;
-        let mut open = open_stops(&answer, name).peekable();
+        let now = moment(broker, pause, tries)?;
+        let mut open = open_stops(&now, name).peekable();
         if open.peek().is_none() {
-            return Ok(held.get(name).copied().unwrap_or(0));
+            let shares = |of: &ByName<u64>| of.get(name).copied().unwrap_or(0);
+            return Ok(shares(&now.held).saturating_sub(shares(&other_sells(&now))));
         }
         for key in open {
             broker.cancel(key)?;
@@ -30,8 +31,8 @@ pub fn free(broker: &mut dyn Broker, name: &str, pause: &mut dyn FnMut(), tries:
     Err(Fault::Rule(format!("the stop of {name} is still open")))
 }
 
-/// Gives each holding one stop of `day` for the shares that no other order sells. Returns the names without one: there is
-/// no price for it, or the broker refused it.
+/// Gives each holding one stop of `day` for the shares that no other order sells. Returns the names without one, because
+/// there is no price for it or the broker refused it, and the moment for which that is true.
 pub fn protect(
     broker: &mut dyn Broker,
     day: &str,
@@ -39,19 +40,19 @@ pub fn protect(
     prices: &ByName<f64>,
     pause: &mut dyn FnMut(),
     tries: usize,
-) -> Result<Vec<String>, Fault> {
+) -> Result<(Vec<String>, Moment), Fault> {
     // Names whose last stop we placed and didn't ask to end.
     let mut placed = BTreeSet::new();
     for _ in 0..=tries {
-        let (answer, held) = look(broker, pause, tries)?;
-        let changes = stops(&holdings(day, below, held, prices, &answer))?;
+        let now = moment(broker, pause, tries)?;
+        let changes = stops(&holdings(day, below, prices, &now))?;
         let (refused, place): (Vec<_>, Vec<_>) = changes
             .place
             .into_iter()
-            .partition(|of| placed.contains(&of.name) && refused(&answer, day, &of.name));
+            .partition(|of| placed.contains(&of.name) && refused(&now, day, &of.name));
         if changes.cancel.is_empty() && place.is_empty() {
             let refused = refused.into_iter().map(|of| of.name);
-            return Ok(changes.without.into_iter().chain(refused).collect());
+            return Ok((changes.without.into_iter().chain(refused).collect(), now));
         }
         for text in &changes.cancel {
             let key = Key::read(text).ok_or_else(|| Fault::Input(format!("{text} is no key of ours")))?;
@@ -60,18 +61,19 @@ pub fn protect(
         }
         // Where a stop is still open, the next one waits until it has ended.
         for of in place {
-            if open_stops(&answer, &of.name).next().is_some() {
+            if open_stops(&now, &of.name).next().is_some() {
                 continue;
             }
             let key = Key {
                 day: day.to_owned(),
-                kind: Kind::Stop(last(&answer, day, &of.name).map_or(0, |(number, _)| number) + 1),
+                kind: Kind::Stop(last(&now, day, &of.name).map_or(0, |(number, _)| number) + 1),
                 name: of.name.clone(),
             };
             broker.place(&Ticket {
                 key,
                 shares: of.shares,
                 stop: Some(of.price),
+                sized: of.price,
             })?;
             placed.insert(of.name);
         }
@@ -80,24 +82,15 @@ pub fn protect(
     Err(Fault::Rule("the stops don't become what they should be".into()))
 }
 
-/// Each order that the broker knows, with its key if it is ours.
-type Answer = Vec<(Option<Key>, Known)>;
-
-fn look(broker: &mut dyn Broker, pause: &mut dyn FnMut(), tries: usize) -> Result<(Answer, ByName<u64>), Fault> {
-    let (orders, held) = settled(broker, |broker| broker.held(), pause, tries)?;
-    let answer: Result<Answer, Fault> = orders.into_iter().map(|of| Ok((of.ours()?, of))).collect();
-    Ok((answer?, held))
-}
-
-fn open_stops<'a>(answer: &'a Answer, name: &'a str) -> impl Iterator<Item = &'a Key> {
-    let open = answer.iter().filter(|(_, of)| of.open);
+fn open_stops<'a>(now: &'a Moment, name: &'a str) -> impl Iterator<Item = &'a Key> {
+    let open = now.orders.iter().filter(|(_, of)| of.open);
     let ours = open.filter_map(|(key, _)| key.as_ref());
-    ours.filter(move |key| key.name == name && matches!(key.kind, Kind::Stop(_)))
+    ours.filter(move |key| key.name == name && key.kind.is_stop())
 }
 
 /// The last stop of this day and its number. The answer also has those that ended, so no key goes twice.
-fn last<'a>(answer: &'a Answer, day: &str, name: &str) -> Option<(u32, &'a Known)> {
-    let ours = answer.iter().filter_map(|(key, of)| Some((key.as_ref()?, of)));
+fn last<'a>(now: &'a Moment, day: &str, name: &str) -> Option<(u32, &'a Known)> {
+    let ours = now.orders.iter().filter_map(|(key, of)| Some((key.as_ref()?, of)));
     let numbers = ours.filter_map(|(key, of)| match key.kind {
         Kind::Stop(number) if key.day == day && key.name == name => Some((number, of)),
         _ => None,
@@ -106,36 +99,46 @@ fn last<'a>(answer: &'a Answer, day: &str, name: &str) -> Option<(u32, &'a Known
 }
 
 /// Whether the last stop ended without having sold anything. One that sold may be followed by another.
-fn refused(answer: &Answer, day: &str, name: &str) -> bool {
-    last(answer, day, name).is_none_or(|(_, of)| !of.open && of.filled == 0)
+fn refused(now: &Moment, day: &str, name: &str) -> bool {
+    last(now, day, name).is_none_or(|(_, of)| !of.open && of.filled == 0)
 }
 
-fn holdings(day: &str, below: f64, held: ByName<u64>, prices: &ByName<f64>, answer: &Answer) -> Holdings {
-    let mut all = Holdings {
+fn holdings(day: &str, below: f64, prices: &ByName<f64>, now: &Moment) -> Holdings {
+    let stops = open_sells(now).filter_map(|(key, of, shares)| {
+        Some(Stop {
+            id: of.key.clone(),
+            name: of.order.name.clone(),
+            day: key?.day.clone(),
+            shares,
+        })
+    });
+    Holdings {
         day: day.to_owned(),
         below,
-        held,
+        held: now.held.clone(),
         prices: prices.clone(),
-        other_sells: BTreeMap::new(),
-        stops: Vec::new(),
-    };
-    for (key, of) in answer {
-        if !of.open || of.order.side != Side::Sell {
-            continue;
-        }
-        let shares = of.order.shares - of.filled;
-        match key {
-            Some(key) if matches!(key.kind, Kind::Stop(_)) => all.stops.push(Stop {
-                id: of.key.clone(),
-                name: key.name.clone(),
-                day: key.day.clone(),
-                shares,
-            }),
-            _ => {
-                let others = all.other_sells.entry(of.order.name.clone()).or_default();
-                *others = others.saturating_add(shares);
-            }
-        }
+        other_sells: other_sells(now),
+        stops: stops.collect(),
+    }
+}
+
+/// The open sells and the shares that each can still sell. With its key if it is a stop of ours.
+fn open_sells(now: &Moment) -> impl Iterator<Item = (Option<&Key>, &Known, u64)> {
+    let open = now
+        .orders
+        .iter()
+        .filter(|(_, of)| of.open && of.order.side == Side::Sell);
+    open.map(|(key, of)| {
+        let stop = key.as_ref().filter(|key| key.kind.is_stop());
+        (stop, of, of.order.shares - of.filled)
+    })
+}
+
+fn other_sells(now: &Moment) -> ByName<u64> {
+    let mut all = ByName::new();
+    for (_, of, shares) in open_sells(now).filter(|(stop, ..)| stop.is_none()) {
+        let sum: &mut u64 = all.entry(of.order.name.clone()).or_default();
+        *sum = sum.saturating_add(shares);
     }
     all
 }
@@ -231,12 +234,13 @@ mod tests {
                 kind,
             },
             shares,
-            stop: matches!(kind, Kind::Stop(_)).then_some(80.0),
+            stop: kind.is_stop().then_some(80.0),
+            sized: 100.0,
         })
     }
 
     fn protected(broker: &mut Busy) -> Result<Vec<String>, Fault> {
-        protect(broker, DAY, 0.2, &[("AAA".to_owned(), 100.0)].into(), &mut || {}, 5)
+        protect(broker, DAY, 0.2, &[("AAA".to_owned(), 100.0)].into(), &mut || {}, 5).map(|of| of.0)
     }
 
     /// The open stops, each with its shares.

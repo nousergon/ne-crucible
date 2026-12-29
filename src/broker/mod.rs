@@ -1,6 +1,5 @@
 //! What a trading day needs of a broker, and nothing else. Whoever trades through it never sees which broker it is.
 
-pub mod follow;
 pub mod ib;
 pub mod journal;
 pub mod pretend;
@@ -9,6 +8,8 @@ pub mod run;
 pub mod summary;
 
 use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Fault,
@@ -33,9 +34,23 @@ pub enum Kind {
     Stop(u32),
 }
 
+impl Kind {
+    pub fn side(self) -> Side {
+        match self {
+            Kind::Buy => Side::Buy,
+            Kind::Sell | Kind::Stop(_) => Side::Sell,
+        }
+    }
+
+    pub fn is_stop(self) -> bool {
+        matches!(self, Kind::Stop(_))
+    }
+}
+
 /// The name of an order of ours, which the broker keeps with it. The same order always has the same one, so after a
 /// restart it says which orders went already.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Key {
     /// Such as 2026-03-06.
     pub day: String,
@@ -86,20 +101,38 @@ impl Key {
     }
 }
 
+impl TryFrom<String> for Key {
+    type Error = Fault;
+
+    fn try_from(text: String) -> Result<Self, Fault> {
+        Self::read(&text).ok_or_else(|| Fault::Input(format!("{text} is no key of ours")))
+    }
+}
+
+impl From<Key> for String {
+    fn from(key: Key) -> Self {
+        key.text()
+    }
+}
+
 /// An order on its way to the broker. Without `stop` it goes at whatever the market pays.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Ticket {
     pub key: Key,
     pub shares: u64,
     pub stop: Option<f64>,
+    /// The price that its shares were counted with.
+    pub sized: f64,
 }
 
 impl Ticket {
-    pub fn side(&self) -> Side {
-        match self.key.kind {
-            Kind::Buy => Side::Buy,
-            Kind::Sell | Kind::Stop(_) => Side::Sell,
+    pub fn check(&self) -> Result<(), Fault> {
+        let usable = |price: f64| price.is_finite() && price > 0.0;
+        let stop = self.stop.is_some() == self.key.kind.is_stop() && self.stop.is_none_or(usable);
+        if self.shares == 0 || !stop || !usable(self.sized) {
+            return Err(Fault::Input(format!("{} is no whole order", self.key.text())));
         }
+        Ok(())
     }
 }
 
@@ -126,19 +159,16 @@ impl Known {
         let Some(key) = Key::read(&self.key) else {
             return Ok(None);
         };
-        let side = match key.kind {
-            Kind::Buy => Side::Buy,
-            Kind::Sell | Kind::Stop(_) => Side::Sell,
-        };
-        let stop = matches!(key.kind, Kind::Stop(_));
-        if key.name != self.order.name || side != self.order.side || stop != self.stop.is_some() {
+        let kind = key.kind;
+        if key.name != self.order.name || kind.side() != self.order.side || kind.is_stop() != self.stop.is_some() {
             return Err(Fault::Input(format!("{} doesn't match its order", self.key)));
         }
         Ok(Some(key))
     }
 }
 
-/// Every answer is about this moment. An answer that isn't whole is a fault, never a shorter list.
+/// Every answer is about this moment. An answer that isn't whole is a fault, never a shorter list. The cash and the
+/// holdings have every fill that `orders` shows.
 pub trait Broker {
     fn account(&mut self) -> Result<Account, Fault>;
     /// Whole shares. A name sold short or a part of a share is a fault.
@@ -154,25 +184,48 @@ pub trait Broker {
     fn cancel(&mut self, key: &Key) -> Result<(), Fault>;
 }
 
-/// All orders and what `ask` answers, both of one moment: the orders are the same before and after it. Without this a
-/// fill between two questions would count twice or not at all.
-pub fn settled<T>(
-    broker: &mut dyn Broker,
-    mut ask: impl FnMut(&mut dyn Broker) -> Result<T, Fault>,
-    pause: &mut dyn FnMut(),
-    tries: usize,
-) -> Result<(Vec<Known>, T), Fault> {
-    let mut before = broker.orders()?;
+/// What there is at the broker at one moment.
+#[derive(Clone, Debug)]
+pub struct Moment {
+    pub cash: f64,
+    pub held: ByName<u64>,
+    /// All orders, sorted by their keys. The key is read if the order is ours.
+    pub orders: Vec<(Option<Key>, Known)>,
+}
+
+/// Asks until the orders are the same before and after the other questions. Without this a fill between two questions
+/// would count twice or not at all.
+pub fn moment(broker: &mut dyn Broker, pause: &mut dyn FnMut(), tries: usize) -> Result<Moment, Fault> {
+    let mut before = orders(broker)?;
     for _ in 0..=tries {
-        let answer = ask(broker)?;
-        let after = broker.orders()?;
-        if before.len() == after.len() && after.iter().all(|of| before.contains(of)) {
-            return Ok((after, answer));
+        let (cash, held) = (broker.account()?.cash, broker.held()?);
+        let after = orders(broker)?;
+        if before != after {
+            before = after;
+            pause();
+            continue;
         }
-        before = after;
-        pause();
+        if !cash.is_finite() {
+            return Err(Fault::Input("the broker doesn't know the cash".into()));
+        }
+        return Ok(Moment {
+            cash,
+            held,
+            orders: after,
+        });
     }
     Err(Fault::Rule("the orders don't stay the same long enough".into()))
+}
+
+fn orders(broker: &mut dyn Broker) -> Result<Vec<(Option<Key>, Known)>, Fault> {
+    let mut known = broker.orders()?;
+    known.sort_by(|a, b| a.key.cmp(&b.key));
+    let read = known.into_iter().map(|of| Ok((of.ours()?, of)));
+    let all = read.collect::<Result<Vec<_>, Fault>>()?;
+    match all.windows(2).find(|two| two[0].0.is_some() && two[0].0 == two[1].0) {
+        Some(two) => Err(Fault::Input(format!("the broker has {} twice", two[0].1.key))),
+        None => Ok(all),
+    }
 }
 
 #[cfg(test)]
