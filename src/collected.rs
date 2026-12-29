@@ -195,15 +195,22 @@ struct Security {
     identifiers: BTreeMap<String, String>,
 }
 
-/// The stock that has each ticker now.
-fn securities(store: &Path) -> Result<BTreeMap<String, Security>, Fault> {
+/// What a stock had on a day, and since when. Before the first day that we know of it had the first one.
+fn at<'a, T>(of: &'a BTreeMap<String, T>, day: &str) -> Option<(&'a str, &'a T)> {
+    let known = of.range(..=day.to_owned()).next_back();
+    let known = known.map(|(since, what)| (since.as_str(), what));
+    known.or_else(|| of.values().next().map(|what| ("", what)))
+}
+
+/// The stock that had each ticker on a day.
+fn securities(store: &Path, day: &str) -> Result<BTreeMap<String, Security>, Fault> {
     let all: Vec<Security> = json(store, "securities.json", "securities")?;
     let mut by_ticker: BTreeMap<String, (String, Security)> = BTreeMap::new();
     for of in all {
-        let Some((since, ticker)) = of.tickers.last_key_value() else {
+        let Some((since, ticker)) = at(&of.tickers, day) else {
             continue;
         };
-        let (since, ticker) = (since.clone(), ticker.clone());
+        let (since, ticker) = (since.to_owned(), ticker.clone());
         // It can have been another stock's before.
         if by_ticker.get(&ticker).is_none_or(|(had, _)| since > *had) {
             by_ticker.insert(ticker, (since, of));
@@ -257,11 +264,11 @@ fn facts(store: &Path, number: u64) -> Result<Vec<Fact>, Fault> {
 pub fn companies(store: &Path, published: &Published) -> Result<BTreeMap<String, BTreeMap<&'static str, f64>>, Fault> {
     let store = store.canonicalize().map_err(io_fault("collected store resolution"))?;
     let on = date(&published.day)?;
-    let (securities, splits) = (securities(&store)?, splits(published)?);
+    let (securities, splits) = (securities(&store, &published.day)?, splits(published)?);
     let mut all = BTreeMap::new();
     for bar in bars(published)?.into_iter().filter(|bar| bar.day == published.day) {
-        let companies = securities.get(&bar.ticker).map(|of| &of.companies);
-        let Some((_, number)) = companies.and_then(BTreeMap::last_key_value) else {
+        let company = securities.get(&bar.ticker);
+        let Some((_, number)) = company.and_then(|of| at(&of.companies, &published.day)) else {
             continue;
         };
         if !store.join(format!("filings/{number:010}.parquet")).exists() {
@@ -306,7 +313,7 @@ pub fn funds(store: &Path, published: &Published) -> Result<BTreeMap<String, fea
     }
 
     let mut stocks = BTreeMap::new();
-    for (ticker, of) in securities(&store)? {
+    for (ticker, of) in securities(&store, &published.day)? {
         let cusips = of.identifiers.into_keys();
         stocks.extend(cusips.filter_map(|id| Some((id.strip_prefix("CUSIP ")?.to_owned(), ticker.clone()))));
     }
@@ -713,6 +720,14 @@ mod tests {
         assert_eq!(figures["roe_ratio"], 0.5);
         // 3 for each of 200 shares, for a company that earns 40.
         assert_eq!(figures["pe_div30_ratio"], 0.5);
+        // Who has a ticker only since after the day, and who had it before under another company.
+        store.securities(json!([
+            {"tickers": {"2025-01-01": NAME, "2026-02-12": "NEW"}, "companies": {"2025-01-01": 7, "2026-02-12": 9}, "identifiers": {}},
+            {"tickers": {"2025-01-01": "OTHER", "2026-02-12": NAME}, "companies": {"2025-01-01": 8}, "identifiers": {}},
+        ]));
+        let then = of(&store).unwrap();
+        assert_eq!(then.keys().collect::<Vec<_>>(), [NAME]);
+        assert_eq!(then[NAME]["roe_ratio"], 0.5);
         // A company that ne-data has nothing of is absent, not empty.
         store.securities(json!([{"tickers": {"2026-01-01": NAME}, "companies": {"2026-01-01": 9}, "identifiers": {}}]));
         assert!(of(&store).unwrap().is_empty());

@@ -573,6 +573,8 @@ pub struct Near {
 
 /// Two values this near rank a stock the same or next to it.
 const NEAR: f64 = 0.02;
+/// The accumulation is the difference of two counts of up to two thousand funds.
+const NEAR_FUNDS: f64 = 10.0;
 /// The engine refuses company figures that cover fewer of the names.
 const ENOUGH: f64 = 0.9;
 
@@ -616,7 +618,11 @@ pub fn compare_companies(
                 .unwrap_or(f64::NAN);
             row.recorded += usize::from(!theirs.is_nan());
             row.only_here += usize::from(theirs.is_nan() && !ours.is_nan());
-            row.near += usize::from((ours - theirs).abs() <= NEAR * theirs.abs().max(NEAR));
+            let near = match name {
+                ACCUMULATION => NEAR_FUNDS,
+                _ => NEAR * theirs.abs().max(NEAR),
+            };
+            row.near += usize::from((ours - theirs).abs() <= near);
         }
         row
     };
