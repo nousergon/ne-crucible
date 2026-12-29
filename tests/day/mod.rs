@@ -162,11 +162,17 @@ pub fn write(folder: &Path) {
         vec![
             Field::new("trading_day", DataType::Utf8, false),
             Field::new("ticker", DataType::Utf8, false),
+            Field::new("high_raw", DataType::Float64, true),
+            Field::new("low_raw", DataType::Float64, true),
             Field::new("close_raw", DataType::Float64, true),
+            Field::new("volume_raw", DataType::Float64, true),
         ],
         vec![
             Arc::new(StringArray::from(panel_days)),
             Arc::new(StringArray::from(panel_tickers)),
+            Arc::new(Float64Array::from(closes.clone())),
+            Arc::new(Float64Array::from(closes.clone())),
+            Arc::new(Float64Array::from(closes.clone())),
             Arc::new(Float64Array::from(closes)),
         ],
     );

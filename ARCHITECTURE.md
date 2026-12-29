@@ -9,6 +9,7 @@ One row per module. A new module adds its row.
 | `src/portfolio.rs` | The rules that turn alphas and the book held into the next book |
 | `src/rankings.rs` | The universe cut: which names the book may hold, ranked from the features |
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
+| `src/lineup.rs` | From what is known at the end of a day to the names that its book is made of, for recorded and real days alike |
 | `src/model.rs` | The two files shared with the Python model: the features it reads and the scores it writes back |
 | `src/collected.rs` | Selecting a day's publication and reading its listed price history from a local copy of ne-data's store |
 | `src/company.rs` | The company inputs: their names, and what the filings say about each |
