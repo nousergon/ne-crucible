@@ -154,6 +154,13 @@ pub(crate) fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<
             return Err(wrong(name));
         }
     }
+    // A cast would turn a text that is no number into a gap. Days and yes or no are read as numbers too.
+    for name in numbers {
+        let kind = reader.schema().field_with_name(name)?.data_type().clone();
+        if !(kind.is_numeric() || kind.is_temporal() || kind == DataType::Boolean) {
+            return Err(wrong(name));
+        }
+    }
     let columns = ProjectionMask::columns(reader.parquet_schema(), wanted);
     let mut rows = Vec::new();
     for batch in reader.with_projection(columns).build()? {
@@ -635,4 +642,39 @@ pub fn compare_hard_risk(folder: &Path) -> Result<Vec<String>, Fault> {
         .filter(|(same, _)| !same)
         .map(|(_, name)| name.to_string())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::{
+        array::{ArrayRef, DictionaryArray, Float64Array, RecordBatch, StringArray},
+        datatypes::Int32Type,
+    };
+    use parquet::arrow::ArrowWriter;
+
+    use super::*;
+
+    #[test]
+    fn a_text_where_a_number_belongs_passes_for_a_gap() {
+        let file = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let texts = ["1.5", "none"];
+        let columns: [(ArrayRef, bool); 3] = [
+            (Arc::new(Float64Array::from(vec![Some(1.5), None])), true),
+            (Arc::new(StringArray::from_iter_values(texts)), false),
+            (
+                Arc::new(texts.into_iter().collect::<DictionaryArray<Int32Type>>()),
+                false,
+            ),
+        ];
+        for (column, right) in columns {
+            let table = RecordBatch::try_from_iter([("price", column)]).unwrap();
+            let mut writer = ArrowWriter::try_new(File::create(&file).unwrap(), table.schema(), None).unwrap();
+            writer.write(&table).unwrap();
+            writer.close().unwrap();
+            assert_eq!(rows(&file, &[], &["price"]).is_ok(), right);
+        }
+        fs::remove_file(file).unwrap();
+    }
 }
