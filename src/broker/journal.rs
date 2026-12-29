@@ -1,0 +1,263 @@
+//! A write-ahead log of the orders of one day: each is on the disk before it goes. So after a restart nobody has to
+//! guess: an order that is written down and that the broker doesn't know may have gone, and a person must look.
+
+use std::{
+    fs::{self, File},
+    io::{self, ErrorKind, Write as _},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+
+use super::{Key, Known, Ticket};
+use crate::{Fault, calendar::Date};
+
+/// How the files end that are not orders yet.
+const DRAFT: &str = "draft";
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Written {
+    #[serde(flatten)]
+    pub ticket: Ticket,
+    pub run: String,
+    /// Seconds since 1970, in UTC.
+    pub at: u64,
+}
+
+/// One file for each order, because a file can be made only once: the disk itself refuses the same order twice.
+#[derive(Clone, Debug)]
+pub struct Journal {
+    folder: PathBuf,
+    day: String,
+}
+
+impl Journal {
+    /// `folder` must be there. The day gets a folder of its own in it.
+    pub fn open(folder: &Path, day: &str) -> Result<Self, Fault> {
+        Date::parse(day).map_err(|_| Fault::Input("the day of the journal is no date".into()))?;
+        let of_day = folder.join(day);
+        if let Err(fault) = fs::create_dir(&of_day)
+            && fault.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(unusable(&fault));
+        }
+        // Not a file, and not a link to somewhere else.
+        if !fs::symlink_metadata(&of_day).map_err(|e| unusable(&e))?.is_dir() {
+            return Err(Fault::Input("the day of the journal is no folder".into()));
+        }
+        // A new folder is lost with the power until the one around it is on the disk.
+        sync(folder)?;
+        Ok(Self {
+            folder: of_day,
+            day: day.to_owned(),
+        })
+    }
+
+    /// Returns once the order is on the disk. One that is written down already is a fault, and stays as it was.
+    pub fn write(&self, ticket: &Ticket, run: &str) -> Result<(), Fault> {
+        self.check(ticket)?;
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        let written = Written {
+            ticket: ticket.clone(),
+            run: run.to_owned(),
+            at: since
+                .map_err(|_| Fault::Rule("the clock is before 1970".into()))?
+                .as_secs(),
+        };
+        let text = serde_json::to_vec(&written).map_err(|_| Fault::Input("an order can't be written down".into()))?;
+        // Whole under a name of its own first. So a run that dies here leaves no half order, only a file that `read`
+        // passes over: its order never went. A link, unlike a rename, never replaces a file.
+        let draft = self.folder.join(format!("{}.{DRAFT}", uuid::Uuid::new_v4()));
+        let mut file = File::create_new(&draft).map_err(|e| unusable(&e))?;
+        file.write_all(&text).map_err(|e| unusable(&e))?;
+        file.sync_all().map_err(|e| unusable(&e))?;
+        let linked = fs::hard_link(&draft, self.path(&ticket.key));
+        fs::remove_file(&draft).map_err(|e| unusable(&e))?;
+        linked.map_err(|e| unusable(&e))?;
+        sync(&self.folder)
+    }
+
+    /// All orders of the day. A file that isn't one is a fault that names it, never a shorter list.
+    pub fn read(&self) -> Result<Vec<Written>, Fault> {
+        let mut all = Vec::new();
+        for entry in fs::read_dir(&self.folder).map_err(|e| unusable(&e))? {
+            let path = entry.map_err(|e| unusable(&e))?.path();
+            if path.extension().is_some_and(|end| end == DRAFT) {
+                continue;
+            }
+            let written = fs::read(&path).ok().and_then(|text| serde_json::from_slice(&text).ok());
+            let right = |of: &Written| self.check(&of.ticket).is_ok() && self.path(&of.ticket.key) == path;
+            let bad = || Fault::Input(format!("{} is no whole order", path.display()));
+            all.push(written.filter(right).ok_or_else(bad)?);
+        }
+        Ok(all)
+    }
+
+    /// The written orders that the broker doesn't have. An order of ours that it has and that isn't written down with
+    /// the same shares is a fault.
+    pub fn unknown(&self, known: &[Known]) -> Result<Vec<Written>, Fault> {
+        let mut unknown = self.read()?;
+        for of in known {
+            let Some(key) = of.ours()?.filter(|key| key.day == self.day) else {
+                continue;
+            };
+            let same = |written: &Written| written.ticket.key == key && written.ticket.shares == of.order.shares;
+            let i = unknown.iter().position(same);
+            // Also if the broker has it twice.
+            let i = i.ok_or_else(|| Fault::Rule(format!("{} isn't written down like that", key.text())))?;
+            unknown.remove(i);
+        }
+        Ok(unknown)
+    }
+
+    fn check(&self, ticket: &Ticket) -> Result<(), Fault> {
+        if ticket.key.day != self.day {
+            return Err(Fault::Input("the order is of another day".into()));
+        }
+        ticket.check()
+    }
+
+    /// In hex, because a key has slashes, and so may a ticker.
+    fn path(&self, key: &Key) -> PathBuf {
+        let name: String = key.text().bytes().map(|byte| format!("{byte:02x}")).collect();
+        self.folder.join(name + ".json")
+    }
+}
+
+fn sync(folder: &Path) -> Result<(), Fault> {
+    let synced = File::open(folder).and_then(|folder| folder.sync_all());
+    synced.map_err(|e| unusable(&e))
+}
+
+fn unusable(fault: &io::Error) -> Fault {
+    Fault::Input(format!("the journal can't be used: {:?}", fault.kind()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        broker::{Broker, Kind, pretend::Pretend},
+        orders::ByName,
+    };
+
+    const DAY: &str = "2026-03-06";
+
+    fn journal() -> Result<Journal, Fault> {
+        let folder = std::env::temp_dir().join(format!("ne-crucible-journal-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&folder)?;
+        Journal::open(&folder, DAY)
+    }
+
+    fn ticket(name: &str, shares: u64) -> Ticket {
+        Ticket {
+            key: Key {
+                day: DAY.into(),
+                name: name.into(),
+                kind: Kind::Buy,
+            },
+            shares,
+            stop: None,
+            sized: 1.0,
+        }
+    }
+
+    #[test]
+    fn the_same_order_twice_is_refused_and_the_first_stays() -> Result<(), Fault> {
+        let journal = journal()?;
+        journal.write(&ticket("AAA", 5), "first")?;
+        assert!(journal.write(&ticket("AAA", 9), "second").is_err());
+        let all = journal.read()?;
+        assert_eq!(fs::read_dir(&journal.folder)?.count(), 1, "a draft was left behind");
+        assert_eq!((all.len(), all[0].ticket.shares, all[0].run.as_str()), (1, 5, "first"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_order_that_the_broker_never_got_is_named_and_one_nobody_wrote_down_is_a_fault() -> Result<(), Fault> {
+        let journal = journal()?;
+        let mut broker = Pretend::new("PAPER", 1000.0, ByName::new());
+        for name in ["AAA", "BBB", "CCC"] {
+            broker.price(name, 1.0)?;
+        }
+        for name in ["AAA", "BBB"] {
+            journal.write(&ticket(name, 5), "run")?;
+        }
+        broker.place(&ticket("AAA", 5))?;
+        let unknown = journal.unknown(&broker.orders()?)?;
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[0].ticket, ticket("BBB", 5));
+        let twice = [broker.orders()?, broker.orders()?].concat();
+        assert!(journal.unknown(&twice).is_err());
+        // Other shares than it was written down with.
+        broker.place(&ticket("BBB", 6))?;
+        assert!(journal.unknown(&broker.orders()?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_ticker_with_a_slash_does_not_leave_the_folder() -> Result<(), Fault> {
+        let journal = journal()?;
+        for name in ["../../AAA", "B/A", "B.A", "B A"] {
+            journal.write(&ticket(name, 5), "run")?;
+        }
+        assert_eq!(fs::read_dir(&journal.folder)?.count(), 4);
+        assert_eq!(journal.read()?.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_that_died_while_writing_does_not_block_the_next_one() -> Result<(), Fault> {
+        let journal = journal()?;
+        fs::write(journal.folder.join(format!("a.{DRAFT}")), "{\"key\":")?;
+        assert!(journal.read()?.is_empty());
+        journal.write(&ticket("AAA", 5), "run")?;
+        assert_eq!(journal.read()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_file_is_named_and_not_left_out() -> Result<(), Fault> {
+        let journal = journal()?;
+        let of = ticket("AAA", 5);
+        journal.write(&of, "run")?;
+        let path = journal.path(&of.key);
+        let text = fs::read_to_string(&path)?;
+        let half = text[..text.len() / 2].to_owned();
+        for bad in [half, text.replace("/buy", "/sell"), text.replace(":5,", ":0,")] {
+            assert_ne!(bad, text);
+            fs::write(&path, bad)?;
+            let fault = journal.read().err().map(|fault| fault.to_string()).unwrap_or_default();
+            assert!(fault.contains(&path.display().to_string()), "{fault}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_same_day_written_in_another_way_or_a_link_does_not_get_a_second_journal() -> Result<(), Fault> {
+        let folder = std::env::temp_dir().join(format!("ne-crucible-journal-{}", uuid::Uuid::new_v4()));
+        assert!(Journal::open(&folder, DAY).is_err(), "nobody made the folder");
+        fs::create_dir(&folder)?;
+        for day in ["2026-+3-06", "+026-03-06", "2026-03-+6", "2026-3-6", "../2026-03-06"] {
+            assert!(Journal::open(&folder, day).is_err(), "{day}");
+        }
+        fs::write(folder.join("2026-03-09"), "")?;
+        std::os::unix::fs::symlink(&folder, folder.join("2026-03-10"))?;
+        for day in ["2026-03-09", "2026-03-10"] {
+            assert!(Journal::open(&folder, day).is_err(), "{day}");
+        }
+        assert!(Journal::open(&folder, DAY).is_ok() && Journal::open(&folder, DAY).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn an_order_of_another_day_is_not_written() -> Result<(), Fault> {
+        let journal = journal()?;
+        let mut other = ticket("AAA", 5);
+        other.key.day = "2026-03-05".into();
+        assert!(journal.write(&other, "run").is_err());
+        assert!(journal.read()?.is_empty());
+        Ok(())
+    }
+}

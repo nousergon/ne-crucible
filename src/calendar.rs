@@ -97,7 +97,9 @@ impl Date {
         let bad = || Fault::Input(format!("{text} is not a date"));
         let parts: Vec<&str> = text.split('-').collect();
         let [y, m, d] = parts.as_slice() else { return Err(bad()) };
-        if (y.len(), m.len(), d.len()) != (4, 2, 2) {
+        // `parse` below would also take a sign.
+        let digits = parts.iter().all(|part| part.bytes().all(|byte| byte.is_ascii_digit()));
+        if !digits || (y.len(), m.len(), d.len()) != (4, 2, 2) {
             return Err(bad());
         }
         let number = |part: &str| part.parse::<i64>().map_err(|_| bad());
@@ -162,7 +164,15 @@ mod tests {
         for text in ["2026-12-28", "2028-02-29", "2032-12-31", "2025-01-01"] {
             assert_eq!(Date::parse(text).unwrap().to_string(), text);
         }
-        for text in ["2026-02-30", "2026-13-01", "26-01-01", "2026-1-01"] {
+        for text in [
+            "2026-02-30",
+            "2026-13-01",
+            "26-01-01",
+            "2026-1-01",
+            "+026-01-01",
+            "2026-+1-01",
+            "2026-01-+1",
+        ] {
             assert!(Date::parse(text).is_err(), "{text}");
         }
     }

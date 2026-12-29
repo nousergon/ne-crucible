@@ -1,11 +1,14 @@
 //! What a trading day needs of a broker, and nothing else. Whoever trades through it never sees which broker it is.
 
 pub mod ib;
+pub mod journal;
 pub mod pretend;
 pub mod protect;
 pub mod summary;
 
 use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Fault,
@@ -30,9 +33,23 @@ pub enum Kind {
     Stop(u32),
 }
 
+impl Kind {
+    pub fn side(self) -> Side {
+        match self {
+            Kind::Buy => Side::Buy,
+            Kind::Sell | Kind::Stop(_) => Side::Sell,
+        }
+    }
+
+    pub fn is_stop(self) -> bool {
+        matches!(self, Kind::Stop(_))
+    }
+}
+
 /// The name of an order of ours, which the broker keeps with it. The same order always has the same one, so after a
 /// restart it says which orders went already.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Key {
     /// Such as 2026-03-06.
     pub day: String,
@@ -83,20 +100,38 @@ impl Key {
     }
 }
 
+impl TryFrom<String> for Key {
+    type Error = Fault;
+
+    fn try_from(text: String) -> Result<Self, Fault> {
+        Self::read(&text).ok_or_else(|| Fault::Input("this is no key of ours".into()))
+    }
+}
+
+impl From<Key> for String {
+    fn from(key: Key) -> Self {
+        key.text()
+    }
+}
+
 /// An order on its way to the broker. Without `stop` it goes at whatever the market pays.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Ticket {
     pub key: Key,
     pub shares: u64,
     pub stop: Option<f64>,
+    /// The price that its shares were counted with.
+    pub sized: f64,
 }
 
 impl Ticket {
-    pub fn side(&self) -> Side {
-        match self.key.kind {
-            Kind::Buy => Side::Buy,
-            Kind::Sell | Kind::Stop(_) => Side::Sell,
+    pub fn check(&self) -> Result<(), Fault> {
+        let usable = |price: f64| price.is_finite() && price > 0.0;
+        let stop = self.stop.is_some() == self.key.kind.is_stop() && self.stop.is_none_or(usable);
+        if self.shares == 0 || !stop || !usable(self.sized) {
+            return Err(Fault::Input(format!("{} is no whole order", self.key.text())));
         }
+        Ok(())
     }
 }
 
@@ -123,12 +158,8 @@ impl Known {
         let Some(key) = Key::read(&self.key) else {
             return Ok(None);
         };
-        let side = match key.kind {
-            Kind::Buy => Side::Buy,
-            Kind::Sell | Kind::Stop(_) => Side::Sell,
-        };
-        let stop = matches!(key.kind, Kind::Stop(_));
-        if key.name != self.order.name || side != self.order.side || stop != self.stop.is_some() {
+        let kind = key.kind;
+        if key.name != self.order.name || kind.side() != self.order.side || kind.is_stop() != self.stop.is_some() {
             return Err(Fault::Input(format!("{} doesn't match its order", self.key)));
         }
         Ok(Some(key))

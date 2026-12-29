@@ -72,6 +72,7 @@ pub fn protect(
                 key,
                 shares: of.shares,
                 stop: Some(of.price),
+                sized: of.price,
             })?;
             placed.insert(of.name);
         }
@@ -92,7 +93,7 @@ fn look(broker: &mut dyn Broker, pause: &mut dyn FnMut(), tries: usize) -> Resul
 fn open_stops<'a>(answer: &'a Answer, name: &'a str) -> impl Iterator<Item = &'a Key> {
     let open = answer.iter().filter(|(_, of)| of.open);
     let ours = open.filter_map(|(key, _)| key.as_ref());
-    ours.filter(move |key| key.name == name && matches!(key.kind, Kind::Stop(_)))
+    ours.filter(move |key| key.name == name && key.kind.is_stop())
 }
 
 /// The last stop of this day and its number. The answer also has those that ended, so no key goes twice.
@@ -125,7 +126,7 @@ fn holdings(day: &str, below: f64, held: ByName<u64>, prices: &ByName<f64>, answ
         }
         let shares = of.order.shares - of.filled;
         match key {
-            Some(key) if matches!(key.kind, Kind::Stop(_)) => all.stops.push(Stop {
+            Some(key) if key.kind.is_stop() => all.stops.push(Stop {
                 id: of.key.clone(),
                 name: key.name.clone(),
                 day: key.day.clone(),
@@ -231,7 +232,8 @@ mod tests {
                 kind,
             },
             shares,
-            stop: matches!(kind, Kind::Stop(_)).then_some(80.0),
+            stop: kind.is_stop().then_some(80.0),
+            sized: 100.0,
         })
     }
 
