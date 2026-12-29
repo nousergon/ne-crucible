@@ -11,7 +11,7 @@ One row per module. A new module adds its row.
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
 | `src/lineup.rs` | From what is known at the end of a day to the names that its book is made of, for recorded and real days alike |
 | `src/model.rs` | The two files shared with the Python model: the features it reads and the scores it writes back |
-| `src/collected.rs` | Selecting a day's publication and reading its listed price history from a local copy of ne-data's store |
+| `src/collected.rs` | Reading a day from a local copy of ne-data's store: its publication, listed price history and company figures |
 | `src/company.rs` | The company inputs: their names, and what the filings say about each |
 | `src/features.rs` | The day's feature table, built from prices and company records exactly as Crucible builds it |
 | `src/funds.rs` | Counting, from the 13F reports, the funds that raised and cut their holding of each CUSIP |
