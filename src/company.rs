@@ -85,6 +85,11 @@ const INVESTED: &[&str] = &[
     "PaymentsToAcquirePropertyPlantAndEquipment",
     "PaymentsToAcquireProductiveAssets",
 ];
+const DIVIDENDS: &[&str] = &[
+    "PaymentsOfDividendsCommonStock",
+    "PaymentsOfDividends",
+    "PaymentsOfOrdinaryDividends",
+];
 const PER_SHARE: &[&str] = &[
     "EarningsPerShareDiluted",
     "EarningsPerShareBasicAndDiluted",
@@ -102,13 +107,14 @@ const AVERAGE_SHARES: &[&str] = &["WeightedAverageNumberOfDilutedSharesOutstandi
 /// Every balance sheet has it.
 const ASSETS: &[&str] = &["Assets"];
 
-const READ: [&[&str]; 13] = [
+const READ: [&[&str]; 14] = [
     INCOME,
     REVENUE,
     GROSS_PROFIT,
     COST,
     FROM_OPERATIONS,
     INVESTED,
+    DIVIDENDS,
     PER_SHARE,
     EQUITY,
     CURRENT_ASSETS,
@@ -194,22 +200,27 @@ impl Known<'_> {
     /// has so far in place of the same months of last year. A report has these three sums, however long a company's
     /// quarters are.
     fn year(&self, names: &[&str]) -> Option<f64> {
-        by_name(names, |names| self.year_of(&self.spans(names, "USD")))
+        self.months(names).map(|(sum, _)| sum)
     }
 
-    fn year_of(&self, spans: &Spans) -> Option<f64> {
+    /// The same with the first day of these twelve months.
+    fn months(&self, names: &[&str]) -> Option<(f64, Date)> {
+        by_name(names, |names| self.months_of(&self.spans(names, "USD")))
+    }
+
+    fn months_of(&self, spans: &Spans) -> Option<(f64, Date)> {
         let until = self.day?;
         let mut new = spans.iter().filter(|((_, to), _)| *to == until);
         let sum = |((start, _), (new, _)): (&(Date, Date), &Said)| {
             if is_year(*start, until) {
-                return Some(*new);
+                return Some((*new, *start));
             }
             let whole = |((from, to), _): &(&(Date, Date), &Said)| is_year(*from, *to) && to.next() == *start;
             let ((first, _), (year, _)) = spans.iter().find(whole)?;
             // The three together are the days after these months of last year. No day is missing or counts twice.
             let same = |((from, to), _): &(&(Date, Date), &Said)| from == first && is_year(to.next(), until);
-            let (_, (same, _)) = spans.iter().find(same)?;
-            Some(year - same + new)
+            let ((_, to), (same, _)) = spans.iter().find(same)?;
+            Some((year - same + new, to.next()))
         };
         new.find_map(sum)
     }
@@ -219,6 +230,17 @@ impl Known<'_> {
         let spans = self.spans(names, unit).into_iter();
         let whole = spans.filter(|((from, to), _)| is_year(*from, *to));
         whole.map(|((_, end), said)| (end, said)).collect()
+    }
+
+    /// A company that paid none doesn't say so. So its dividends are 0 if it has the cash flow statements of the twelve months
+    /// and names none that end in them.
+    fn dividends(&self) -> Option<f64> {
+        let none = || {
+            let (_, first) = self.months(FROM_OPERATIONS)?;
+            let mut named = self.spans(DIVIDENDS, "USD").into_keys();
+            (!named.any(|(_, end)| end >= first)).then_some(0.0)
+        };
+        self.year(DIVIDENDS).or_else(none)
     }
 
     /// By how much the newest whole year is above the one so many years before, for each year between.
@@ -304,7 +326,7 @@ fn over(value: f64, of: f64) -> Option<f64> {
 type Figure = fn(&Known<'_>) -> Option<f64>;
 
 /// How each input that comes from filings is computed.
-const FIGURES: [(&str, Figure); 9] = [
+const FIGURES: [(&str, Figure); 10] = [
     (RETURN_ON_EQUITY, |of| {
         Some(over(of.year(INCOME)?, of.balance(EQUITY)?)?.clamp(-1.0, 1.0))
     }),
@@ -326,6 +348,9 @@ const FIGURES: [(&str, Figure); 9] = [
     (REVENUE_GROWTH, |of| of.growth(REVENUE, "USD", 3, &[])),
     (EARNINGS_GROWTH, |of| of.growth(PER_SHARE, "USD/shares", 3, of.splits)),
     (INVESTMENT_GROWTH, |of| of.growth(INVESTED, "USD", 5, &[])),
+    (PAYOUT, |of| {
+        Some(over(of.dividends()?, of.year(INCOME)?)?.clamp(0.0, 2.0))
+    }),
 ];
 
 /// The company inputs of a stock on a day that `FIGURES` has. What can't be computed is NaN. A fact counts from the day of its filing on, unless
@@ -415,6 +440,7 @@ mod tests {
             ("CostOfRevenue", 60.0),
             (FROM_OPERATIONS[0], 30.0),
             (CAPEX, 10.0),
+            (DIVIDENDS[0], 4.0),
         ]
         .into_iter()
         .flat_map(|(concept, value)| months(concept, value))
@@ -459,6 +485,7 @@ mod tests {
             (REVENUE_GROWTH, 2.0_f64.powf(1.0 / 3.0) - 1.0),
             (EARNINGS_GROWTH, 2.0_f64.powf(1.0 / 3.0) - 1.0),
             (INVESTMENT_GROWTH, 2.0_f64.powf(1.0 / 5.0) - 1.0),
+            (PAYOUT, 0.2),
         ];
         let figures = figures(&whole(), date(ON), 10.0, &[]);
         assert_eq!(figures.len(), expected.len());
@@ -654,6 +681,37 @@ mod tests {
         // Between the count and its filing nobody knows.
         assert!(book("2026-10-01", 1.25).is_nan() && book("2026-10-30", 1.25).is_nan());
         assert!(book("2026-12-01", 0.0).is_nan() && book("2026-12-01", f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn dividends_that_nobody_knows_look_like_none() {
+        // The last whole year, the months of it that this year has too, and those.
+        let ends = ["2025-12-31", "2025-09-30", "2026-09-30"].map(date);
+        for named in 0..8 {
+            let mut facts = whole();
+            facts.retain(|fact| {
+                let i = ends.iter().position(|end| *end == fact.end);
+                plain(&fact.concept) != DIVIDENDS[0] || i.is_some_and(|i| named >> i & 1 == 1)
+            });
+            // The months of last year are before the twelve that count, so alone they say nothing about those.
+            let expected = match named {
+                0b000 | 0b010 => Some(0.0),
+                0b111 => Some(0.2),
+                _ => None,
+            };
+            let payout = figure(&facts, PAYOUT);
+            assert_eq!((!payout.is_nan()).then_some(payout), expected, "{named:03b}");
+            if expected != Some(0.0) {
+                continue;
+            }
+            // One paid on the first of the twelve months.
+            let mut some = facts.clone();
+            some.push(over(DIVIDENDS[1], "2025-07-01", "2025-10-01", 1.0));
+            assert!(figure(&some, PAYOUT).is_nan());
+            // Without the cash flow statements nobody knows.
+            facts.retain(|fact| plain(&fact.concept) != FROM_OPERATIONS[0]);
+            assert!(figure(&facts, PAYOUT).is_nan());
+        }
     }
 
     #[test]
