@@ -37,7 +37,7 @@ pub fn limits(yaml: &str) -> Result<Limits, Fault> {
     let limits = serde_yaml_ng::from_str::<File>(yaml)?.portfolio;
     if limits.hard_risk_reentry_lockout_sessions == Some(0) {
         return Err(Fault::Input(
-            "a lockout of 0 sessions is not a lockout; leave it empty to turn it off".into(),
+            "hard_risk_reentry_lockout_sessions counts no session; leave it empty to turn the lockout off".into(),
         ));
     }
     Ok(limits)
@@ -92,9 +92,7 @@ fn rung(nav: f64, peak: Option<f64>, limits: &Limits) -> Result<Option<Rung>, Fa
         return Ok(None);
     };
     if !(nav.is_finite() && nav > 0.0) {
-        return Err(Fault::Input(format!(
-            "the account's value {nav} is not a positive number"
-        )));
+        return Err(Fault::Input("the account's value is not a positive number".into()));
     }
     let peak = peak.map_or(nav, |peak| peak.max(nav));
     let drawdown = nav / peak - 1.0;
