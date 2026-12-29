@@ -79,7 +79,10 @@ struct Known<'a> {
     session: &'a Session,
     /// Until the session before.
     bars: &'a [Bar],
+    splits_known: bool,
     volumes: &'a ByName<f64>,
+    /// So many shares one became on the day.
+    became: &'a ByName<f64>,
     /// Of the day itself.
     prices: &'a [Bar],
 }
@@ -121,15 +124,19 @@ pub fn dry_run(store: &Path, day: &str, scores: &Path, folder: &Path, floor: f64
     let volumes = volumes.ok_or_else(|| Fault::Input("the features have no volume".into()))?;
     let volumes = features.tickers.iter().cloned().zip(volumes.iter().copied()).collect();
     // Also of what is in no index, such as the benchmark and a holding that has left.
-    let bars = collected::bars(&collected::newest(store, &known)?)?;
-    let mut prices = collected::bars(&collected::newest(store, day)?)?;
+    let mut bars = collected::bars(&collected::newest(store, &known)?)?;
+    let splits_known = collected::in_shares_of(store, on, &mut bars)?;
+    let published = collected::newest(store, day)?;
+    let mut prices = collected::bars(&published)?;
     prices.retain(|bar| bar.day == day);
 
     let known = Known {
         day: on,
         session: &session,
         bars: &bars,
+        splits_known,
         volumes: &volumes,
+        became: &collected::became(&published, on)?,
         prices: &prices,
     };
     let run = Uuid::new_v4().to_string();
@@ -178,13 +185,20 @@ fn trade(
 ) -> Result<Done, Fault> {
     let ways = ways(of)?;
     let first = |name: &String| ways.get(name).map(|way| way.first);
+    let mut cash = last.map_or(limits.cash, |last| last.cash);
     let mut positions = ByName::new();
     for (name, held) in last.into_iter().flat_map(|last| &last.held) {
         let price = first(name).ok_or_else(|| Fault::Input("a holding never had a price".into()))?;
-        let Held { shares, cost } = *held;
-        positions.insert(name.clone(), Position { shares, cost, price });
+        let became = of.became.get(name).copied().unwrap_or(1.0);
+        let all = held.shares as f64 * became;
+        // A part of a share is paid out.
+        let shares = (all + 1e-6).floor();
+        cash += (all - shares).max(0.0) * price;
+        if shares > 0.0 {
+            let (shares, cost) = (shares as u64, held.cost / became);
+            positions.insert(name.clone(), Position { shares, cost, price });
+        }
     }
-    let cash = last.map_or(limits.cash, |last| last.cash);
     let worth = positions.values().map(|of| of.shares as f64 * of.price).sum::<f64>();
     let account = Account {
         id: ACCOUNT.into(),
@@ -198,6 +212,7 @@ fn trade(
         notes: last.map(|last| &last.notes),
         session: of.session,
         bars: of.bars,
+        splits_known: of.splits_known,
         volumes: of.volumes,
     };
     let morning = Morning::new(&before, rules)?;
@@ -247,13 +262,18 @@ fn trade(
     // Each session has at least one order, however small.
     if planned == 0
         || morning.fallback
-        || !(unknown.is_empty() && unsent.is_empty() && end.unknown.is_empty() && end.without_stop.is_empty())
+        || !(of.splits_known
+            && unknown.is_empty()
+            && unsent.is_empty()
+            && end.unknown.is_empty()
+            && end.without_stop.is_empty())
     {
         warn!(
             day,
             run = run_id,
             planned,
             fallback = morning.fallback,
+            splits_known = of.splits_known,
             unknown = unknown.join(" "),
             unsent = unsent.join(" "),
             lost = end.unknown.join(" "),
@@ -358,6 +378,17 @@ mod tests {
 
     /// Trades a day on which each of these names had these prices, and every other one the last it had.
     fn traded(day: &str, last: Option<&Done>, bars: &[Bar], prices: &[(&str, [f64; 3])]) -> Result<Done, Fault> {
+        traded_after(&[], day, last, bars, prices)
+    }
+
+    /// So many shares one became over night.
+    fn traded_after(
+        became: &[(&str, f64)],
+        day: &str,
+        last: Option<&Done>,
+        bars: &[Bar],
+        prices: &[(&str, [f64; 3])],
+    ) -> Result<Done, Fault> {
         let yaml = SETTINGS.replace("BAND", "0.02");
         let limits = limits();
         let rules = Rules {
@@ -381,6 +412,11 @@ mod tests {
                 stance_cap: vec![1.0; 3],
             },
             bars,
+            splits_known: true,
+            became: &became
+                .iter()
+                .map(|(name, shares)| ((*name).to_owned(), *shares))
+                .collect(),
             volumes: &names.into_iter().map(|name| (name, 1.0)).collect(),
             prices: &prices.iter().map(|(name, of)| bar(day, name, *of)).collect::<Vec<_>>(),
         };
@@ -426,6 +462,29 @@ mod tests {
         assert_eq!(second.held["BBB"], first.held["BBB"]);
         assert!(second.cash > first.cash + 50.0 * 8.0 && second.cash < first.cash + 50.0 * 9.1);
         assert_eq!(second.notes.since["BBB"], Some(Date::parse(FIRST)?));
+        Ok(())
+    }
+
+    #[test]
+    fn a_split_over_night_loses_shares_or_money() -> Result<(), Fault> {
+        let mut bars = bars();
+        let first = traded(FIRST, None, &bars, &[])?;
+        assert_eq!((first.held["AAA"].shares, first.held["BBB"].shares), (50, 40));
+        for name in ["AAA", "BBB", "CCC", "FUND"] {
+            bars.push(bar(FIRST, name, [10.0; 3]));
+        }
+        for bar in bars.iter_mut().filter(|bar| bar.ticker == "AAA" || bar.ticker == "BBB") {
+            let shares = if bar.ticker == "AAA" { 2.0 } else { 1.0 / 16.0 };
+            for price in [&mut bar.high, &mut bar.low, &mut bar.close] {
+                *price /= shares;
+            }
+        }
+        let split = [("AAA", 2.0), ("BBB", 1.0 / 16.0)];
+        let second = traded_after(&split, SECOND, Some(&first), &bars, &[])?;
+        assert_eq!(second.held["AAA"], Held { shares: 100, cost: 5.0 });
+        assert_eq!(second.held["BBB"].shares, 2);
+        // Half a share of 160.
+        assert!((second.cash - first.cash - 80.0).abs() < 1e-6);
         Ok(())
     }
 

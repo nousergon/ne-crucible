@@ -100,6 +100,9 @@ moments:                # when an order goes; the times are seconds since midnig
   {near_price_from: 50400, all_from: 54000, from_high: 0.03, above_support: 0.02, from_low: 0.03, near_price: 0.015}
 ```
 
+What splits over night counts in new shares in the morning, as at a real broker. ne-data's `splits.json` says so before the
+day. If that list is older than five days, no name is sold because it fell. Dividends aren't paid.
+
 Each day that was traded leaves `days/DAY.json`, and the next session begins with the account, the costs and the notes in
 it. So the days are traded one after the other. A run that breaks off leaves no such file, and the day can be run again.
 What a run wrote down before each order stays in `runs/`. A line with `look at this day` in the log names what somebody

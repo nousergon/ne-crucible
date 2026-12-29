@@ -32,8 +32,10 @@ pub struct Before<'a> {
     pub notes: Option<&'a Notes>,
     /// What the model says at the end of the day before.
     pub session: &'a Session,
-    /// Until the session before. The reader of ne-data's prices has refused what can't be a price. A missing one is NaN.
+    /// Until the session before, in shares of the day itself. The reader of ne-data's prices has refused what can't be a price. A missing one is NaN.
     pub bars: &'a [Bar],
+    /// Whether somebody knows what splits on the day. If not, a split looks like a fall, so no name is sold because it fell.
+    pub splits_known: bool,
     /// Dollars traded in a day, over the last 20 days.
     pub volumes: &'a ByName<f64>,
 }
@@ -184,7 +186,8 @@ impl Morning {
                 max_session: rules.max_session,
                 forced,
                 no_buys: open.risk.circuit_breaker,
-                closes,
+                // Without them there is no gap stop.
+                closes: if of.splits_known { closes } else { ByName::new() },
                 live: None,
                 gap: rules.gap,
             },
@@ -303,6 +306,10 @@ pub(crate) mod tests {
     }
 
     fn morning(yaml: &str, money: f64, price: f64, bars: &[Bar]) -> Result<Morning, Fault> {
+        morning_if(true, yaml, money, price, bars)
+    }
+
+    fn morning_if(splits_known: bool, yaml: &str, money: f64, price: f64, bars: &[Bar]) -> Result<Morning, Fault> {
         let position = Position {
             shares: 50,
             cost: 10.0,
@@ -330,6 +337,7 @@ pub(crate) mod tests {
                     stance_cap: vec![1.0; 3],
                 },
                 bars,
+                splits_known,
                 volumes: &volumes,
             },
             &Rules {
@@ -368,6 +376,10 @@ pub(crate) mod tests {
         let fell = orders("null", 8.0, &bars)?;
         assert_eq!(said(&fell)[0], ("AAA", Side::Sell, 50, true));
         assert!(fell[1..].iter().all(|of| !of.at_once));
+        // Unless it may only have split.
+        let day = morning_if(false, &SETTINGS.replace("BAND", "null"), 1000.0, 8.0, &bars)?;
+        let prices = day.unpriced().into_iter().map(|name| (name, 10.0)).collect();
+        assert!(day.orders(&prices)?.iter().all(|of| !of.at_once));
         Ok(())
     }
 
