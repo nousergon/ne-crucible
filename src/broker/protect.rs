@@ -16,32 +16,34 @@ use crate::{
 /// Ends each open stop of ours on `name` and returns what is held then and no other order sells. Has it a stop still, it
 /// is a fault, and nothing may be sold: both could sell the same shares.
 pub fn free(broker: &mut dyn Broker, name: &str, pause: &mut dyn FnMut(), tries: usize) -> Result<u64, Fault> {
-    let mut asked = BTreeSet::new();
-    let mut left = tries;
     loop {
         let (answer, held) = look(broker, pause, tries)?;
-        let open: Vec<&Key> = open_stops(&answer, name).collect();
-        if open.is_empty() {
+        let Some(key) = open_stops(&answer, name).next() else {
             let sold = other_sells(&answer).get(name).copied().unwrap_or(0);
             return Ok(held.get(name).copied().unwrap_or(0).saturating_sub(sold));
-        }
-        if let Some(key) = open.into_iter().find(|key| !asked.contains(&key.text())) {
-            broker.cancel(key)?;
-            asked.insert(key.text());
-        } else if left == 0 {
-            return Err(Fault::Rule("a stop doesn't end".into()));
-        } else {
-            left -= 1;
-            pause();
-        }
+        };
+        end(broker, key, pause, tries)?;
     }
+}
+
+/// Asks a stop to end, and waits until the broker says that it has.
+fn end(broker: &mut dyn Broker, key: &Key, pause: &mut dyn FnMut(), tries: usize) -> Result<(), Fault> {
+    broker.cancel(key)?;
+    for _ in 0..=tries {
+        let (answer, _) = look(broker, pause, tries)?;
+        if !open_stops(&answer, &key.name).any(|open| open == key) {
+            return Ok(());
+        }
+        pause();
+    }
+    Err(Fault::Rule("a stop doesn't end".into()))
 }
 
 /// Gives each holding one stop of `day` for the shares that no other order sells. Returns the names that don't have it:
 /// there is no price for it, or the new one was refused, or it sold and the broker may be slow to say so.
 ///
-/// A holding gets one new stop in a call. If it is gone again, no stop is taken off another holding, so that a broker
-/// which refuses them all leaves one without at most.
+/// Stops that could sell shares twice end first. A harmless old one ends only right before its holding gets the new one,
+/// and not while a new stop of this call is gone again: a broker which refuses them all leaves one more without at most.
 pub fn protect(
     broker: &mut dyn Broker,
     day: &str,
@@ -71,14 +73,13 @@ pub fn protect(
             placed.insert(of.name.clone());
             continue;
         }
-        // Those of shares that are gone, and of one holding that gets a new one next.
-        let mut old = changes.cancel.iter().filter_map(|text| Key::read(text));
-        let Some(key) = old.find(|key| lost.is_empty() || !lost.iter().chain(&place).any(|of| of.name == key.name))
-        else {
+        let replace = changes.replace.first().filter(|_| lost.is_empty());
+        let Some(text) = changes.cancel.first().or(replace) else {
             let lost = lost.into_iter().chain(place).map(|of| of.name);
             return Ok(changes.without.into_iter().chain(lost).collect());
         };
-        free(broker, &key.name, pause, tries)?;
+        let key = Key::read(text).ok_or_else(|| Fault::Input("a stop has no key of ours".into()))?;
+        end(broker, &key, pause, tries)?;
     }
 }
 
@@ -393,12 +394,29 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_of_shares_that_are_gone_stays_because_another_was_refused() -> Result<(), Fault> {
+    fn stops_that_sell_shares_twice_stay_because_a_new_one_was_refused() -> Result<(), Fault> {
         let (mut broker, prices) = two()?;
         broker.inner.refused.insert("AAA".into());
-        broker.inner.held.remove("BBB");
-        assert_eq!(protect(&mut broker, DAY, 0.2, &prices, &mut || {}, 5)?, ["AAA"]);
-        assert!(open(&mut broker)?.is_empty());
+        broker.inner.held.insert("BBB".into(), 4);
+        broker.inner.held.insert("CCC".into(), 10);
+        broker.inner.price("CCC", 100.0)?;
+        for number in [1, 2] {
+            broker.inner.place(&Ticket {
+                key: Key {
+                    day: "2026-03-05".into(),
+                    name: "CCC".into(),
+                    kind: Kind::Stop(number),
+                },
+                shares: 5,
+                stop: Some(80.0),
+                sized: 100.0,
+            })?;
+        }
+        assert_eq!(protect(&mut broker, DAY, 0.2, &prices, &mut || {}, 5)?, ["CCC", "AAA"]);
+        let of = |day: &str, name: &str, shares| (format!("ne-crucible/{day}/{name}/stop/1"), shares);
+        let left = open(&mut broker)?;
+        assert_eq!(left.iter().map(|(_, shares)| shares).sum::<u64>(), 9);
+        assert!(left.contains(&of(DAY, "BBB", 4)));
         Ok(())
     }
 

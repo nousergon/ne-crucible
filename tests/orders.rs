@@ -448,13 +448,14 @@ fn a_plan_without_sense_is_traded() {
 
 #[test]
 fn the_stops_at_the_broker_are_others() {
-    run(include_str!("orders/stops.json"), 13, |case| {
+    run(include_str!("orders/stops.json"), 14, |case| {
         let changes = stops(&read::<Holdings>(case)).unwrap();
         let place = changes
             .place
             .iter()
             .map(|stop| json!([stop.name, stop.shares, stop.price]));
-        json!({"cancel": changes.cancel, "place": place.collect::<Vec<_>>(), "without": changes.without})
+        let (cancel, replace) = (changes.cancel, changes.replace);
+        json!({"cancel": cancel, "replace": replace, "place": place.collect::<Vec<_>>(), "without": changes.without})
     });
 }
 
