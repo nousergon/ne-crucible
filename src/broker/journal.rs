@@ -39,7 +39,7 @@ fn whole<T: DeserializeOwned + Serialize>(text: &[u8]) -> Option<T> {
     (serde_json::to_vec(&read).ok()? == text).then_some(read)
 }
 
-/// What `once` wrote there. The file itself, so a link is no file, and a pipe isn't waited for.
+/// What `once` could have written there. Another number in it isn't noticed. The file itself, so a link is no file, and a pipe isn't waited for.
 pub(crate) fn read<T: DeserializeOwned + Serialize>(path: &Path) -> Option<T> {
     let file = fs::symlink_metadata(path).is_ok_and(|of| of.is_file());
     file.then(|| fs::read(path).ok())
@@ -88,10 +88,7 @@ impl Journal {
     /// `folder` must be there. The day gets a folder of its own in it.
     pub fn open(folder: &Path, day: &str) -> Result<Self, Fault> {
         let date = Date::parse(day)?;
-        let locked = File::open(folder).map_err(|e| unusable(&e))?;
-        locked
-            .try_lock()
-            .map_err(|_| Fault::Rule("the journal can't be locked: another run may have it open".into()))?;
+        let locked = alone(folder)?;
         let of_day = folder.join(day);
         if let Err(fault) = fs::create_dir(&of_day)
             && fault.kind() != ErrorKind::AlreadyExists
@@ -237,6 +234,14 @@ impl Journal {
 fn file_name(key: &Key) -> String {
     let name: String = key.text().bytes().map(|byte| format!("{byte:02x}")).collect();
     name + ".json"
+}
+
+/// Until this is closed no other run gets it for the same folder, also if the program dies.
+pub(crate) fn alone(folder: &Path) -> Result<File, Fault> {
+    let locked = File::open(folder).map_err(|e| unusable(&e))?;
+    let done = locked.try_lock();
+    done.map_err(|_| Fault::Rule("the journal can't be locked: another run may have it open".into()))?;
+    Ok(locked)
 }
 
 fn sync(folder: &Path) -> Result<(), Fault> {
