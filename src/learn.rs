@@ -102,7 +102,7 @@ impl Archive {
     }
 
     /// Reads all that these recipes may need, once and before anything is made of it. So they all see the same, whatever
-    /// others do to the archive meanwhile, and no file that is wrong stays unseen.
+    /// others do to the archive meanwhile, and nothing in it that is wrong stays unseen.
     fn past(&self, recipes: &[&Recipe], day: Date) -> Result<Past, Fault> {
         let mut columns: Vec<String> = vec![MOVED.into()];
         for recipe in recipes {
@@ -111,20 +111,19 @@ impl Archive {
         columns.sort();
         columns.dedup();
         let features = self.folder.join("features");
-        let days = unbroken(files(&features, ".parquet")?, day)?;
+        let days = unbroken(files(&features, ".parquet")?, day.next())?;
         if days.last() != Some(&day) {
             return Err(missing(day));
         }
         let tables = days.iter().map(|day| self.features(*day, &columns));
         let tables = tables.collect::<Result<_, Fault>>()?;
         let mut scores = BTreeMap::new();
-        let before = days.iter().rev().nth(1);
         for recipe in recipes {
             let folder = self.folder.join("scores").join(&recipe.name);
             let mut of = BTreeMap::new();
             // Those of the last recipe aren't learned from.
-            if let (Some(before), true) = (before, recipe.name != recipes[recipes.len() - 1].name) {
-                for day in unbroken(files(&folder, ".json")?, *before)? {
+            if recipe.name != recipes[recipes.len() - 1].name {
+                for day in unbroken(files(&folder, ".json")?, day)? {
                     of.insert(day, self.scores(recipe, day)?);
                 }
             }
@@ -358,13 +357,13 @@ fn files(folder: &Path, kind: &str) -> Result<BTreeSet<Date>, Fault> {
     Ok(days)
 }
 
-/// These days until the last one. No trading day may be missing between them, because the scores would be others once
+/// The days before `end`. From the first of them no trading day may be missing, because the scores would be others once
 /// somebody adds it, and none may be another day.
-fn unbroken(days: BTreeSet<Date>, last: Date) -> Result<Vec<Date>, Fault> {
-    let days: Vec<Date> = days.into_iter().filter(|day| *day <= last).collect();
+fn unbroken(mut days: BTreeSet<Date>, end: Date) -> Result<Vec<Date>, Fault> {
+    days.retain(|day| *day < end);
     let mut all = Vec::new();
-    let mut at = days.first().copied().unwrap_or(last);
-    while !days.is_empty() && at <= last {
+    let mut at = days.first().copied().unwrap_or(end);
+    while at < end {
         if at.is_trading_day()? {
             all.push(at);
         }
@@ -599,6 +598,14 @@ mod tests {
         let endless = second.replace("2.0", "1.0e+308");
         let second = recipe(&[("second", &second), ("first", FORMULA)]);
         let score = || files.archive().score(&second, day(1));
+        // The scores of the day before are of no use without its features, but they must be right too.
+        let before = files.archive().scores_of(&second.others[0], day(0));
+        fs::create_dir_all(before.parent().unwrap()).unwrap();
+        fs::write(&before, "{}").unwrap();
+        fs::rename(files.features_of(0), files.0.join("hidden")).unwrap();
+        assert!(score().unwrap_err().to_string().contains("scores of 2026-03-02"));
+        fs::rename(files.0.join("hidden"), files.features_of(0)).unwrap();
+        fs::remove_dir_all(files.0.join("scores")).unwrap();
         // The one behind it could be scored, but it isn't written if this one gives no number.
         let endless = recipe(&[("endless", &endless), ("first", FORMULA)]);
         assert!(files.archive().score(&endless, day(1)).is_err() && !files.0.join("scores").exists());

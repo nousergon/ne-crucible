@@ -84,8 +84,8 @@ from others also put their past scores there. Score one day first: its file show
 - **Gaps are counted, not filled.** If more rows are missing than the recipe allows, nothing is scored.
 - **No trading day may be missing** between the first file of a kind and the day that is scored, or the scores would change
   once somebody adds it.
-- **The archive is read once**, before anything is made of it. A file that is broken, of another day or from another recipe is
-  a fault and not a gap.
+- **The archive is read once**, in the columns that the recipes use, before anything is made of it. A file that is broken, of
+  another day or from another recipe is a fault and not a gap.
 - **Nothing is kept but the scores.** The same archive always gives the same ones, so a second run on a day checks the
   first. A run that is killed while it writes can leave a `.partial-` file, which nothing reads.
 - **One run at a time** has the archive. A second one ends at once and says so.
