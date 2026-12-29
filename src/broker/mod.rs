@@ -155,7 +155,8 @@ pub struct Known {
 }
 
 impl Known {
-    /// Our key, or `None` for an order of somebody else. An order that can't be as the broker says is a fault.
+    /// Our key, or `None` for an order of somebody else. An order that can't be as the broker says is a fault, and so is
+    /// one of ours that is filled and of which nobody knows what it cost.
     pub fn ours(&self) -> Result<Option<Key>, Fault> {
         if self.filled > self.order.shares {
             return Err(Fault::Input("an order has more filled than ordered".into()));
@@ -167,9 +168,17 @@ impl Known {
         if key.name != self.order.name || kind.side() != self.order.side || kind.is_stop() != self.stop.is_some() {
             return Err(Fault::Input("a key of ours doesn't match its order".into()));
         }
+        if self.filled > 0 && !is_price(self.average) {
+            return Err(Fault::Input(
+                "a filled order of ours has no usable average price".into(),
+            ));
+        }
         Ok(Some(key))
     }
 }
+
+/// Orders that the broker knows, each with its key if it is ours.
+pub type Orders = Vec<(Option<Key>, Known)>;
 
 /// Every answer is about this moment. An answer that isn't whole is a fault, never a shorter list.
 pub trait Broker {
@@ -196,11 +205,15 @@ pub fn settled<T>(
     mut ask: impl FnMut(&mut dyn Broker) -> Result<T, Fault>,
     pause: &mut dyn FnMut(),
     tries: usize,
-) -> Result<(Vec<Known>, T), Fault> {
-    let mut before = broker.orders()?;
+) -> Result<(Orders, T), Fault> {
+    let read = |broker: &mut dyn Broker| -> Result<Orders, Fault> {
+        let orders = broker.orders()?.into_iter();
+        orders.map(|of| Ok((of.ours()?, of))).collect()
+    };
+    let mut before = read(broker)?;
     for _ in 0..=tries {
         let answer = ask(broker)?;
-        let after = broker.orders()?;
+        let after = read(broker)?;
         if before.len() == after.len() && after.iter().all(|of| before.contains(of)) {
             return Ok((after, answer));
         }
