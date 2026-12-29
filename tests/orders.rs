@@ -8,7 +8,7 @@ use ne_crucible::{
     small_order::{LeftOut, Small, small_order},
     stops::{Holdings, stops},
     timing::{Moments, Seen, Time, Timing},
-    trading_day::{Go, TradingDay, Waiting},
+    trading_day::{Gone, TradingDay, Waiting},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -287,162 +287,163 @@ type Row = (String, Side, u64, f64);
 fn a_day_of_orders_takes_another_course() {
     run(include_str!("orders/session.json"), 11, |case| {
         let orders = read::<Vec<Row>>(&case["orders"]).into_iter();
-        let orders = orders.map(|(name, side, shares, sized)| Waiting {
-            order: Order { name, side, shares },
-            sized,
-            support: None,
-        });
+        let orders = orders.map(|(name, side, shares, sized)| waiting(&name, side, shares, sized));
         let number = |key: &str| case[key].as_f64().unwrap();
-        let (cash, max_order, max_session) = (number("cash"), number("max_order"), number("max_session"));
-        let mut day = TradingDay::new(timing(case), cash, max_order, max_session, orders.collect()).unwrap();
+        let limits = (number("max_order"), number("max_session"));
+        let mut day = TradingDay::new(timing(case), limits.0, limits.1, orders.collect()).unwrap();
         let fills: BTreeMap<String, Option<f64>> = read(&case["fills"]);
-        let fill = |day: &mut TradingDay, gone: &[Go]| {
-            for Go { order, .. } in gone {
-                if let Some(Some(price)) = fills.get(&order.name) {
-                    day.fill(&order.name, order.shares, *price).unwrap();
-                }
-            }
-        };
+        let (mut cash, mut taken) = (number("cash"), Vec::new());
         let mut minutes = Vec::new();
         for (at, prices) in read::<Vec<(String, BTreeMap<String, f64>)>>(&case["polls"]) {
-            let mut gone = day.sells(time(&at), prices);
-            fill(&mut day, &gone);
-            let buys = day.buys().unwrap();
-            fill(&mut day, &buys);
-            gone.extend(buys);
-            let rows = gone.iter().map(|go| {
-                let order = &go.order;
-                json!([order.name, side(order.side), order.shares, go.reason])
-            });
-            minutes.push(rows.collect::<Value>());
+            day.minute(time(&at), prices);
+            let mut rows = Vec::new();
+            while let Some(go) = day.next(cash, &taken).unwrap() {
+                let of = &go.order;
+                rows.push(json!([of.name, side(of.side), of.shares, go.reason]));
+                let filled = fills.get(&of.name).copied().flatten();
+                let paid = filled.map_or(0.0, |price| of.shares as f64 * price);
+                cash += if of.side == Side::Buy { -paid } else { paid };
+                let open = if filled.is_some() { 0 } else { of.shares };
+                taken.push(gone(&of.name, of.side, open, paid, Some(go.sized)));
+            }
+            minutes.push(Value::from(rows));
         }
         json!(minutes)
     });
 }
 
-#[test]
-fn half_a_fill_above_the_price_leaves_too_much_money() {
-    let set = json!({"open": "09:30", "close": "16:00", "near_price_from": "14:00", "all_from": "15:00",
-        "from_high": 0.1, "above_support": 0.1, "from_low": 0.1, "near_price": 0.1});
-    let buy = |name: &str, shares| Waiting {
+fn waiting(name: &str, side: Side, shares: u64, sized: f64) -> Waiting {
+    Waiting {
         order: Order {
             name: name.into(),
-            side: Side::Buy,
+            side,
             shares,
         },
-        sized: 100.0,
+        sized,
         support: None,
-    };
-    let new = |cash, max_session, orders| TradingDay::new(timing(&set), cash, 9000.0, max_session, orders).unwrap();
-    for (cash, session) in [(1500.0, 9000.0), (9000.0, 1500.0)] {
-        let mut day = new(cash, session, vec![buy("AAA", 10), buy("BBB", 10)]);
-        assert!(day.buys().is_err(), "the sells of the minute weren't asked for");
-        day.sells(time("14:00"), BTreeMap::from([("AAA".into(), 100.0)]));
-        assert_eq!(day.buys().unwrap().len(), 1);
-        assert!(day.fill("BBB", 1, 100.0).is_err() && day.fill("AAA", 11, 100.0).is_err());
-        day.fill("AAA", 5, 120.0).unwrap();
-        // Five shares cost 600, and five more may cost 500: 400 of the 1500 are left.
-        day.sells(time("15:00"), BTreeMap::new());
-        let last: Vec<u64> = day.buys().unwrap().iter().map(|go| go.order.shares).collect();
-        assert_eq!(last, [4]);
+        at_once: false,
     }
-    // The other five get dearer too: 600 and 600 of 1500.
-    let mut day = new(1500.0, 9000.0, vec![buy("AAA", 10), buy("BBB", 10)]);
-    day.sells(time("14:00"), BTreeMap::from([("AAA".into(), 100.0)]));
-    day.buys().unwrap();
-    day.fill("AAA", 5, 120.0).unwrap();
-    day.sells(time("15:00"), BTreeMap::from([("AAA".into(), 120.0)]));
-    assert_eq!(day.buys().unwrap()[0].order.shares, 3);
-    // A sell that waits keeps room for what it is worth now, not for what it was worth when its shares were counted.
-    let mut sell = buy("AAA", 10);
-    sell.order.side = Side::Sell;
-    let mut day = new(9000.0, 2000.0, vec![sell, buy("BBB", 10)]);
-    day.sells(time("10:00"), BTreeMap::from([("AAA".into(), 120.0)]));
-    day.buys().unwrap();
-    day.sells(time("14:00"), BTreeMap::from([("BBB".into(), 100.0)]));
-    assert_eq!(day.buys().unwrap()[0].order.shares, 8);
-    assert!(TradingDay::new(timing(&set), f64::NAN, 1.0, 1.0, vec![]).is_err());
-    assert!(TradingDay::new(timing(&set), 1.0, f64::NAN, 1.0, vec![]).is_err());
-    assert!(TradingDay::new(timing(&set), 1.0, 1.0, 1.0, vec![buy("AAA", 1), buy("AAA", 1)]).is_err());
 }
 
-/// Money for ten shares at 100, and a buy of ten that waits.
-fn day_with_a_buy(cash: f64, max_session: f64) -> TradingDay {
-    let set = json!({"open": "09:30", "close": "16:00", "near_price_from": "14:00", "all_from": "15:00",
-        "from_high": 0.1, "above_support": 0.1, "from_low": 0.1, "near_price": 0.1});
-    let buy = Waiting {
-        order: order("BBB", Side::Buy, 10),
-        sized: 100.0,
-        support: None,
-    };
-    TradingDay::new(timing(&set), cash, 9000.0, max_session, vec![buy]).unwrap()
-}
-
-fn order(name: &str, side: Side, shares: u64) -> Order {
-    Order {
-        name: name.into(),
+fn gone(name: &str, side: Side, open: u64, paid: f64, sized: Option<f64>) -> Gone {
+    Gone {
         side,
-        shares,
+        name: name.into(),
+        open,
+        paid,
+        sized,
     }
 }
 
-fn bought(day: &mut TradingDay) -> u64 {
-    day.sells(time("15:00"), BTreeMap::new());
-    day.buys().unwrap()[0].order.shares
-}
+const SET: &str = r#"{"open": "09:30", "close": "16:00", "near_price_from": "14:00", "all_from": "15:00",
+    "from_high": 0.1, "above_support": 0.1, "from_low": 0.1, "near_price": 0.1}"#;
 
-#[test]
-fn an_order_that_did_not_wait_is_forgotten() {
-    // A stop sold ten shares. What it brings counts once it is filled, and its room is gone from the start.
-    let mut day = day_with_a_buy(200.0, 1700.0);
-    day.sent(order("AAA", Side::Sell, 10), 100.0).unwrap();
-    day.fill("AAA", 3, 90.0).unwrap();
-    assert_eq!(bought(&mut day), 4, "200 and three times 90");
-    let mut day = day_with_a_buy(9000.0, 1700.0);
-    day.sent(order("AAA", Side::Sell, 10), 100.0).unwrap();
-    assert_eq!(bought(&mut day), 7);
-    // A buy of an earlier run keeps its money.
-    let mut day = day_with_a_buy(1000.0, 9000.0);
-    day.sent(order("AAA", Side::Buy, 6), 100.0).unwrap();
-    assert_eq!(bought(&mut day), 4);
-    // It counts at the price of the minute in which it is told: 900 of 1000.
-    let mut day = day_with_a_buy(1000.0, 9000.0);
-    day.sells(time("15:00"), BTreeMap::from([("AAA".into(), 150.0)]));
-    day.sent(order("AAA", Side::Buy, 6), 100.0).unwrap();
-    assert_eq!(day.buys().unwrap()[0].order.shares, 1);
-    // Also when that minute is over and the next has no price for it.
-    let mut day = day_with_a_buy(1000.0, 9000.0);
-    day.sells(time("13:00"), BTreeMap::from([("AAA".into(), 150.0)]));
-    day.buys().unwrap();
-    day.sent(order("AAA", Side::Buy, 6), 100.0).unwrap();
-    assert_eq!(bought(&mut day), 1);
-    assert!(
-        day.sent(order("AAA", Side::Buy, 1), 100.0).is_err(),
-        "a second order of a name"
+/// How many of ten shares of BBB, sized at 100, are bought so late that every order goes.
+fn bought(cash: f64, max_session: f64, prices: &[(&str, f64)], taken: &[Gone]) -> Option<u64> {
+    let of = vec![waiting("BBB", Side::Buy, 10, 100.0)];
+    let mut day = TradingDay::new(timing(&serde_json::from_str(SET).unwrap()), 9000.0, max_session, of).unwrap();
+    day.minute(
+        time("15:00"),
+        prices.iter().map(|(name, at)| ((*name).into(), *at)).collect(),
     );
-    assert!(day.sent(order("CCC", Side::Buy, 1), 0.0).is_err(), "no price");
+    day.next(cash, taken).unwrap().map(|go| go.order.shares)
 }
 
 #[test]
-fn a_refused_order_keeps_its_money() {
-    let mut day = day_with_a_buy(1000.0, 1000.0);
-    day.sent(order("AAA", Side::Buy, 9), 100.0).unwrap();
-    day.fill("AAA", 2, 100.0).unwrap();
-    day.ended("AAA").unwrap();
-    assert!(day.ended("BBB").is_err(), "it never went");
-    assert_eq!(bought(&mut day), 8);
+fn money_that_open_or_filled_orders_need_is_spent_again() {
+    use Side::{Buy, Sell};
+    let much = 9000.0;
+    // What is filled is gone from the cash already. What is open is counted at the last price, or else at its own.
+    let half = [gone("AAA", Buy, 5, 600.0, Some(100.0))];
+    assert_eq!(bought(900.0, much, &[], &half), Some(4));
+    assert_eq!(bought(900.0, much, &[("AAA", 120.0)], &half), Some(3));
+    // The limit for the day has both, and those of sells too.
+    assert_eq!(bought(much, 1500.0, &[], &half), Some(4));
+    assert_eq!(
+        bought(much, 1500.0, &[], &[gone("AAA", Sell, 5, 600.0, Some(100.0))]),
+        Some(4)
+    );
+    // An open sell brings nothing yet.
+    assert_eq!(
+        bought(200.0, much, &[], &[gone("AAA", Sell, 5, 0.0, Some(100.0))]),
+        Some(2)
+    );
+    // What a stop sold counts for the limit.
+    let stop = [gone("CCC", Sell, 0, 700.0, None)];
+    assert_eq!(bought(much, 1500.0, &[], &stop), Some(8));
+    // One that ended keeps nothing.
+    assert_eq!(
+        bought(1000.0, much, &[], &[gone("AAA", Buy, 0, 0.0, Some(100.0))]),
+        Some(10)
+    );
+    // Nobody knows what somebody else's order costs, so nothing is bought until there is a price for it.
+    let strange = [gone("AAA", Buy, 5, 0.0, None)];
+    assert_eq!(bought(1000.0, much, &[], &strange), None);
+    assert_eq!(bought(1000.0, much, &[("AAA", 100.0)], &strange), Some(5));
 }
 
 #[test]
-fn a_fill_that_does_not_fit_is_believed() {
-    let mut day = day_with_a_buy(1000.0, 1000.0);
-    day.sent(order("AAA", Side::Buy, 9), 100.0).unwrap();
-    day.fill("AAA", 5, 100.0).unwrap();
-    assert!(day.fill("AAA", 5, 100.0).is_err(), "only four are open");
-    for price in [0.0, f64::NAN, f64::INFINITY] {
-        assert!(day.fill("AAA", 1, price).is_err(), "{price}");
-    }
-    assert!(day.fill("AAA", 4, 100.0).is_ok());
+fn a_sell_that_waits_leaves_its_buy_too_small() {
+    let set = timing(&serde_json::from_str(SET).unwrap());
+    let orders = vec![
+        waiting("AAA", Side::Sell, 10, 200.0),
+        waiting("BBB", Side::Buy, 10, 100.0),
+    ];
+    let mut day = TradingDay::new(set, 9000.0, 9000.0, orders).unwrap();
+    let mut minute = |at: &str, prices: &[(&str, f64)], cash, taken: &[Gone]| {
+        let prices = prices.iter().map(|(name, at)| ((*name).into(), *at)).collect();
+        day.minute(time(at), prices);
+        day.next(cash, taken)
+            .unwrap()
+            .map(|go| (go.order.name, go.order.shares))
+    };
+    // BBB may go, and AAA waits for a better price.
+    assert_eq!(minute("14:00", &[("AAA", 100.0), ("BBB", 100.0)], 300.0, &[]), None);
+    let sold = minute("14:01", &[("AAA", 200.0), ("BBB", 100.0)], 300.0, &[]);
+    assert_eq!(sold, Some(("AAA".into(), 10)));
+    let filled = [gone("AAA", Side::Sell, 0, 2000.0, Some(200.0))];
+    let last = minute("14:01", &[("BBB", 100.0)], 2300.0, &filled);
+    assert_eq!(last, Some(("BBB".into(), 10)));
+}
+
+#[test]
+fn an_order_that_must_not_wait_goes_before_the_market_or_after_its_moment() {
+    let set = timing(&serde_json::from_str(SET).unwrap());
+    let mut orders = vec![
+        waiting("AAA", Side::Sell, 10, 100.0),
+        waiting("BBB", Side::Buy, 10, 100.0),
+        waiting("CCC", Side::Sell, 10, 100.0),
+    ];
+    orders[0].at_once = true;
+    orders[1].at_once = true;
+    let mut day = TradingDay::new(set, 9000.0, 9000.0, orders).unwrap();
+    let mut shares = |at| {
+        day.minute(time(at), BTreeMap::new());
+        day.next(300.0, &[]).unwrap().map(|go| go.order.shares)
+    };
+    assert_eq!(shares("09:29"), None);
+    assert_eq!(shares("09:30"), Some(10));
+    // It doesn't wait for the money of CCC either, and gets the shares that there is money for.
+    assert_eq!(shares("09:30"), Some(3));
+    assert_eq!(shares("09:30"), None, "each goes once, and CCC waits");
+}
+
+#[test]
+fn a_plan_without_sense_is_traded() {
+    let new = |max_order, max_session, orders| {
+        TradingDay::new(
+            timing(&serde_json::from_str(SET).unwrap()),
+            max_order,
+            max_session,
+            orders,
+        )
+        .is_ok()
+    };
+    let buy = |sized| waiting("AAA", Side::Buy, 1, sized);
+    assert!(new(1.0, 1.0, vec![buy(1.0)]));
+    assert!(!new(f64::NAN, 1.0, vec![]) && !new(1.0, -1.0, vec![]));
+    assert!(!new(1.0, 1.0, vec![buy(1.0), buy(1.0)]), "two orders of a name");
+    assert!(!new(1.0, 1.0, vec![buy(0.0)]) && !new(1.0, 1.0, vec![buy(f64::NAN)]));
 }
 
 #[test]
@@ -455,4 +456,20 @@ fn the_stops_at_the_broker_are_others() {
             .map(|stop| json!([stop.name, stop.shares, stop.price]));
         json!({"cancel": changes.cancel, "place": place.collect::<Vec<_>>(), "without": changes.without})
     });
+}
+
+#[test]
+fn a_limit_is_lost_by_a_number_that_is_none() {
+    let of = vec![waiting("BBB", Side::Buy, 10, 100.0)];
+    let mut day = TradingDay::new(timing(&serde_json::from_str(SET).unwrap()), 9000.0, 9000.0, of).unwrap();
+    day.minute(time("15:00"), BTreeMap::new());
+    let of = |paid, sized| [gone("AAA", Side::Buy, 5, paid, sized)];
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(day.next(bad, &[]).is_err());
+        assert!(day.next(900.0, &of(bad, None)).is_err());
+        assert!(day.next(900.0, &of(0.0, Some(bad))).is_err());
+    }
+    assert!(day.next(900.0, &of(-1.0, None)).is_err());
+    assert!(day.next(900.0, &of(0.0, Some(0.0))).is_err());
+    assert_eq!(day.next(900.0, &of(0.0, Some(100.0))).unwrap().unwrap().order.shares, 4);
 }
