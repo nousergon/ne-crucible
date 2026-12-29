@@ -18,11 +18,29 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-import lightgbm
-import numpy as np
-import pyarrow as pa
-import pyarrow.parquet as pq
-from sklearn.linear_model import BayesianRidge, LinearRegression, Ridge
+
+class Fault(Exception):
+    """Something that ends the program. Its text holds no value from a file."""
+
+
+def told(_: type[BaseException], fault: BaseException, __: object) -> None:
+    """Say why the program ends, in its own words. A library's can quote what it was given, and Python's have paths."""
+    print(fault if isinstance(fault, Fault) else f"the model failed: {type(fault).__name__}", file=words, flush=True)
+
+
+# Before any library is loaded, because that can fail too. LightGBM itself writes what it was given to both outputs,
+# past Python, so nothing goes there any more.
+if __name__ == "__main__":
+    words = os.fdopen(os.dup(2), "w")
+    sys.excepthook = told
+    for output in [1, 2]:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), output)
+
+import lightgbm  # noqa: E402
+import numpy as np  # noqa: E402
+import pyarrow as pa  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
+from sklearn.linear_model import BayesianRidge, LinearRegression, Ridge  # noqa: E402
 
 LABEL = "label"
 # What a recipe may set, and as what. LightGBM passes over a name that it doesn't know, takes `null` for "not set" and
@@ -56,10 +74,6 @@ SETTINGS: dict[str, dict[str, Any]] = {
     },
 }
 NEEDED = {"lightgbm": {"num_boost_round", "seed"}}
-
-
-class Fault(Exception):
-    """Something that ends the program. Its text holds no value from a file."""
 
 
 def numbers(path: Path, columns: list[str]) -> np.ndarray:
@@ -166,15 +180,4 @@ def main(args: list[str]) -> None:
 
 
 if __name__ == "__main__":
-    # LightGBM itself writes what it was given to both outputs, past Python. Only this program's own words get out.
-    words = os.fdopen(os.dup(2), "w")
-    for output in [1, 2]:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), output)
-    try:
-        main(sys.argv[1:])
-    except Fault as fault:
-        print(fault, file=words, flush=True)
-        sys.exit(1)
-    except Exception as fault:  # noqa: BLE001 - a library's own words can quote what it was given
-        print(f"the model failed: {type(fault).__name__}", file=words, flush=True)
-        sys.exit(1)
+    main(sys.argv[1:])

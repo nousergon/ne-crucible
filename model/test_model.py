@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -116,9 +117,21 @@ def test_a_recipe_that_can_be_read_two_ways_is_read_in_one(tmp_path: Path, recip
         model.read(tmp_path / "recipe")
 
 
+def ended(folder: Path, program: str) -> tuple[int, str, str]:
+    command = [sys.executable, program, *given(folder)]
+    done = subprocess.run(command, check=False, capture_output=True, text=True)  # noqa: S603 - this program itself
+    return done.returncode, done.stdout, done.stderr
+
+
 def test_a_library_writes_what_it_was_given_past_the_program(tmp_path: Path) -> None:
     with pytest.raises(lightgbm.basic.LightGBMError):
         run(tmp_path, "lightgbm", TREES | {"learning_rate": -7.0})
-    command = [sys.executable, model.__file__, *given(tmp_path)]
-    ended = subprocess.run(command, check=False, capture_output=True, text=True)  # noqa: S603 - this program itself
-    assert (ended.returncode, ended.stdout, ended.stderr) == (1, "", "the model failed: LightGBMError\n")
+    assert ended(tmp_path, model.__file__) == (1, "", "the model failed: LightGBMError\n")
+    (tmp_path / "recipe").write_text("[]")
+    assert ended(tmp_path, model.__file__) == (1, "", "a recipe is a kind, params and columns\n")
+
+
+def test_a_library_that_is_not_there_shows_where_the_program_is(tmp_path: Path) -> None:
+    (tmp_path / "lightgbm.py").write_text("raise ImportError('a path')")
+    shutil.copy(model.__file__, tmp_path / "model.py")
+    assert ended(tmp_path, str(tmp_path / "model.py")) == (1, "", "the model failed: ImportError\n")
