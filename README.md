@@ -37,6 +37,7 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 | `hard-risk` | The day's forced exits, lockouts and drawdown rung from the broker's facts and the session before, against the recorded decision |
 | `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads |
 | `write-features STORE DAY OUT_FILE` | The same for the stocks that are in an index on the day, from a copy of ne-data's store and nothing else |
+| `score ARCHIVE RECIPES NAME DAY` | Scores a day's stocks. [Scores](#scores) says how |
 | `account` | Reads the account at Interactive Brokers once and logs how much of it came. It never sends an order |
 
 `ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.
@@ -62,6 +63,28 @@ rows out. `SCORES` has one `score` for each row without a label, in their order.
 The program reads and writes no file, and it keeps no model: the same table always gives the same scores on the same
 machine, in seconds. When something is wrong it ends with 3 and says why in one line, which never holds a value from the
 table. `make check-model` checks this part and needs [uv](https://docs.astral.sh/uv/).
+
+## Scores
+
+Each evening, after `write-features`, this scores the day's stocks:
+
+```sh
+(cd model && uv sync --locked)
+NE_CRUCIBLE_PYTHON=model/.venv/bin/python cargo run --release -- score ARCHIVE RECIPES NAME 2026-01-02
+```
+
+`RECIPES` holds one YAML file for each recipe, `NAME.yaml`: its columns, what it should foresee, which model it is, and
+how often it learns anew. A recipe can learn from other recipes' scores, which are then made first. `src/learn.rs` says
+what is in the folder `ARCHIVE`. To begin with, put a table of features for each past day in it. For a recipe that learns
+from others also put their past scores there. Score one day first: its file shows what each file says as `recipe`.
+
+- **A model never sees what wasn't known.** It learns from a day only once that day's result is there.
+- **A result is what a holder earned** as a share of the price: the sum of the daily logarithmic moves, with splits and
+  dividends taken out, turned into a simple return. The ratio of two prices would show a split as a loss.
+- **Gaps are counted, not filled.** If more rows are missing than the recipe allows, nothing is scored.
+- **A file that is there must be right.** One of another day or from another recipe is a fault and not a gap.
+- **Nothing is kept but the scores.** The same archive always gives the same ones, so a second run on a day checks the
+  first.
 
 A recorded day is a folder of Crucible's files for one day: `input_panel.parquet`, `input_features.parquet`,
 `input_coverage.json` (the names that left the universe), `input_universe_members.json`, `input_u_arm.yaml`,

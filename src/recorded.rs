@@ -11,7 +11,10 @@ use arrow::{
     compute::cast,
     datatypes::{DataType, Float64Type},
 };
-use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
+use parquet::{
+    arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder},
+    file::reader::ChunkReader,
+};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
@@ -139,8 +142,20 @@ fn json<T: DeserializeOwned>(file: &Path) -> Result<T, Fault> {
 pub(crate) type Cells = (Vec<String>, Vec<f64>);
 
 pub(crate) fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fault> {
-    let wrong = |what: &str| Fault::Input(format!("{} has no unambiguous usable {what}", file.display()));
-    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(file)?)?;
+    rows_of(File::open(file)?, texts, numbers).map_err(|fault| match fault {
+        Fault::Input(what) => Fault::Input(format!("{} {what}", file.display())),
+        fault => fault,
+    })
+}
+
+/// The same for a table that is no file.
+pub(crate) fn rows_of<T: ChunkReader + 'static>(
+    table: T,
+    texts: &[&str],
+    numbers: &[&str],
+) -> Result<Vec<Cells>, Fault> {
+    let wrong = |what: &str| Fault::Input(format!("has no unambiguous usable {what}"));
+    let reader = ParquetRecordBatchReaderBuilder::try_new(table)?;
     let wanted = texts.iter().chain(numbers).copied();
     for name in wanted.clone() {
         if reader
