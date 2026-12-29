@@ -63,6 +63,10 @@ impl Journal {
         })
     }
 
+    pub fn day(&self) -> &str {
+        &self.day
+    }
+
     /// Returns once the order is on the disk. One that is written down already is a fault, and stays as it was.
     pub fn write(&self, ticket: &Ticket, run: &str) -> Result<(), Fault> {
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
