@@ -6,7 +6,7 @@
 
 use crate::{
     Fault,
-    orders::{ByName, Order, ROUNDING, Side, price},
+    orders::{ByName, Order, ROUNDING, Side, is_price, price},
     timing::{Reason, Seen, Time, Timing},
 };
 
@@ -119,7 +119,7 @@ impl TradingDay {
         if self.lines.iter().any(|line| line.of.order.name == *name) {
             return Err(Fault::Input(format!("{name} has two orders")));
         }
-        if !(of.sized.is_finite() && of.sized > 0.0) {
+        if !is_price(of.sized) {
             return Err(Fault::Input(format!("the order of {name} has no price")));
         }
         self.lines.push(Line {
@@ -190,7 +190,7 @@ impl TradingDay {
     /// The broker filled so many shares more of an order that went.
     pub fn fill(&mut self, name: &str, more: u64, at: f64) -> Result<(), Fault> {
         let line = self.gone(name)?;
-        if more > line.of.order.shares - line.filled || !(at.is_finite() && at > 0.0) {
+        if more > line.of.order.shares - line.filled || !is_price(at) {
             return Err(Fault::Input(format!("a fill of {name} doesn't fit its order")));
         }
         line.filled += more;

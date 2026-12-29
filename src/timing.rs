@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Fault,
-    orders::{Side, reaches},
+    orders::{Side, is_price, reaches},
 };
 
 /// Seconds since midnight in New York.
@@ -85,7 +85,7 @@ impl Timing {
             return None;
         }
         let set = &self.set;
-        let known = |price: Option<f64>| price.filter(|price| price.is_finite() && *price > 0.0);
+        let known = |price: Option<f64>| price.filter(|price| is_price(*price));
         let (last, high, low, support) = (known(seen.last), known(seen.high), known(seen.low), known(seen.support));
         if let Some(last) = last {
             match side {

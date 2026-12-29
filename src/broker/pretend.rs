@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{Account, Broker, Key, Known, Ticket};
 use crate::{
     Fault,
-    orders::{ByName, Order, Side},
+    orders::{ByName, Order, Side, is_price},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -112,7 +112,7 @@ impl Pretend {
 }
 
 fn usable(name: &str, at: f64) -> Result<(), Fault> {
-    if at.is_finite() && at > 0.0 {
+    if is_price(at) {
         return Ok(());
     }
     Err(Fault::Input(format!("{name} can't cost {at}")))

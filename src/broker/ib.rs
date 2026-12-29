@@ -15,7 +15,10 @@ use ibapi::{
 };
 
 use super::Account;
-use crate::{Fault, orders::ByName};
+use crate::{
+    Fault,
+    orders::{ByName, is_price},
+};
 
 /// For one answer. The gateway needs up to 12 seconds for a price that nobody trades.
 const PATIENCE: Duration = Duration::from_secs(15);
@@ -144,7 +147,7 @@ fn price(last: Option<f64>) -> Result<Option<f64>, Fault> {
     match last {
         // So the gateway says that there was no trade.
         Some(0.0 | -1.0) => Ok(None),
-        Some(last) if last.is_finite() && last > 0.0 => Ok(Some(last)),
+        Some(last) if is_price(last) => Ok(Some(last)),
         _ => Err(Fault::Input("a price has no usable value".into())),
     }
 }

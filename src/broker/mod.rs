@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Fault,
-    orders::{ByName, Order, Side},
+    orders::{ByName, Order, Side, is_price},
 };
 
 /// The account at the other end, so that nobody trades in the wrong one.
@@ -96,7 +96,7 @@ impl Key {
             kind,
         };
         // A second way to write the same key would let one order go twice.
-        (key.text() == text).then_some(key)
+        (key.text() == text && !name.is_empty()).then_some(key)
     }
 }
 
@@ -126,9 +126,9 @@ pub struct Ticket {
 
 impl Ticket {
     pub fn check(&self) -> Result<(), Fault> {
-        let usable = |price: f64| price.is_finite() && price > 0.0;
-        let stop = self.stop.is_some() == self.key.kind.is_stop() && self.stop.is_none_or(usable);
-        if self.shares == 0 || !stop || !usable(self.sized) {
+        let stop = self.stop.is_some() == self.key.kind.is_stop() && self.stop.is_none_or(is_price);
+        let key = Key::read(&self.key.text()).as_ref() == Some(&self.key);
+        if !key || self.shares == 0 || !stop || !is_price(self.sized) {
             return Err(Fault::Input(format!("{} is no whole order", self.key.text())));
         }
         Ok(())
