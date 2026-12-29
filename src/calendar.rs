@@ -94,10 +94,12 @@ pub struct Date(i64);
 
 impl Date {
     pub fn parse(text: &str) -> Result<Self, Fault> {
-        let bad = || Fault::Input(format!("{text} is not a date"));
+        let bad = || Fault::Input("this is not a date".into());
         let parts: Vec<&str> = text.split('-').collect();
         let [y, m, d] = parts.as_slice() else { return Err(bad()) };
-        if (y.len(), m.len(), d.len()) != (4, 2, 2) {
+        // `parse` below would also take a sign.
+        let digits = parts.iter().all(|part| part.bytes().all(|byte| byte.is_ascii_digit()));
+        if !digits || (y.len(), m.len(), d.len()) != (4, 2, 2) {
             return Err(bad());
         }
         let number = |part: &str| part.parse::<i64>().map_err(|_| bad());
@@ -134,15 +136,36 @@ impl Date {
     pub fn is_trading_day(self) -> Result<bool, Fault> {
         let (y, _, _) = self.civil();
         if !(FIRST_YEAR..=LAST_YEAR).contains(&y) {
-            return Err(Fault::Input(format!("{self} is outside the calendar's years")));
+            return Err(Fault::Input("the calendar doesn't have this year".into()));
         }
         // 1970-01-01 was a Thursday, so 2 and 3 are Saturday and Sunday.
         let weekend = matches!(self.0.rem_euclid(7), 2 | 3);
         Ok(!weekend && !HOLIDAYS.contains(&self.to_string().as_str()))
     }
 
+    /// In days, as Parquet counts them.
+    pub fn since_1970(self) -> Result<i32, Fault> {
+        i32::try_from(self.0).map_err(|_| Fault::Input("the date is too far away".into()))
+    }
+
     pub fn next(self) -> Self {
         Self(self.0 + 1)
+    }
+
+    /// Below zero if `earlier` is later.
+    pub fn days_since(self, earlier: Self) -> i64 {
+        self.0 - earlier.0
+    }
+
+    /// The last day of the quarter before, or nothing if this is not the last day of a quarter.
+    pub fn quarter_end_before(self) -> Option<Self> {
+        let (year, month, day) = self.next().civil();
+        let (year, month) = match (month, day) {
+            (1, 1) => (year - 1, 10),
+            (4 | 7 | 10, 1) => (year, month - 3),
+            _ => return None,
+        };
+        Some(Self(Self::from_civil(year, month, 1).0 - 1))
     }
 }
 
@@ -162,8 +185,38 @@ mod tests {
         for text in ["2026-12-28", "2028-02-29", "2032-12-31", "2025-01-01"] {
             assert_eq!(Date::parse(text).unwrap().to_string(), text);
         }
-        for text in ["2026-02-30", "2026-13-01", "26-01-01", "2026-1-01"] {
-            assert!(Date::parse(text).is_err(), "{text}");
+        for text in [
+            "2026-02-30",
+            "2025-02-29",
+            "99999999999999-01-01",
+            "2026-13-01",
+            "26-01-01",
+            "2026-1-01",
+            "+026-01-01",
+            "2026-+1-01",
+            "2026-01-+1",
+        ] {
+            let fault = Date::parse(text).unwrap_err().to_string();
+            assert!(!fault.contains(text), "{fault}");
+        }
+    }
+
+    #[test]
+    fn a_quarter_follows_another_than_the_one_before_it() {
+        let ends = ["2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30", "2026-12-31"];
+        let ends = ends.map(|text| Date::parse(text).unwrap());
+        for two in ends.windows(2) {
+            assert_eq!(two[1].quarter_end_before(), Some(two[0]));
+        }
+        for text in ["2026-04-30", "2026-03-30", "2026-04-01"] {
+            assert_eq!(Date::parse(text).unwrap().quarter_end_before(), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_day_written_one_day_off() {
+        for (text, days) in [("1970-01-01", 0), ("2000-03-01", 11_017), ("2026-12-23", 20_810)] {
+            assert_eq!(Date::parse(text).unwrap().since_1970().unwrap(), days);
         }
     }
 

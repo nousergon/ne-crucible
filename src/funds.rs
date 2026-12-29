@@ -36,53 +36,6 @@ struct Report<'a> {
     holdings: BTreeMap<&'a str, f64>,
 }
 
-fn is_quarter_end(text: &str) -> bool {
-    ["-03-31", "-06-30", "-09-30", "-12-31"]
-        .iter()
-        .any(|end| text.ends_with(end))
-}
-
-fn quarter_end(text: &str) -> Result<Date, Fault> {
-    let date = Date::parse(text)?;
-    if !is_quarter_end(text) {
-        return Err(Fault::Input(format!("{text} is not the last day of a quarter")));
-    }
-    Ok(date)
-}
-
-fn previous_quarter_end(quarter: &str) -> Result<String, Fault> {
-    let year = quarter
-        .get(..4)
-        .and_then(|y| y.parse::<i64>().ok())
-        .ok_or_else(|| Fault::Input(format!("{quarter} is not a date")))?;
-    let previous = match quarter.get(5..) {
-        Some("03-31") => format!("{:04}-12-31", year - 1),
-        Some("06-30") => format!("{year:04}-03-31"),
-        Some("09-30") => format!("{year:04}-06-30"),
-        Some("12-31") => format!("{year:04}-09-30"),
-        _ => {
-            return Err(Fault::Input(format!("{quarter} is not the last day of a quarter")));
-        }
-    };
-    Ok(previous)
-}
-
-fn filed_late(period: Date, filed: Date) -> bool {
-    if filed <= period {
-        return false;
-    }
-    let mut day = period;
-    let mut days = 0;
-    while day < filed {
-        day = day.next();
-        days += 1;
-        if days > FILING_DAYS {
-            return true;
-        }
-    }
-    false
-}
-
 fn add_row<'a>(report: &mut Report<'a>, paper: &'a Paper) {
     if paper.option.is_some() || paper.kind != SHARE_KIND {
         return;
@@ -92,10 +45,10 @@ fn add_row<'a>(report: &mut Report<'a>, paper: &'a Paper) {
 
 /// Counts, by CUSIP, the funds that raised and cut their holding from `before` to `quarter`.
 pub fn counts(papers: &[Paper], quarter: &str, before: &str) -> Result<BTreeMap<String, features::Funds>, Fault> {
-    let quarter_date = quarter_end(quarter)?;
-    let before_date = quarter_end(before)?;
-    if before != previous_quarter_end(quarter)? {
-        return Err(Fault::Input(format!("{before} is not the quarter before {quarter}")));
+    let quarter_date = Date::parse(quarter)?;
+    let before_date = Date::parse(before)?;
+    if quarter_date.quarter_end_before() != Some(before_date) {
+        return Err(Fault::Input("these are not the ends of two quarters in a row".into()));
     }
 
     let mut fund_ids: BTreeMap<Vec<u64>, usize> = BTreeMap::new();
@@ -123,7 +76,7 @@ pub fn counts(papers: &[Paper], quarter: &str, before: &str) -> Result<BTreeMap<
                     accepted: paper.accepted,
                     accession: paper.accession.as_str(),
                     amendment: paper.amendment.as_deref(),
-                    late: filed_late(period_date, filed_date),
+                    late: filed_date.days_since(period_date) > FILING_DAYS,
                     holdings: BTreeMap::new(),
                 };
                 add_row(&mut report, paper);
@@ -331,7 +284,8 @@ mod tests {
     #[test]
     fn a_quarter_pair_that_is_not_two_neighbouring_quarter_ends() {
         assert!(counts(&[], "2026-04-30", BEFORE).is_err());
-        assert!(counts(&[], QUARTER, "2025-09-30").is_err());
+        let fault = counts(&[], QUARTER, "2025-09-30").unwrap_err().to_string();
+        assert!(!fault.contains("2025"), "{fault}");
         assert!(counts(&[], BEFORE, QUARTER).is_err());
     }
 }
