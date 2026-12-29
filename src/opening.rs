@@ -31,6 +31,29 @@ pub struct Notes {
     pub since: BTreeMap<String, Option<Date>>,
 }
 
+impl Notes {
+    /// Whether they can be those of an earlier session than `day`.
+    fn check(&self, day: Date) -> Result<(), Fault> {
+        let bad = || Fault::Input("the last notes aren't usable".into());
+        let mut sessions = vec![self.day];
+        let mut right = self.day < day && is_price(self.peak);
+        for bought in self.since.values().flatten() {
+            // They are of before the orders of their session.
+            right &= *bought < self.day;
+            sessions.push(*bought);
+        }
+        for lockout in self.lockouts.values() {
+            let (exit, through) = (Date::parse(&lockout.exit_day)?, Date::parse(&lockout.through)?);
+            right &= exit <= self.day && exit < through;
+            sessions.extend([exit, through]);
+        }
+        for session in sessions {
+            right &= session.is_trading_day()?;
+        }
+        right.then_some(()).ok_or_else(bad)
+    }
+}
+
 /// What the day's book is made from.
 #[derive(Clone, Debug)]
 pub struct Opening {
@@ -57,29 +80,30 @@ pub fn opening(
     most: f64,
 ) -> Result<Opening, Fault> {
     let unusable = |what: &str| Fault::Input(format!("{what} isn't usable"));
+    if !day.is_trading_day()? {
+        return Err(Fault::Input("there is no session on this day".into()));
+    }
     if let Some(before) = before {
-        if before.day >= day {
-            return Err(Fault::Input("the last notes aren't of an earlier session".into()));
-        }
-        let later = |since: &Option<Date>| since.is_some_and(|since| since > before.day);
-        if !is_price(before.peak) || before.since.values().any(later) {
-            return Err(unusable("the peak or a day in the last notes"));
-        }
+        before.check(day)?;
     }
     let money = most.min(account.worth);
     if !(is_price(most) && is_price(account.worth)) {
         return Err(unusable("the money"));
     }
     let priced = |of: &Position| of.shares > 0 && is_price(of.cost) && is_price(of.price);
-    if !account.cash.is_finite() || !positions.values().all(priced) {
-        return Err(unusable("the cash or a holding"));
-    }
-
+    let losses: ByName<Option<f64>> = positions
+        .iter()
+        .map(|(name, of)| (name.clone(), Some(of.price / of.cost - 1.0)))
+        .collect();
     let mut held: ByName<f64> = positions
         .iter()
         .map(|(name, of)| (name.clone(), of.shares as f64 * of.price / money))
         .collect();
     let all: f64 = held.values().sum();
+    let known = losses.values().flatten().chain([&all]).all(|of| of.is_finite());
+    if !known || !positions.values().all(priced) {
+        return Err(unusable("a holding"));
+    }
     // The book has no debt.
     held.values_mut().for_each(|weight| *weight /= all.max(1.0));
 
@@ -93,10 +117,6 @@ pub fn opening(
             ages.insert(name.clone(), sessions(bought, day)?);
         }
     }
-    let losses = positions
-        .iter()
-        .map(|(name, of)| (name.clone(), Some(of.price / of.cost - 1.0)));
-    let worth = account.cash + all * money;
     let carried = before.map(|before| Carried {
         peak_nav_usd: Some(before.peak),
         lockouts: before.lockouts.clone(),
@@ -104,8 +124,8 @@ pub fn opening(
     });
     let risk = hard_risk::decide(
         limits,
-        &losses.collect(),
-        worth,
+        &losses,
+        account.worth,
         &carried.unwrap_or_default(),
         &day.to_string(),
         alphas,
@@ -168,6 +188,26 @@ mod tests {
         opening(date(day), &account, &held, before, &limits, &ByName::new(), 1000.0)
     }
 
+    /// `worth` is what the broker says.
+    fn open_worth(worth: f64, held: Position) -> Result<Opening, Fault> {
+        let account = Account {
+            id: "PAPER".into(),
+            cash: 0.0,
+            worth,
+        };
+        let held = [("A".to_owned(), held)].into();
+        let limits = hard_risk::limits(LIMITS)?;
+        opening(
+            date("2026-03-06"),
+            &account,
+            &held,
+            None,
+            &limits,
+            &ByName::new(),
+            1000.0,
+        )
+    }
+
     #[test]
     fn a_book_that_weighs_more_than_its_money_or_hides_cash() {
         let (a, b) = (("A", position(20, 10.0)), ("B", position(30, 10.0)));
@@ -212,15 +252,45 @@ mod tests {
         assert!(second.risk.forced.contains_key("A") && second.risk.buy_multiplier == 0.5);
         let third = open("2026-03-04", 900.0, &[], Some(&second.notes)).unwrap();
         assert!(third.risk.forced.is_empty() && third.notes.peak == 1000.0);
-        // Notes that can't be are no reason to start anew.
-        for change in [
-            |of: &mut Notes| of.peak = f64::NAN,
-            |of: &mut Notes| of.since = [("A".to_owned(), Some(of.day.next()))].into(),
+        // Notes that can't be are no reason to start anew. The third day is a Wednesday, and Saturday is the 28th.
+        let lockout = |exit: &str, through: &str| Lockout {
+            exit_day: exit.into(),
+            reason: String::new(),
+            through: through.into(),
+        };
+        let right = lockout("2026-03-04", "2026-03-06");
+        let notes = |day: &str, peak: f64, since: &str, lockout: Lockout| Notes {
+            day: date(day),
+            peak,
+            lockouts: [("B".to_owned(), lockout)].into(),
+            since: [("A".to_owned(), Some(date(since)))].into(),
+        };
+        for (of, usable) in [
+            (notes("2026-03-04", 1000.0, "2026-03-03", right.clone()), true),
+            (notes("2026-03-04", f64::NAN, "2026-03-03", right.clone()), false),
+            (notes("2026-03-04", 1000.0, "2026-03-04", right.clone()), false),
+            (notes("2026-03-04", 1000.0, "2026-02-28", right.clone()), false),
+            (notes("2026-02-28", 1000.0, "2026-02-27", right), false),
+            (
+                notes("2026-03-04", 1000.0, "2026-03-03", lockout("", "2026-03-06")),
+                false,
+            ),
+            (
+                notes("2026-03-04", 1000.0, "2026-03-03", lockout("2026-03-05", "2026-03-06")),
+                false,
+            ),
+            (
+                notes("2026-03-04", 1000.0, "2026-03-03", lockout("2026-03-04", "2026-03-04")),
+                false,
+            ),
+            (
+                notes("2026-03-04", 1000.0, "2026-03-03", lockout("2026-03-04", "2026-03-07")),
+                false,
+            ),
         ] {
-            let mut bad = third.notes.clone();
-            change(&mut bad);
-            assert!(open("2026-03-05", 900.0, &[], Some(&bad)).is_err());
+            assert_eq!(open("2026-03-05", 900.0, &[], Some(&of)).is_ok(), usable, "{of:?}");
         }
+        assert!(open("2026-03-07", 900.0, &[], None).is_err(), "a Saturday");
     }
 
     #[test]
@@ -228,6 +298,11 @@ mod tests {
         for bad in [f64::NAN, f64::INFINITY] {
             assert!(open("2026-03-06", bad, &[], None).is_err());
             assert!(open("2026-03-06", 500.0, &[("A", position(1, bad))], None).is_err());
+        }
+        // Numbers that are usable, and what comes of them isn't.
+        let huge = |shares, cost, price| Position { shares, cost, price };
+        for of in [huge(2, 1.0, f64::MAX), huge(1, 1e-300, 1e10)] {
+            assert!(open_worth(1000.0, of).is_err());
         }
         assert!(open("2026-03-06", 0.0, &[], None).is_err());
         assert!(open("2026-03-06", 500.0, &[("A", position(0, 10.0))], None).is_err());
