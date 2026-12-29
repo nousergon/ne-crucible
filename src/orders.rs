@@ -91,6 +91,11 @@ pub fn price(of: &ByName<f64>, name: &str) -> Option<f64> {
     of.get(name).copied().filter(|price| is_price(*price))
 }
 
+/// How many whole shares the money pays for. The rounding is one of money: a share that costs a cent too much isn't paid.
+pub(crate) fn shares(money: f64, price: f64) -> u64 {
+    ((money + ROUNDING) / price).floor() as u64
+}
+
 /// Whether a share of a price is as large as the limit for it.
 pub(crate) fn reaches(share: f64, limit: f64) -> bool {
     share >= limit - SHARE_ROUNDING
@@ -170,7 +175,6 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     let at_once = orders.len();
 
     let mut buys = Vec::new();
-    let mut session = 0.0;
     let names: BTreeSet<&String> = of.weights.keys().chain(of.held.keys()).collect();
     for name in names {
         let (weight, held) = (of.weights.get(name).copied().unwrap_or(0.0), held(name));
@@ -178,23 +182,22 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
             continue;
         }
         let price = price(&of.prices, name).ok_or_else(|| Refused::NoPrice(name.clone()))?;
-        let wanted = (weight * of.money / price + ROUNDING).floor() as u64;
+        let wanted = shares(weight * of.money, price);
         let step = wanted.abs_diff(held);
         let stays = held > 0 && wanted > 0 && !of.unbanded.contains(name);
         if stays && step as f64 * price < of.band * of.money - ROUNDING {
             continue;
         }
-        let most = ((of.max_order + ROUNDING) / price).floor() as u64;
-        let (shares, buy) = (step.min(most), wanted > held);
+        let most = shares(of.max_order, price);
+        let (count, buy) = (step.min(most), wanted > held);
         let forced = of.forced.contains(name);
-        if shares > 0 && buy && forced {
+        if count > 0 && buy && forced {
             return Err(Refused::BuysAForcedName(name.clone()));
         }
-        // Only what will go counts against the limit for the day. A forced name is on the list already.
-        if shares == 0 || forced || (buy && of.no_buys) {
+        // A forced name is on the list already.
+        if count == 0 || forced || (buy && of.no_buys) {
             continue;
         }
-        session += shares as f64 * price;
         let (side, list) = if buy {
             (Side::Buy, &mut buys)
         } else {
@@ -203,10 +206,22 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
         list.push(Order {
             name: name.clone(),
             side,
-            shares,
+            shares: count,
         });
     }
-    if session > of.max_session + ROUNDING {
+    let worth = |name: &String, shares: u64| shares as f64 * price(&of.prices, name).unwrap_or(0.0);
+    let all = |orders: &[Order]| orders.iter().map(|of| worth(&of.name, of.shares)).sum::<f64>();
+    // What a sale leaves behind, because it was cut at the largest order, takes the place of buys. If that alone is more
+    // than the money, the rest goes on the next days.
+    let stays = of.held.keys().map(|name| worth(name, held(name))).sum::<f64>() - all(&orders);
+    let mut room = of.money - stays;
+    for buy in &mut buys {
+        buy.shares = buy.shares.min(shares(room, worth(&buy.name, 1)));
+        room -= worth(&buy.name, buy.shares);
+    }
+    buys.retain(|buy| buy.shares > 0);
+    // Only what will go counts against the limit for the day.
+    if all(&orders[at_once..]) + all(&buys) > of.max_session + ROUNDING {
         return Err(Refused::OverALimit("all orders together".into()));
     }
     orders.append(&mut buys);
@@ -244,13 +259,13 @@ pub fn buy_again(of: &Again) -> Result<Vec<Order>, Refused> {
     let mut left = of.free;
     let mut orders = Vec::new();
     for (gap, name, price) in gaps {
-        let shares = ((gap.min(left).min(of.max_order) + ROUNDING) / price).floor() as u64;
-        if shares > 0 {
-            left -= shares as f64 * price;
+        let count = shares(gap.min(left).min(of.max_order), price);
+        if count > 0 {
+            left -= count as f64 * price;
             orders.push(Order {
                 name: name.clone(),
                 side: Side::Buy,
-                shares,
+                shares: count,
             });
         }
     }
