@@ -1,12 +1,13 @@
-"""Learns from one table and scores another. It sees nothing else: no store, no account, no day.
+"""Learns from some rows of a table and scores the others. It sees nothing else: no store, no account, no day.
 
-    model.py RECIPE LEARN ASK SCORES
+    model.py < TABLE > SCORES
 
-`RECIPE` is `{"kind": ..., "params": {...}, "columns": [...]}`. `LEARN` and `ASK` are Parquet with those columns, and
-`LEARN` also has a `label`. `SCORES` is Parquet with a `score` for each row of `ASK`, in its order, and with a `spread`,
-the standard deviation of its error, where the model knows one. It is never written over another file.
+`TABLE` is Parquet. Its columns are what the model learns from, but for `label`, which is what it learns. A row without
+a label is one to score. Its metadata has a `recipe`, `{"kind": ..., "params": {...}}`. `SCORES` is Parquet with a
+`score` for each row without a label, in their order, and with a `spread`, the standard deviation of its error, where
+the model knows one.
 
-A model is never kept. The same recipe and table always make the same one, in seconds, so the table is what to keep.
+It reads and writes no file, and a model is never kept: the same table always makes the same one, in seconds.
 """
 
 import io
@@ -14,8 +15,6 @@ import json
 import math
 import os
 import sys
-import uuid
-from pathlib import Path
 from typing import Any
 
 
@@ -26,12 +25,14 @@ class Fault(Exception):
 def told(_: type[BaseException], fault: BaseException, __: object) -> None:
     """Say why the program ends, in its own words. A library's can quote what it was given, and Python's have paths."""
     print(fault if isinstance(fault, Fault) else f"the model failed: {type(fault).__name__}", file=words, flush=True)
+    # Not 1, with which Python itself ends. So whoever sees 3 knows that these are this program's own words.
+    os._exit(3)
 
 
 # Before any library is loaded, because that can fail too. LightGBM itself writes what it was given to both outputs,
 # past Python, so nothing goes there any more.
 if __name__ == "__main__":
-    words = os.fdopen(os.dup(2), "w")
+    words, scores = os.fdopen(os.dup(2), "w"), os.fdopen(os.dup(1), "wb")
     sys.excepthook = told
     for output in [1, 2]:
         os.dup2(os.open(os.devnull, os.O_WRONLY), output)
@@ -76,23 +77,22 @@ SETTINGS: dict[str, dict[str, Any]] = {
 NEEDED = {"lightgbm": {"num_boost_round", "seed"}}
 
 
-def numbers(path: Path, columns: list[str]) -> np.ndarray:
-    """Read these columns, one row for each stock and day."""
-    if len(set(columns)) != len(columns):
-        raise Fault("a column is there twice")
-    try:
-        table = pq.read_table(path, columns=columns)
-    except (OSError, pa.ArrowException) as fault:
-        raise Fault(f"the table can't be read: {type(fault).__name__}") from None
-    if table.column_names != columns:
-        raise Fault("the table lacks a column, or has one twice")
+def rows(table: pa.Table) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Take the table apart: what to learn from, its labels, and what to score."""
+    names = table.column_names
+    if len(set(names)) != len(names) or LABEL not in names or len(names) == 1:
+        raise Fault("the table lacks a label or a column to learn from, or has one twice")
     if not all(pa.types.is_floating(field.type) for field in table.schema):
         raise Fault("a column has no numbers")
-    found = np.column_stack([column.to_numpy() for column in table.columns]).astype("float64")
+    ask = table[LABEL].is_null().to_numpy()
+    labels = table[LABEL].to_numpy().astype("float64")[~ask]
+    known = np.column_stack([table[name].to_numpy() for name in names if name != LABEL]).astype("float64")
+    if not labels.size or not ask.any():
+        raise Fault("the table has no rows to learn from, or none to score")
     # Whoever makes the table leaves out the rows with a gap, and counts them.
-    if not found.size or not np.isfinite(found).all():
-        raise Fault("the table has no rows, or one with a gap")
-    return found
+    if not np.isfinite(known).all() or not np.isfinite(labels).all():
+        raise Fault("the table has a row with a gap")
+    return known[~ask], labels, known[ask]
 
 
 def allowed(value: Any, kind: Any) -> bool:
@@ -102,7 +102,7 @@ def allowed(value: Any, kind: Any) -> bool:
     return type(value) is int or (kind is float and type(value) is float and math.isfinite(value))
 
 
-def read(path: Path) -> tuple[str, dict[str, Any], list[str]]:
+def read(recipe: bytes) -> tuple[str, dict[str, Any]]:
     """Read a recipe, and refuse one that a library would take for another."""
 
     def once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -111,73 +111,62 @@ def read(path: Path) -> tuple[str, dict[str, Any], list[str]]:
         return dict(pairs)
 
     try:
-        recipe = json.loads(path.read_text(), object_pairs_hook=once)
-    except (OSError, ValueError) as fault:
-        raise Fault(f"the recipe can't be read: {type(fault).__name__}") from None
-    if type(recipe) is not dict or set(recipe) != {"kind", "params", "columns"}:
-        raise Fault("a recipe is a kind, params and columns")
-    kind, params, columns = recipe["kind"], recipe["params"], recipe["columns"]
+        said = json.loads(recipe, object_pairs_hook=once)
+    except ValueError:
+        raise Fault("the recipe can't be read") from None
+    if type(said) is not dict or set(said) != {"kind", "params"}:
+        raise Fault("a recipe is a kind and params")
+    kind, params = said["kind"], said["params"]
     if type(kind) is not str or kind not in SETTINGS:
         raise Fault("there is no such kind of model")
     if type(params) is not dict or not (NEEDED.get(kind, set()) <= set(params) <= set(SETTINGS[kind])):
         raise Fault("the recipe lacks a setting, or has one that this kind doesn't know")
     if not all(allowed(value, SETTINGS[kind][name]) for name, value in params.items()):
         raise Fault("a setting has a value that it can't have")
-    if type(columns) is not list or not columns or not all(type(column) is str for column in columns):
-        raise Fault("a recipe's columns are a list of names")
-    return kind, params, columns
+    return kind, params
 
 
-def scored(kind: str, params: dict[str, Any], learn: np.ndarray, ask: np.ndarray) -> dict[str, np.ndarray]:
-    rows, labels = learn[:, :-1], learn[:, -1]
+def scored(
+    kind: str, params: dict[str, Any], learn: np.ndarray, labels: np.ndarray, ask: np.ndarray
+) -> dict[str, np.ndarray]:
     if kind == "lightgbm":
-        return {"score": np.asarray(trees(params, rows, labels).predict(ask, num_threads=1))}
+        return {"score": np.asarray(trees(params, learn, labels).predict(ask, num_threads=1))}
     if kind == "bayesian_ridge":
-        model = BayesianRidge(**params).fit(rows, labels)
+        model = BayesianRidge(**params).fit(learn, labels)
         # At its last allowed step it may just have settled. Then one more step changes nothing.
-        longer = BayesianRidge(**params | {"max_iter": model.max_iter + 1}).fit(rows, labels)
+        longer = BayesianRidge(**params | {"max_iter": model.max_iter + 1}).fit(learn, labels)
         if longer.n_iter_ > model.n_iter_:
             raise Fault("the model didn't settle")
         score, spread = model.predict(ask, return_std=True)
         return {"score": score, "spread": spread}
-    model = (LinearRegression() if kind == "ols" else Ridge(**params)).fit(rows, labels)
+    model = (LinearRegression() if kind == "ols" else Ridge(**params)).fit(learn, labels)
     return {"score": model.predict(ask)}
 
 
-def trees(params: dict[str, Any], rows: np.ndarray, labels: np.ndarray) -> lightgbm.Booster:
+def trees(params: dict[str, Any], learn: np.ndarray, labels: np.ndarray) -> lightgbm.Booster:
     """Grow the same trees each time: in one thread, and with one number that all choices by chance come from."""
     params = {"objective": "regression", **params}
     rounds, seed = params.pop("num_boost_round"), params["seed"]
     names = ["bagging", "feature_fraction", "data_random", "drop", "extra", "objective"]
     fixed = {"num_threads": 1, "deterministic": True, "force_row_wise": True, "verbosity": -1}
     params |= fixed | {f"{name}_seed": seed for name in names}
-    data = lightgbm.Dataset(rows, label=labels, params=params)
+    data = lightgbm.Dataset(learn, label=labels, params=params)
     return lightgbm.train(params, data, num_boost_round=rounds)
 
 
-def save(out: Path, made: bytes) -> None:
-    """Write all of it or nothing, and never over another file: a link isn't made where one is."""
-    draft = out.with_name(f"{out.name}.{uuid.uuid4()}")
+def main(given: bytes) -> bytes:
     try:
-        draft.write_bytes(made)
-        os.link(draft, out)
-    except OSError as fault:
-        raise Fault(f"the output can't be written: {type(fault).__name__}") from None
-    finally:
-        draft.unlink(missing_ok=True)
-
-
-def main(args: list[str]) -> None:
-    if len(args) != 4:
-        raise Fault("usage: model.py RECIPE LEARN ASK SCORES")
-    recipe, learn, ask, out = map(Path, args)
-    kind, params, columns = read(recipe)
-    scores = scored(kind, params, numbers(learn, [*columns, LABEL]), numbers(ask, columns))
-    if not all(np.isfinite(column).all() for column in scores.values()):
+        table = pq.read_table(io.BytesIO(given))
+        recipe = pq.read_metadata(io.BytesIO(given)).metadata[b"recipe"]
+    except (OSError, pa.ArrowException, KeyError, TypeError) as fault:
+        raise Fault(f"the table can't be read, or has no recipe: {type(fault).__name__}") from None
+    found = scored(*read(recipe), *rows(table))
+    if not all(np.isfinite(column).all() for column in found.values()):
         raise Fault("a score is no number")
-    pq.write_table(pa.table(scores), made := io.BytesIO())
-    save(out, made.getvalue())
+    pq.write_table(pa.table(found), made := io.BytesIO())
+    return made.getvalue()
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    scores.write(main(sys.stdin.buffer.read()))
+    scores.close()
