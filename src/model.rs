@@ -14,7 +14,7 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterProperties};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use uuid::Uuid;
 
 use crate::{
@@ -192,6 +192,10 @@ struct Written {
     /// The recipe that they are from.
     #[serde(skip_serializing_if = "Option::is_none")]
     recipe: Option<String>,
+    /// What else that engine wrote. It is passed over, but nothing may be there twice. Being here also makes the file an
+    /// object: a list of the same values is none.
+    #[serde(flatten, skip_serializing, deserialize_with = "once")]
+    _more: BTreeMap<String, IgnoredAny>,
 }
 
 /// One number for each stock.
@@ -209,6 +213,7 @@ pub fn write_scores(path: &Path, day: &str, scores: Scores, recipe: &str) -> Res
         predicted_alpha: Named(scores.alpha),
         predicted_alpha_std: scores.spread.map(Named),
         recipe: Some(recipe.into()),
+        _more: BTreeMap::new(),
     };
     save(path, &serde_json::to_vec(&written)?)
 }
@@ -261,8 +266,17 @@ mod tests {
         assert!(read(r#"{"A": 1.0, "B": 2.0}"#).is_ok());
         assert!(read(r#"{"A": 1.0, "A": 2.0}"#).is_err());
         assert!(read(r#"{"A": 1.0, " ": 2.0}"#).is_err());
+        assert!(read(r#"["A", 1.0]"#).is_err());
+        // What only today's engine writes is passed over, but not twice.
+        assert!(read(r#"{"A": 1.0}, "slot": "one""#).is_ok());
+        assert!(read(r#"{"A": 1.0}, "slot": "one", "slot": "two""#).is_err());
+        assert!(read(r#"{"A": 1.0}, "predicted_alpha": {"A": 2.0}"#).is_err());
         let fault = read(r#"{"A": "secret"}"#).unwrap_err().to_string();
         assert!(!fault.contains("secret"), "{fault}");
+        // The right values in the right order, but nobody says which is which.
+        let list = format!(r#"["{SCHEMA}", "2026-03-02", {{"A": 1.0}}, null, "one"]"#);
+        std::fs::write(&file, list).unwrap();
+        assert!(read_scores(&file, "2026-03-02").is_err());
         std::fs::remove_file(file).unwrap();
     }
 
@@ -286,6 +300,21 @@ mod tests {
         assert!(write_scores(&file, "2026-03-02", scores(0.2, "A"), "one").is_err());
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
         assert_eq!(read_scores(&file, "2026-03-02").unwrap(), scores(0.1, "A"));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn what_an_interrupted_run_left_blocks_a_later_one_with_its_process_id() {
+        let folder = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("scores");
+        // This run is the later one, and the earlier one had the same process id and broke off while it wrote.
+        let left = folder.join(format!("scores.partial-{}", std::process::id()));
+        std::fs::write(&left, "half").unwrap();
+        save(&file, b"whole").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"whole");
+        // Another run may still be writing it.
+        assert_eq!(std::fs::read(&left).unwrap(), b"half");
         std::fs::remove_dir_all(folder).unwrap();
     }
 
