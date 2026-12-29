@@ -1,10 +1,10 @@
 //! Takes the stops off a holding before it is sold, and keeps one on what is held.
 //!
-//! Both look at orders and holdings of one moment, do what is missing, and look again until nothing is. So what happens
-//! meanwhile, such as a stop that is filled while it is being cancelled, is seen in the next look and needs no case of
-//! its own.
+//! Both look at orders and holdings of one moment, do one thing that is missing, and look again until nothing is. All that
+//! they know is in that look: which stops are open, confirmed or about to end. So what happens meanwhile, or what an
+//! earlier call left behind, needs no memory and no case of its own.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use super::{Broker, Key, Kind, Known, Ticket, settled};
 use crate::{
@@ -13,25 +13,41 @@ use crate::{
     stops::{Holdings, Stop, stops},
 };
 
-/// Ends each open stop of ours on `name` and returns what is held then. Has it a stop still, it is a fault, and nothing
-/// may be sold: both could sell the same shares.
+/// Ends each open stop of ours on `name` and returns what is held then and no other order sells. Has it a stop still, it
+/// is a fault, and nothing may be sold: both could sell the same shares.
 pub fn free(broker: &mut dyn Broker, name: &str, pause: &mut dyn FnMut(), tries: usize) -> Result<u64, Fault> {
-    for _ in 0..=tries {
+    loop {
         let (answer, held) = look(broker, pause, tries)?;
-        let mut open = open_stops(&answer, name).peekable();
-        if open.peek().is_none() {
-            return Ok(held.get(name).copied().unwrap_or(0));
+        let open: Vec<Key> = open_stops(&answer, name).cloned().collect();
+        if open.is_empty() {
+            let sold = other_sells(&answer).get(name).copied().unwrap_or(0);
+            return Ok(held.get(name).copied().unwrap_or(0).saturating_sub(sold));
         }
-        for key in open {
-            broker.cancel(key)?;
+        end(broker, &open, pause, tries)?;
+    }
+}
+
+/// Asks stops to end, and waits until the broker says that they have. One that can't be asked doesn't keep the others.
+fn end(broker: &mut dyn Broker, stops: &[Key], pause: &mut dyn FnMut(), tries: usize) -> Result<(), Fault> {
+    stops.iter().map(|key| broker.cancel(key)).fold(Ok(()), Result::and)?;
+    for _ in 0..=tries {
+        let (answer, _) = look(broker, pause, tries)?;
+        if !stops
+            .iter()
+            .any(|key| open_stops(&answer, &key.name).any(|open| open == key))
+        {
+            return Ok(());
         }
         pause();
     }
-    Err(Fault::Rule("a stop is still open".into()))
+    Err(Fault::Rule("a stop doesn't end".into()))
 }
 
-/// Gives each holding one stop of `day` for the shares that no other order sells. Returns the names without one: there is
-/// no price for it, or the broker refused it.
+/// Gives each holding one stop of `day` for the shares that no other order sells. Returns the names without it: there is
+/// no price for it, or the broker didn't take or confirm it, or an old one is still about to end.
+///
+/// Stops that could sell shares twice end first. A harmless old one ends only while every holding has a stop, old or new,
+/// that the broker confirmed and that isn't about to end. So a broker which takes none leaves one more without at most.
 pub fn protect(
     broker: &mut dyn Broker,
     day: &str,
@@ -40,33 +56,21 @@ pub fn protect(
     pause: &mut dyn FnMut(),
     tries: usize,
 ) -> Result<Vec<String>, Fault> {
-    // Names whose last stop we placed and didn't ask to end.
+    // One new stop for a name in a call, so that a broker which refuses it isn't asked for ever.
     let mut placed = BTreeSet::new();
-    for _ in 0..=tries {
+    loop {
         let (answer, held) = look(broker, pause, tries)?;
         let changes = stops(&holdings(day, below, held, prices, &answer))?;
-        let (refused, place): (Vec<_>, Vec<_>) = changes
-            .place
-            .into_iter()
-            .partition(|of| placed.contains(&of.name) && refused(&answer, day, &of.name));
-        let old: Vec<String> = changes.cancel.into_iter().chain(changes.replace).collect();
-        if old.is_empty() && place.is_empty() {
-            let refused = refused.into_iter().map(|of| of.name);
-            return Ok(changes.without.into_iter().chain(refused).collect());
-        }
-        for text in &old {
-            let key = Key::read(text).ok_or_else(|| Fault::Input("a stop has no key of ours".into()))?;
-            broker.cancel(&key)?;
-            placed.remove(&key.name);
+        if !changes.cancel.is_empty() {
+            end(broker, &read(&changes.cancel)?, pause, tries)?;
+            continue;
         }
         // Where a stop is still open, the next one waits until it has ended.
-        for of in place {
-            if open_stops(&answer, &of.name).next().is_some() {
-                continue;
-            }
+        let free = |name: &String| !placed.contains(name) && open_stops(&answer, name).next().is_none();
+        if let Some(of) = changes.place.iter().find(|of| free(&of.name)) {
             let key = Key {
                 day: day.to_owned(),
-                kind: Kind::Stop(last(&answer, day, &of.name).map_or(0, |(number, _)| number) + 1),
+                kind: Kind::Stop(last(&answer, day, &of.name) + 1),
                 name: of.name.clone(),
             };
             broker.place(&Ticket {
@@ -75,11 +79,34 @@ pub fn protect(
                 stop: Some(of.price),
                 sized: of.price,
             })?;
-            placed.insert(of.name);
+            placed.insert(of.name.clone());
+            continue;
         }
-        pause();
+        let ours = |(key, of): &&(Option<Key>, Known)| of.open && key.as_ref().is_some_and(|key| key.kind.is_stop());
+        let (sure, doubtful): (Vec<_>, Vec<_>) = answer
+            .iter()
+            .filter(ours)
+            .partition(|(_, of)| of.confirmed && !of.ending);
+        let mut lacking: BTreeSet<String> = doubtful.into_iter().map(|(_, of)| of.order.name.clone()).collect();
+        let wanted = changes.place.iter().map(|of| &of.name).chain(&changes.without);
+        let mut bare = wanted
+            .clone()
+            .filter(|name| !sure.iter().any(|(_, of)| of.order.name == **name));
+        if lacking.is_empty() && bare.next().is_none() {
+            let old = read(&changes.replace)?;
+            if let Some(key) = old.iter().find(|key| !placed.contains(&key.name)) {
+                end(broker, std::slice::from_ref(key), pause, tries)?;
+                continue;
+            }
+        }
+        lacking.extend(wanted.cloned());
+        return Ok(lacking.into_iter().collect());
     }
-    Err(Fault::Rule("the stops don't become what they should be".into()))
+}
+
+fn read(stops: &[String]) -> Result<Vec<Key>, Fault> {
+    let keys: Option<Vec<Key>> = stops.iter().map(|text| Key::read(text)).collect();
+    keys.ok_or_else(|| Fault::Input("a stop has no key of ours".into()))
 }
 
 /// Each order that the broker knows, with its key if it is ours.
@@ -97,46 +124,43 @@ fn open_stops<'a>(answer: &'a Answer, name: &'a str) -> impl Iterator<Item = &'a
     ours.filter(move |key| key.name == name && key.kind.is_stop())
 }
 
-/// The last stop of this day and its number. The answer also has those that ended, so no key goes twice.
-fn last<'a>(answer: &'a Answer, day: &str, name: &str) -> Option<(u32, &'a Known)> {
-    let ours = answer.iter().filter_map(|(key, of)| Some((key.as_ref()?, of)));
-    let numbers = ours.filter_map(|(key, of)| match key.kind {
-        Kind::Stop(number) if key.day == day && key.name == name => Some((number, of)),
+/// The number of the day's last stop, or 0. The answer also has those that ended, so no key goes twice.
+fn last(answer: &Answer, day: &str, name: &str) -> u32 {
+    let ours = answer.iter().filter_map(|(key, _)| key.as_ref());
+    let numbers = ours.filter_map(|key| match key.kind {
+        Kind::Stop(number) if key.day == day && key.name == name => Some(number),
         _ => None,
     });
-    numbers.max_by_key(|(number, _)| *number)
-}
-
-/// Whether the last stop ended without having sold anything. One that sold may be followed by another.
-fn refused(answer: &Answer, day: &str, name: &str) -> bool {
-    last(answer, day, name).is_none_or(|(_, of)| !of.open && of.filled == 0)
+    numbers.max().unwrap_or(0)
 }
 
 fn holdings(day: &str, below: f64, held: ByName<u64>, prices: &ByName<f64>, answer: &Answer) -> Holdings {
-    let mut all = Holdings {
+    let ours = answer.iter().filter(|(_, of)| of.open);
+    let ours = ours.filter_map(|(key, of)| Some((key.as_ref().filter(|key| key.kind.is_stop())?, of)));
+    let stops = ours.map(|(key, of)| Stop {
+        id: of.key.clone(),
+        name: key.name.clone(),
+        day: key.day.clone(),
+        shares: of.order.shares - of.filled,
+    });
+    Holdings {
         day: day.to_owned(),
         below,
         held,
         prices: prices.clone(),
-        other_sells: BTreeMap::new(),
-        stops: Vec::new(),
-    };
+        other_sells: other_sells(answer),
+        stops: stops.collect(),
+    }
+}
+
+/// The shares of each name that open orders still sell, without our stops.
+fn other_sells(answer: &Answer) -> ByName<u64> {
+    let mut all = ByName::new();
     for (key, of) in answer {
-        if !of.open || of.order.side != Side::Sell {
-            continue;
-        }
-        let shares = of.order.shares - of.filled;
-        match key {
-            Some(key) if key.kind.is_stop() => all.stops.push(Stop {
-                id: of.key.clone(),
-                name: key.name.clone(),
-                day: key.day.clone(),
-                shares,
-            }),
-            _ => {
-                let others = all.other_sells.entry(of.order.name.clone()).or_default();
-                *others = others.saturating_add(shares);
-            }
+        let stop = key.as_ref().is_some_and(|key| key.kind.is_stop());
+        if of.open && of.order.side == Side::Sell && !stop {
+            let shares: &mut u64 = all.entry(of.order.name.clone()).or_default();
+            *shares = shares.saturating_add(of.order.shares - of.filled);
         }
     }
     all
@@ -146,7 +170,7 @@ fn holdings(day: &str, below: f64, held: ByName<u64>, prices: &ByName<f64>, answ
 mod tests {
     use super::*;
     use crate::{
-        broker::{Account, pretend::Pretend},
+        broker::{Account, journal::Journal, logged::Logged, pretend::Pretend},
         orders::Order,
     };
 
@@ -163,6 +187,10 @@ mod tests {
         /// With each answer of `held`, so many shares of the open order that isn't a stop are filled just before it.
         fills: Vec<u64>,
         others: Vec<Known>,
+        /// It joins the others once we have placed something or asked it to end.
+        joins: Option<Known>,
+        /// It takes no new order.
+        deaf: bool,
     }
 
     impl Broker for Busy {
@@ -190,15 +218,22 @@ mod tests {
                 *left = left.saturating_sub(1);
             }
             let mut orders = self.inner.orders()?;
+            for of in &mut orders {
+                of.ending = self.ending.iter().any(|(key, _)| key.text() == of.key);
+            }
             orders.extend(self.others.clone());
             Ok(orders)
         }
 
         fn place(&mut self, ticket: &Ticket) -> Result<(), Fault> {
+            if self.deaf {
+                return Err(Fault::Rule("the broker takes no order".into()));
+            }
             let name = &ticket.key.name;
             let orders = self.inner.orders()?;
             let mut stops = orders.iter().filter(|of| of.open && of.stop.is_some());
             assert!(!stops.any(|of| of.order.name == *name), "two stops of {name} at once");
+            self.others.extend(self.joins.take());
             self.inner.place(ticket)
         }
 
@@ -206,6 +241,7 @@ mod tests {
             if let Some(at) = self.falls {
                 self.inner.price(&key.name, at)?;
             }
+            self.others.extend(self.joins.take());
             self.ending.push((key.clone(), self.late));
             Ok(())
         }
@@ -222,6 +258,8 @@ mod tests {
             falls: None,
             fills: Vec::new(),
             others: Vec::new(),
+            joins: None,
+            deaf: false,
         })
     }
 
@@ -283,22 +321,159 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_stop_of_somebody_else_stays_and_its_shares_are_not_sold_twice() -> Result<(), Fault> {
-        let mut broker = busy()?;
-        broker.others.push(Known {
+    /// An order of somebody else.
+    fn sells(name: &str, stop: Option<f64>) -> Known {
+        Known {
             key: "somebody".into(),
             order: Order {
-                name: "AAA".into(),
+                name: name.into(),
                 side: Side::Sell,
                 shares: 4,
             },
-            stop: Some(80.0),
+            stop,
             filled: 0,
             average: 0.0,
             open: true,
             confirmed: true,
-        });
+            ending: false,
+        }
+    }
+
+    #[test]
+    fn shares_that_somebody_else_sells_are_sold_twice() -> Result<(), Fault> {
+        let mut broker = busy()?;
+        place(&mut broker, DAY, Kind::Stop(1), 6)?;
+        broker.others.push(sells("AAA", None));
+        assert_eq!(free(&mut broker, "AAA", &mut || {}, 3)?, 6);
+        // One that comes while the stop of another name is placed.
+        let mut broker = busy()?;
+        broker.inner = Pretend::new("PAPER", 1000.0, [("AAA".to_owned(), 10), ("BBB".to_owned(), 10)].into());
+        let prices: ByName<f64> = [("AAA".to_owned(), 100.0), ("BBB".to_owned(), 100.0)].into();
+        for name in prices.keys() {
+            broker.inner.price(name, 100.0)?;
+        }
+        broker.joins = Some(sells("BBB", None));
+        assert!(protect(&mut broker, DAY, 0.2, &prices, &mut || {}, 5)?.is_empty());
+        let shares: Vec<u64> = open(&mut broker)?.into_iter().map(|(_, shares)| shares).collect();
+        assert_eq!(shares, [10, 6]);
+        Ok(())
+    }
+
+    const BEFORE: &str = "2026-03-05";
+
+    fn stop_of(name: &str, number: u32, shares: u64) -> Ticket {
+        Ticket {
+            key: Key {
+                day: BEFORE.into(),
+                name: name.into(),
+                kind: Kind::Stop(number),
+            },
+            shares,
+            stop: Some(80.0),
+            sized: 100.0,
+        }
+    }
+
+    /// Ten shares each of AAA and BBB at 100, each with a stop of the day before.
+    fn two() -> Result<Busy, Fault> {
+        let mut broker = busy()?;
+        for name in ["AAA", "BBB"] {
+            broker.inner.held.insert(name.into(), 10);
+            broker.inner.price(name, 100.0)?;
+            broker.inner.place(&stop_of(name, 1, 10))?;
+        }
+        Ok(broker)
+    }
+
+    fn both(broker: &mut dyn Broker) -> Result<Vec<String>, Fault> {
+        let prices = [("AAA".to_owned(), 100.0), ("BBB".to_owned(), 100.0)].into();
+        protect(broker, DAY, 0.2, &prices, &mut || {}, 5)
+    }
+
+    #[test]
+    fn two_holdings_are_without_a_stop_at_once() -> Result<(), Fault> {
+        // The first old stop doesn't end.
+        let mut broker = two()?;
+        broker.late = 100;
+        assert!(both(&mut broker).is_err());
+        assert_eq!(broker.ending.len(), 1);
+        // The next call doesn't know that it was asked to, and there is no price for a new one any more.
+        let prices = [("BBB".to_owned(), 100.0)].into();
+        assert_eq!(protect(&mut broker, DAY, 0.2, &prices, &mut || {}, 5)?, ["AAA", "BBB"]);
+        assert_eq!(broker.ending.len(), 1);
+        // The first new stop is refused.
+        let mut broker = two()?;
+        broker.inner.refused.insert("AAA".into());
+        assert_eq!(both(&mut broker)?, ["AAA", "BBB"]);
+        assert_eq!(open(&mut broker)?.len(), 1);
+        // And there is no price for another one in the next call.
+        let prices = [("BBB".to_owned(), 100.0)].into();
+        assert_eq!(protect(&mut broker, DAY, 0.2, &prices, &mut || {}, 5)?, ["AAA", "BBB"]);
+        assert_eq!(open(&mut broker)?.len(), 1);
+        // There is no price for a new one.
+        let mut broker = two()?;
+        let lacking = protect(&mut broker, DAY, 0.2, &ByName::new(), &mut || {}, 5)?;
+        assert_eq!(lacking, ["AAA", "BBB"]);
+        assert_eq!(open(&mut broker)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_that_nobody_confirmed_counts_as_one() -> Result<(), Fault> {
+        let folder = std::env::temp_dir().join(format!("ne-crucible-protect-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder)?;
+        let journal = Journal::open(&folder, DAY)?;
+        let mut broker = two()?;
+        broker.deaf = true;
+        for _ in 0..2 {
+            let mut logged = Logged {
+                broker: &mut broker,
+                journal: &journal,
+                run: "run",
+            };
+            assert_eq!(both(&mut logged)?, ["AAA", "BBB"]);
+            assert_eq!(open(&mut broker)?.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_that_fits_again_while_it_ends_is_not_replaced() -> Result<(), Fault> {
+        let mut broker = busy()?;
+        broker.late = 2;
+        place(&mut broker, DAY, Kind::Stop(1), 6)?;
+        broker.joins = Some(sells("AAA", None));
+        assert!(protected(&mut broker)?.is_empty());
+        assert_eq!(open(&mut broker)?, stop(DAY, 2, 6));
+        Ok(())
+    }
+
+    #[test]
+    fn stops_that_sell_shares_twice_stay_because_no_new_one_can_go() -> Result<(), Fault> {
+        let mut broker = two()?;
+        broker.deaf = true;
+        broker.inner.held.insert("BBB".into(), 4);
+        broker.inner.held.insert("CCC".into(), 10);
+        broker.inner.price("CCC", 100.0)?;
+        for number in [1, 2] {
+            broker.inner.place(&stop_of("CCC", number, 5))?;
+        }
+        assert!(both(&mut broker).is_err(), "the broker takes no order");
+        let left: Vec<u64> = open(&mut broker)?.into_iter().map(|(_, shares)| shares).collect();
+        assert_eq!(left, [10, 5]);
+        // One that doesn't end doesn't keep the others either.
+        let mut broker = two()?;
+        broker.late = 100;
+        broker.inner.held.clear();
+        assert!(both(&mut broker).is_err());
+        assert_eq!(broker.ending.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_of_somebody_else_stays_and_its_shares_are_not_sold_twice() -> Result<(), Fault> {
+        let mut broker = busy()?;
+        broker.others.push(sells("AAA", Some(80.0)));
         assert!(protected(&mut broker)?.is_empty());
         assert_eq!(open(&mut broker)?, stop(DAY, 1, 6));
         assert!(broker.ending.is_empty());
@@ -343,6 +518,8 @@ mod tests {
         // The price is under the stop already, so it sells all 10 at once. Then the buy is filled.
         broker.inner.price("AAA", 70.0)?;
         broker.fills = vec![0, 5];
+        // They get it with the next call.
+        assert_eq!(protected(&mut broker)?, ["AAA"]);
         assert!(protected(&mut broker)?.is_empty());
         let stops: Vec<u64> = broker
             .inner
@@ -372,6 +549,7 @@ mod tests {
                 average: 80.0,
                 open: true,
                 confirmed: true,
+                ending: false,
             });
             assert!(protected(&mut broker).is_err());
             assert!(broker.ending.is_empty() && open(&mut broker)?.is_empty());

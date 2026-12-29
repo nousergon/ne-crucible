@@ -150,6 +150,8 @@ pub struct Known {
     pub open: bool,
     /// False if only we know of it: it may have gone or not, and a person must look.
     pub confirmed: bool,
+    /// Whether its end was asked for. While it is open it can still be filled.
+    pub ending: bool,
 }
 
 impl Known {
@@ -172,7 +174,8 @@ impl Known {
 /// Every answer is about this moment. An answer that isn't whole is a fault, never a shorter list.
 pub trait Broker {
     fn account(&mut self) -> Result<Account, Fault>;
-    /// Whole shares. A name sold short or a part of a share is a fault.
+    /// Whole shares, after each fill that `orders` shows. If the broker is slower to change the holding than the order,
+    /// this waits. A name sold short or a part of a share is a fault.
     fn held(&mut self) -> Result<ByName<u64>, Fault>;
     /// The last prices. A name without one is missing.
     fn prices(&mut self, names: &BTreeSet<String>) -> Result<ByName<f64>, Fault>;
