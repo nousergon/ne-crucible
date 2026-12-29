@@ -1,6 +1,6 @@
 //! Compares each answer of the broker with the last and tells the trading day only what is new.
 
-use super::{Key, Kind, Known};
+use super::Known;
 use crate::{Fault, orders::ByName, trading_day::TradingDay};
 
 /// The orders of one day at the broker, as the last answer had them. `TradingDay` must know each buy and sell already,
@@ -23,19 +23,18 @@ impl Follow {
     /// Tells `to` each new fill of our buys and sells of this day, and the end of each. Whether anything of ours is
     /// new, also of a stop, is the answer. After a fault the two no longer agree, and the run must end.
     pub fn tell(&mut self, known: &[Known], to: &mut TradingDay) -> Result<bool, Fault> {
-        let ours = |of: &&Known| Key::read(&of.key).is_some_and(|key| key.day == self.day);
-        let now: ByName<Known> = known
-            .iter()
-            .filter(ours)
-            .map(|of| (of.key.clone(), of.clone()))
-            .collect();
+        let mut now: ByName<Known> = ByName::new();
+        for of in known {
+            if of.ours()?.is_some_and(|key| key.day == self.day) {
+                now.insert(of.key.clone(), of.clone());
+            }
+        }
         if let Some(gone) = self.last.keys().find(|key| !now.contains_key(*key)) {
             return Err(Fault::Input(format!("the broker no longer knows {gone}")));
         }
         for (key, of) in &now {
             let before = self.last.get(key);
-            let stop = Key::read(key).is_none_or(|key| matches!(key.kind, Kind::Stop(_)));
-            if stop || before == Some(of) {
+            if of.stop.is_some() || before == Some(of) {
                 continue;
             }
             let wrong = |what: &str| Fault::Input(format!("{key}: {what}"));
@@ -63,6 +62,7 @@ impl Follow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::Key;
     use crate::{
         broker::{Broker, Ticket, pretend::Pretend},
         orders::{Order, Side},

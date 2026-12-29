@@ -10,6 +10,7 @@ use super::{
     follow::Follow,
     journal::{Journal, Written},
     protect::{free, protect},
+    settled,
     summary::{self, Row},
 };
 use crate::{
@@ -145,35 +146,23 @@ impl Desk<'_> {
 
     /// The cash before today's first order, and the orders of the same moment.
     fn start(&mut self, written: &[Written]) -> Result<(f64, Vec<Known>), Fault> {
-        let mut before = self.broker.orders()?;
-        for _ in 0..=self.set.tries {
-            let mut cash = self.broker.account()?.cash;
-            let known = self.broker.orders()?;
-            let same = before.len() == known.len() && known.iter().all(|of| before.contains(of));
-            if !same {
-                // One was filled between the questions, and nobody knows whether the cash has it.
-                before = known;
-                self.world.pause();
-                continue;
+        let mut pause = || self.world.pause();
+        let (known, account) = settled(self.broker, |broker| broker.account(), &mut pause, self.set.tries)?;
+        let mut cash = account.cash;
+        for of in known.iter().filter(|of| self.traded(of)) {
+            if written.iter().all(|written| written.key != of.key) {
+                return Err(Fault::Rule(format!("{} went and isn't written down", of.key)));
             }
-            for of in known.iter().filter(|of| self.traded(of)) {
-                if written.iter().all(|written| written.key != of.key) {
-                    return Err(Fault::Rule(format!("{} went and isn't written down", of.key)));
-                }
-                if of.filled > 0 && !(of.average.is_finite() && of.average > 0.0) {
-                    return Err(Fault::Input(format!("nobody knows what {} cost", of.key)));
-                }
-                let paid = of.filled as f64 * of.average;
-                cash += match of.order.side {
-                    Side::Buy => paid,
-                    Side::Sell => -paid,
-                };
+            if of.filled > 0 && !(of.average.is_finite() && of.average > 0.0) {
+                return Err(Fault::Input(format!("nobody knows what {} cost", of.key)));
             }
-            return Ok((cash, known));
+            let paid = of.filled as f64 * of.average;
+            cash += match of.order.side {
+                Side::Buy => paid,
+                Side::Sell => -paid,
+            };
         }
-        Err(Fault::Rule(
-            "the orders don't stay the same long enough to count the cash".into(),
-        ))
+        Ok((cash, known))
     }
 
     /// Whether it is a buy or a sell of ours of this day. Stops aren't.
