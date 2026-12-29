@@ -1,4 +1,4 @@
-//! The two files shared with the Python model: the features it reads and the scores it writes back.
+//! The files that go from one step to the next: a day's features, its scores, and tables for the model program.
 
 use std::{
     collections::BTreeMap,
@@ -14,7 +14,7 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterProperties};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Fault,
@@ -112,32 +112,44 @@ pub fn write_features(path: &Path, features: &Features, companies: &BTreeMap<Str
         fields.push(Field::new(name, DataType::Float64, true));
         arrays.push(Arc::new(Float64Array::from(values)));
     }
-    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
-        .map_err(|_| Fault::Input("the features table can't be formed".into()))?;
-    // Made in memory, so that only the disk can fail below, and its error says which kind it is.
-    let properties = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
-    let table = || {
+    save(path, &parquet(fields, arrays)?)
+}
+
+/// A table for the model program: these columns of numbers, all of one length.
+pub fn numbers(columns: &[(&str, Vec<f64>)]) -> Result<Vec<u8>, Fault> {
+    let field = |(name, _): &(&str, Vec<f64>)| Field::new(*name, DataType::Float64, false);
+    let array = |(_, values): &(&str, Vec<f64>)| Arc::new(Float64Array::from(values.clone())) as ArrayRef;
+    parquet(columns.iter().map(field).collect(), columns.iter().map(array).collect())
+}
+
+pub(crate) fn parquet(fields: Vec<Field>, arrays: Vec<ArrayRef>) -> Result<Vec<u8>, Fault> {
+    let made = || {
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?;
+        let properties = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
         let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties))?;
         writer.write(&batch)?;
         writer.into_inner()
     };
-    let table = table().map_err(|_| Fault::Input("the features can't be written as Parquet".into()))?;
-    // Written beside the target first and linked in whole, so a failed write leaves nothing that blocks a retry,
-    // and a file already at the target is still never replaced.
+    made().map_err(|_| Fault::Input("a table can't be formed".into()))
+}
+
+/// Written beside the target first and linked in whole, so a failed write leaves nothing that blocks a retry, and a file
+/// already at the target is never replaced.
+pub fn save(path: &Path, content: &[u8]) -> Result<(), Fault> {
     let mut partial = path.as_os_str().to_owned();
     partial.push(format!(".partial-{}", std::process::id()));
     let partial = std::path::PathBuf::from(partial);
     // Only a partial file this call created is ever removed.
-    let unwritten = |fault: io::Error| Fault::Input(format!("the features can't be written: {:?}", fault.kind()));
+    let unwritten = |fault: io::Error| Fault::Input(format!("a file can't be written: {:?}", fault.kind()));
     let file = File::create_new(&partial).map_err(unwritten)?;
-    let written = put(file, &table)
+    let written = put(file, content)
         .and_then(|()| std::fs::hard_link(&partial, path))
         .map_err(unwritten);
     match (written, std::fs::remove_file(&partial)) {
         (Ok(()), removed) => removed.map_err(unwritten),
         (Err(fault), Ok(())) => Err(fault),
         (Err(fault), Err(left)) => Err(Fault::Input(format!(
-            "{fault}; and a partial file beside them is left behind: {:?}",
+            "{fault}; and a partial file beside it is left behind: {:?}",
             left.kind()
         ))),
     }
@@ -155,18 +167,34 @@ pub struct Scores {
     pub spread: Option<BTreeMap<String, f64>>,
 }
 
+/// The scores' file. Whoever reads it finds more in the ones that the engine this replaces wrote.
+#[derive(Serialize, Deserialize)]
+struct Written {
+    schema_version: String,
+    trading_day: String,
+    predicted_alpha: BTreeMap<String, f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    predicted_alpha_std: Option<BTreeMap<String, f64>>,
+}
+
+const SCHEMA: &str = "arm_predictions.v1";
+
+/// Writes the scores for `day` where `read_scores` reads them, and never over others.
+pub fn write_scores(path: &Path, day: &str, scores: Scores) -> Result<(), Fault> {
+    let written = Written {
+        schema_version: SCHEMA.into(),
+        trading_day: day.into(),
+        predicted_alpha: scores.alpha,
+        predicted_alpha_std: scores.spread,
+    };
+    save(path, &serde_json::to_vec(&written)?)
+}
+
 /// Reads the model's scores for `day`. A file for another day, a missing or non-finite alpha, or a spread
 /// that doesn't cover exactly the scored names is refused, never filled in.
 pub fn read_scores(path: &Path, day: &str) -> Result<Scores, Fault> {
-    #[derive(Deserialize)]
-    struct File {
-        schema_version: String,
-        trading_day: String,
-        predicted_alpha: BTreeMap<String, f64>,
-        predicted_alpha_std: Option<BTreeMap<String, f64>>,
-    }
-    let file: File = serde_json::from_slice(&std::fs::read(path)?)?;
-    if file.schema_version != "arm_predictions.v1" {
+    let file: Written = serde_json::from_slice(&std::fs::read(path)?)?;
+    if file.schema_version != SCHEMA {
         return Err(Fault::Input("the scores are not arm_predictions.v1".into()));
     }
     if file.trading_day != day {

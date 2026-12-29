@@ -4,8 +4,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::Fault;
 
-/// The exchange's full-day closures from 2025 to 2032. A date outside those years is refused, never guessed.
-const HOLIDAYS: [&str; 80] = [
+/// The exchange's full-day closures from 2024 to 2032. A date outside those years is refused, never guessed.
+const HOLIDAYS: [&str; 90] = [
+    "2024-01-01",
+    "2024-01-15",
+    "2024-02-19",
+    "2024-03-29",
+    "2024-05-27",
+    "2024-06-19",
+    "2024-07-04",
+    "2024-09-02",
+    "2024-11-28",
+    "2024-12-25",
     "2025-01-01",
     "2025-01-09",
     "2025-01-20",
@@ -87,7 +97,7 @@ const HOLIDAYS: [&str; 80] = [
     "2032-11-25",
     "2032-12-24",
 ];
-const FIRST_YEAR: i64 = 2025;
+const FIRST_YEAR: i64 = 2024;
 const LAST_YEAR: i64 = 2032;
 
 /// A calendar date, as days since 1970-01-01.

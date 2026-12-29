@@ -1,4 +1,4 @@
-//! `ne-crucible compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY...` or `write-features DAY_FOLDER OUT_FILE`: builds each recorded day's book, features,
+//! `ne-crucible compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY...` or `write-features DAY_FOLDER OUT_FILE`, or `score ARCHIVE RECIPES NAME DAY`: builds each recorded day's book, features,
 //! universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
 //! line per day and exits with 0 if every day is the same, 1 if at least one day differs and every day was built,
 //! or 2 if at least one day was not built or the arguments are wrong. `ne-crucible account` reads the account at the
@@ -9,8 +9,10 @@ use std::{collections::BTreeMap, error::Error, io, path::Path, process::ExitCode
 use ne_crucible::{
     PRODUCT,
     broker::ib::{Holding, Reader},
+    calendar::Date,
     collected,
     features::{self, Bar, Company},
+    learn::Archive,
     model,
     portfolio::Day,
     rankings, recorded,
@@ -21,9 +23,11 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | account";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | score ARCHIVE RECIPES NAME DAY | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
+/// The folder of `model.py`, with its Python installed there by `uv sync --locked`. Operator configuration.
+const MODEL: &str = "NE_CRUCIBLE_MODEL";
 /// Where the broker's gateway listens, the number of this program there, and the account. Operator configuration.
 const GATEWAY: &str = "NE_CRUCIBLE_GATEWAY";
 const GATEWAY_CLIENT: &str = "NE_CRUCIBLE_GATEWAY_CLIENT";
@@ -370,6 +374,14 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
         [command, store, day, out] if command == "write-features" => {
             let of = collected::day(Path::new(store), day)?;
             write_features(day, &of.bars, &of.companies, Path::new(out))?;
+            return Ok(Outcome::Same);
+        }
+        [command, archive, recipes, name, day] if command == "score" => {
+            let start = Instant::now();
+            let program = setting(MODEL)?;
+            let archive = Archive::new(Path::new(archive), Path::new(recipes), Path::new(&program));
+            let done = archive.score(name, Date::parse(day)?)?;
+            info!(day, scored = ?done.scored, learned = ?done.learned, ms = start.elapsed().as_millis(), "scored");
             return Ok(Outcome::Same);
         }
         _ => (),
