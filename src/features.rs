@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::Fault;
+use crate::{Fault, company};
 
 const BETA: usize = 60;
 const RESIDUAL_WINDOW: usize = 252;
@@ -98,18 +98,18 @@ pub const PILLARS: [(&str, &[Component]); 7] = [
     (
         "quality_pillar_pct",
         &[
-            ("roe_ratio", 0.30, false),
-            ("debt_to_equity_div2_ratio", 0.25, true),
-            ("gross_margin_ratio", 0.25, false),
-            ("current_ratio_div3_ratio", 0.20, false),
+            (company::RETURN_ON_EQUITY, 0.30, false),
+            (company::DEBT_TO_EQUITY, 0.25, true),
+            (company::GROSS_MARGIN, 0.25, false),
+            (company::CURRENT_RATIO, 0.20, false),
         ],
     ),
     (
         "value_pillar_pct",
         &[
-            ("pe_div30_ratio", 0.40, true),
-            ("pb_div5_ratio", 0.30, true),
-            ("fcf_yield_ratio", 0.30, false),
+            (company::PRICE_TO_EARNINGS, 0.40, true),
+            (company::PRICE_TO_BOOK, 0.30, true),
+            (company::FREE_CASH_YIELD, 0.30, false),
         ],
     ),
     (
@@ -125,17 +125,17 @@ pub const PILLARS: [(&str, &[Component]); 7] = [
     (
         "growth_pillar_pct",
         &[
-            ("revenue_growth_3y_ratio", 0.30, false),
-            ("eps_growth_3y_ratio", 0.30, false),
+            (company::REVENUE_GROWTH, 0.30, false),
+            (company::EARNINGS_GROWTH, 0.30, false),
             ("sustainable_growth_rate_ratio", 0.25, false),
-            ("capex_growth_5y_ratio", 0.15, false),
+            (company::INVESTMENT_GROWTH, 0.15, false),
         ],
     ),
     (
         "stewardship_pillar_pct",
         &[
-            ("payout_ratio", 0.35, true),
-            ("capex_growth_5y_ratio", 0.35, false),
+            (company::PAYOUT, 0.35, true),
+            (company::INVESTMENT_GROWTH, 0.35, false),
             ("institutional_accumulation_raw", 0.30, false),
         ],
     ),
@@ -156,22 +156,6 @@ pub const PILLARS: [(&str, &[Component]); 7] = [
             ("return_60d_log_return", 0.15, false),
         ],
     ),
-];
-
-/// The company inputs passed through as they are.
-pub const COMPANY_COLUMNS: [&str; 12] = [
-    "roe_ratio",
-    "debt_to_equity_div2_ratio",
-    "gross_margin_ratio",
-    "current_ratio_div3_ratio",
-    "pe_div30_ratio",
-    "pb_div5_ratio",
-    "fcf_yield_ratio",
-    "revenue_growth_3y_ratio",
-    "eps_growth_3y_ratio",
-    "capex_growth_5y_ratio",
-    "payout_ratio",
-    "sector_earliest_snapshot_backfill_raw",
 ];
 
 const NAN: f64 = f64::NAN;
@@ -550,16 +534,16 @@ pub fn build(
     );
 
     let company = |t: &str| companies.get(t);
-    for name in COMPANY_COLUMNS {
+    for name in company::ALL {
         let values = traded
             .iter()
             .map(|t| company(t).and_then(|c| c.values.get(name).copied()).unwrap_or(NAN))
             .collect();
         columns.insert(name, values);
     }
-    let sgr = columns["roe_ratio"]
+    let sgr = columns[company::RETURN_ON_EQUITY]
         .iter()
-        .zip(&columns["payout_ratio"])
+        .zip(&columns[company::PAYOUT])
         .map(|(r, p)| r * (1.0 - p))
         .collect();
     columns.insert("sustainable_growth_rate_ratio", sgr);
