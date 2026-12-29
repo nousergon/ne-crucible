@@ -11,7 +11,7 @@ use crate::{
 pub type Time = u32;
 
 /// The close that the settings' times are for.
-const USUAL_CLOSE: Time = 16 * 3600;
+pub const USUAL_CLOSE: Time = 16 * 3600;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Moments {

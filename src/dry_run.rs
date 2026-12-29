@@ -3,7 +3,7 @@
 //!
 //! It keeps nothing itself. The caller names the file of the session before and the one that this day gets.
 
-use std::{collections::BTreeSet, env, fs, io, path::Path};
+use std::{collections::BTreeSet, env, fs, io, os::unix::fs::DirBuilderExt as _, path::Path};
 
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -28,14 +28,13 @@ use crate::{
     rankings,
     session::{self, Session},
     settings,
-    timing::{Moments, Time, Timing},
+    timing::{Moments, Time, Timing, USUAL_CLOSE},
 };
 
 /// No broker has it, so nothing of a dry run passes for an order of a real account.
 const ACCOUNT: &str = "DRY-RUN";
 /// Of a usual day. The few short ones are played as long as any other.
 const OPEN: Time = 9 * 3600 + 30 * 60;
-const CLOSE: Time = 16 * 3600;
 
 /// `dry_run.yaml`: what the day's book leaves open.
 #[derive(Debug, Deserialize)]
@@ -60,6 +59,8 @@ struct Held {
     shares: u64,
     /// The mean price that was paid for a share.
     cost: f64,
+    /// The last price that it had. Later it may be in no list of prices any more.
+    price: f64,
 }
 
 /// A day that was traded.
@@ -90,7 +91,6 @@ struct Look {
 }
 
 impl Done {
-    /// Before the file is there, so that a run that breaks off then has said it too.
     fn warn(&self) {
         let look = &self.look;
         let names = [
@@ -195,13 +195,15 @@ pub fn dry_run(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
     // The trading code writes each order down before it goes. Here nobody needs that after the run.
     let journal = env::temp_dir().join(format!("ne-crucible-{run}"));
     let unusable = |e: io::Error| Fault::Input(format!("a folder of the run can't be used: {:?}", e.kind()));
-    fs::create_dir(&journal).map_err(unusable)?;
+    // Nobody else on the machine may read what the book holds and orders, also if the run dies and leaves it.
+    fs::DirBuilder::new().mode(0o700).create(&journal).map_err(unusable)?;
     let done = trade(&known, last.as_ref(), &rules, &limits, &journal, run);
     let removed = fs::remove_dir_all(&journal);
     let done = done?;
     removed.map_err(unusable)?;
-    done.warn();
+    // The file has it all, so nothing is lost if the run dies here. Only the run whose day counts may call somebody.
     model::save(files.out, &text(&done)?)?;
+    done.warn();
     let total = total(&done.rows);
     info!(
         day,
@@ -239,12 +241,13 @@ fn trade(
     journal: &Path,
     run_id: String,
 ) -> Result<Done, Fault> {
-    let (ways, priced) = ways(of);
+    let (ways, priced) = ways(of, last);
+    let closes: ByName<f64> = ways.iter().map(|(name, way)| (name.clone(), way.close)).collect();
     let first = |name: &String| ways.get(name).map(|way| way.first);
     let mut positions = ByName::new();
     for (name, held) in last.into_iter().flat_map(|last| &last.held) {
         let price = first(name).ok_or_else(|| Fault::Input("a holding never had a price".into()))?;
-        let Held { shares, cost } = *held;
+        let Held { shares, cost, .. } = *held;
         positions.insert(name.clone(), Position { shares, cost, price });
     }
     let cash = last.map_or(limits.cash, |last| last.cash);
@@ -284,7 +287,7 @@ fn trade(
 
     let set = run::Settings {
         account: ACCOUNT.into(),
-        timing: Timing::new(limits.moments.clone(), OPEN, CLOSE)?,
+        timing: Timing::new(limits.moments.clone(), OPEN, USUAL_CLOSE)?,
         cash_kept: limits.cash_kept,
         max_order: limits.max_order,
         max_session: limits.max_session,
@@ -293,7 +296,7 @@ fn trade(
         tries: 1,
         run: run_id.clone(),
     };
-    let clock = Clock::new(OPEN, CLOSE);
+    let clock = Clock::new(OPEN, USUAL_CLOSE);
     let held = positions.iter().map(|(name, of)| (name.clone(), of.shares)).collect();
     let paid = positions.iter().map(|(name, of)| (name.clone(), of.cost)).collect();
     let mut market = Market::new(ACCOUNT, cash, held, ways, &clock)?.with_paid(paid);
@@ -325,7 +328,8 @@ fn trade(
     for (name, shares) in market.held()? {
         let cost = price(market.paid(), &name);
         let cost = cost.ok_or_else(|| Fault::Input("nobody knows what a holding cost".into()))?;
-        held.insert(name, Held { shares, cost });
+        let price = price(&closes, &name).ok_or_else(|| Fault::Input("a holding never had a price".into()))?;
+        held.insert(name, Held { shares, cost, price });
     }
     // If as many were sold as there were in the morning, those that are left were bought on this day.
     let sold = |name: &String| {
@@ -348,10 +352,10 @@ fn trade(
 
 /// How the price of each name went, and which have one on the day. The others keep their last one, because a holding must
 /// be worth something.
-fn ways(of: &Known) -> (ByName<Way>, BTreeSet<String>) {
-    let mut last: ByName<(&str, f64)> = ByName::new();
+fn ways(of: &Known, last: Option<&Done>) -> (ByName<Way>, BTreeSet<String>) {
+    let mut newest: ByName<(&str, f64)> = ByName::new();
     for bar in of.bars.iter().filter(|bar| is_price(bar.close)) {
-        let newest = last.entry(bar.ticker.clone()).or_insert((&bar.day, bar.close));
+        let newest = newest.entry(bar.ticker.clone()).or_insert((&bar.day, bar.close));
         if *bar.day >= *newest.0 {
             *newest = (&bar.day, bar.close);
         }
@@ -362,7 +366,9 @@ fn ways(of: &Known) -> (ByName<Way>, BTreeSet<String>) {
         low: at,
         close: at,
     };
-    let mut ways: ByName<Way> = last.into_iter().map(|(name, (_, at))| (name, still(at))).collect();
+    let held = last.into_iter().flat_map(|last| &last.held);
+    let mut ways: ByName<Way> = held.map(|(name, of)| (name.clone(), still(of.price))).collect();
+    ways.extend(newest.into_iter().map(|(name, (_, at))| (name, still(at))));
     let usable = |bar: &&Bar| [bar.high, bar.low, bar.close].into_iter().all(is_price) && bar.low <= bar.high;
     let mut priced = BTreeSet::new();
     for bar in of.prices.iter().filter(usable) {
@@ -484,7 +490,14 @@ mod tests {
 
         // It is sold by its stop, and later more of it is bought.
         let mut few = first;
-        few.held.insert("AAA".into(), Held { shares: 10, cost: 10.0 });
+        few.held.insert(
+            "AAA".into(),
+            Held {
+                shares: 10,
+                cost: 10.0,
+                price: 10.0,
+            },
+        );
         few.notes.since.insert("AAA".into(), None);
         let second = traded(SECOND, Some(&few), &bars, &[("AAA", [10.0, 8.2, 9.9])])?;
         assert!(second.held.contains_key("AAA") && !second.notes.since.contains_key("AAA"));
@@ -511,6 +524,20 @@ mod tests {
             ..first
         };
         assert!(text(&broken).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_holding_that_is_in_no_list_of_prices_any_more_stops_the_book() -> Result<(), Fault> {
+        let first = traded(FIRST, None, &bars(), &[("AAA", [10.0, 9.5, 9.5])])?;
+        let mut bars = bars();
+        for name in ["BBB", "CCC", "FUND"] {
+            bars.push(bar(FIRST, name, [10.0; 3]));
+        }
+        bars.retain(|bar| bar.ticker != "AAA");
+        let second = traded(SECOND, Some(&first), &bars, &[("AAA", [f64::NAN; 3])])?;
+        assert_eq!((second.held["AAA"], second.held["AAA"].price), (first.held["AAA"], 9.5));
+        assert_eq!(second.look.unpriced, ["AAA"]);
         Ok(())
     }
 
