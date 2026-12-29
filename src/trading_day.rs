@@ -6,7 +6,7 @@
 
 use crate::{
     Fault,
-    orders::{ByName, Order, ROUNDING, Side, price},
+    orders::{ByName, Order, ROUNDING, Side, is_price, price},
     timing::{Reason, Seen, Time, Timing},
 };
 
@@ -117,10 +117,10 @@ impl TradingDay {
     fn add(&mut self, of: Waiting, went: Option<f64>) -> Result<(), Fault> {
         let name = &of.order.name;
         if self.lines.iter().any(|line| line.of.order.name == *name) {
-            return Err(Fault::Input(format!("{name} has two orders")));
+            return Err(Fault::Input("a name has two orders".into()));
         }
-        if !(of.sized.is_finite() && of.sized > 0.0) {
-            return Err(Fault::Input(format!("the order of {name} has no price")));
+        if !is_price(of.sized) {
+            return Err(Fault::Input("an order has no price".into()));
         }
         self.lines.push(Line {
             of,
@@ -184,14 +184,14 @@ impl TradingDay {
     fn gone(&mut self, name: &str) -> Result<&mut Line, Fault> {
         let gone = |line: &&mut Line| line.of.order.name == name && line.went.is_some();
         let line = self.lines.iter_mut().find(gone);
-        line.ok_or_else(|| Fault::Input(format!("the broker names an order of {name}, but none went")))
+        line.ok_or_else(|| Fault::Input("the broker names an order that never went".into()))
     }
 
     /// The broker filled so many shares more of an order that went.
     pub fn fill(&mut self, name: &str, more: u64, at: f64) -> Result<(), Fault> {
         let line = self.gone(name)?;
-        if more > line.of.order.shares - line.filled || !(at.is_finite() && at > 0.0) {
-            return Err(Fault::Input(format!("a fill of {name} doesn't fit its order")));
+        if more > line.of.order.shares - line.filled || !is_price(at) {
+            return Err(Fault::Input("a fill doesn't fit its order".into()));
         }
         line.filled += more;
         line.paid += more as f64 * at;

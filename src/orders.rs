@@ -82,8 +82,13 @@ pub enum Refused {
     NotUsable(&'static str),
 }
 
+/// Whether something can cost this.
+pub(crate) fn is_price(of: f64) -> bool {
+    of.is_finite() && of > 0.0
+}
+
 pub fn price(of: &ByName<f64>, name: &str) -> Option<f64> {
-    of.get(name).copied().filter(|price| price.is_finite() && *price > 0.0)
+    of.get(name).copied().filter(|price| is_price(*price))
 }
 
 /// Whether a share of a price is as large as the limit for it.
