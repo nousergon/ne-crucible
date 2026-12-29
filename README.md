@@ -73,6 +73,8 @@ Each evening, after `write-features`, this scores the day's stocks:
 NE_CRUCIBLE_PYTHON=model/.venv/bin/python cargo run --release -- score ARCHIVE RECIPES NAME 2026-01-02
 ```
 
+A release is installed with these libraries, and there `ne-crucible score ARCHIVE RECIPES NAME 2026-01-02` is enough.
+
 `RECIPES` holds one YAML file for each recipe, `NAME.yaml`: its columns, what it should foresee, which model it is, and
 how often it learns anew. A recipe can learn from other recipes' scores, which are then made first. `src/learn.rs` says
 what is in the folder `ARCHIVE`. To begin with, put a table of features for each past day in it. For a recipe that learns
