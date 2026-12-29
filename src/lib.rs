@@ -10,6 +10,7 @@ pub mod funds;
 pub mod hard_risk;
 pub mod lineup;
 pub mod model;
+pub mod opening;
 pub mod orders;
 pub mod portfolio;
 pub mod rankings;

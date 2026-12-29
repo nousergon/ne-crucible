@@ -1,0 +1,235 @@
+//! From the account as the broker shows it before a session, and what the last session wrote down, to what the day's
+//! book is made from.
+
+use std::collections::BTreeMap;
+
+use crate::{
+    Fault,
+    broker::Account,
+    calendar::Date,
+    hard_risk::{self, Carried, Decision, Limits, Lockout},
+    orders::{ByName, is_price},
+};
+
+/// One holding.
+#[derive(Clone, Copy, Debug)]
+pub struct Position {
+    pub shares: u64,
+    /// The mean price that was paid for a share.
+    pub cost: f64,
+    pub price: f64,
+}
+
+/// What a session writes down for the next one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notes {
+    pub day: Date,
+    /// The most that the account was ever worth.
+    pub peak: f64,
+    pub lockouts: BTreeMap<String, Lockout>,
+    /// The session that bought each holding. `None` if it is older than the first notes.
+    pub since: BTreeMap<String, Option<Date>>,
+}
+
+/// What the day's book is made from.
+#[derive(Clone, Debug)]
+pub struct Opening {
+    /// What the weights are shares of.
+    pub money: f64,
+    /// The weights held. Together with the cash they are 1.
+    pub held: ByName<f64>,
+    pub cash: f64,
+    /// For how many sessions each has been held, if it is known.
+    pub ages: ByName<u32>,
+    pub risk: Decision,
+    /// To be written down before any order goes.
+    pub notes: Notes,
+}
+
+/// `most` is the most money that the book may use. `alphas` say which names go first if some must.
+pub fn opening(
+    day: Date,
+    account: &Account,
+    positions: &ByName<Position>,
+    before: Option<&Notes>,
+    limits: &Limits,
+    alphas: &ByName<f64>,
+    most: f64,
+) -> Result<Opening, Fault> {
+    let unusable = |what: &str| Fault::Input(format!("{what} isn't usable"));
+    if let Some(before) = before {
+        if before.day >= day {
+            return Err(Fault::Input("the last notes aren't of an earlier session".into()));
+        }
+        let later = |since: &Option<Date>| since.is_some_and(|since| since > before.day);
+        if !is_price(before.peak) || before.since.values().any(later) {
+            return Err(unusable("the peak or a day in the last notes"));
+        }
+    }
+    let money = most.min(account.worth);
+    if !(is_price(most) && is_price(account.worth)) {
+        return Err(unusable("the money"));
+    }
+    let priced = |of: &Position| of.shares > 0 && is_price(of.cost) && is_price(of.price);
+    if !account.cash.is_finite() || !positions.values().all(priced) {
+        return Err(unusable("the cash or a holding"));
+    }
+
+    let mut held: ByName<f64> = positions
+        .iter()
+        .map(|(name, of)| (name.clone(), of.shares as f64 * of.price / money))
+        .collect();
+    let all: f64 = held.values().sum();
+    // The book has no debt.
+    held.values_mut().for_each(|weight| *weight /= all.max(1.0));
+
+    let mut since = BTreeMap::new();
+    let mut ages = ByName::new();
+    for name in positions.keys() {
+        // A holding that the last session didn't have is one that it bought.
+        let bought = before.and_then(|before| before.since.get(name).copied().unwrap_or(Some(before.day)));
+        since.insert(name.clone(), bought);
+        if let Some(bought) = bought {
+            ages.insert(name.clone(), sessions(bought, day)?);
+        }
+    }
+    let losses = positions
+        .iter()
+        .map(|(name, of)| (name.clone(), Some(of.price / of.cost - 1.0)));
+    let worth = account.cash + all * money;
+    let carried = before.map(|before| Carried {
+        peak_nav_usd: Some(before.peak),
+        lockouts: before.lockouts.clone(),
+        from: Some(before.day.to_string()),
+    });
+    let risk = hard_risk::decide(
+        limits,
+        &losses.collect(),
+        worth,
+        &carried.unwrap_or_default(),
+        &day.to_string(),
+        alphas,
+    )?;
+    Ok(Opening {
+        money,
+        cash: (1.0 - all).max(0.0),
+        held,
+        ages,
+        notes: Notes {
+            day,
+            peak: risk.peak_nav_usd,
+            lockouts: risk.lockouts.clone(),
+            since,
+        },
+        risk,
+    })
+}
+
+/// How many sessions there were after `from`, until `to`.
+fn sessions(from: Date, to: Date) -> Result<u32, Fault> {
+    let (mut on, mut count) = (from, 0);
+    while on < to {
+        on = on.next();
+        count += u32::from(on.is_trading_day()?);
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: &str = "portfolio: {position_loss_floor_pct: -0.5, hard_risk_reentry_lockout_sessions: 1, \
+        drawdown_half_size_at: -0.1, drawdown_quarter_size_at: -0.2, drawdown_circuit_breaker_at: -0.9, \
+        drawdown_forced_exits_at_half: 0, drawdown_forced_exits_at_quarter: 0}";
+
+    fn date(text: &str) -> Date {
+        Date::parse(text).unwrap()
+    }
+
+    fn position(shares: u64, cost: f64) -> Position {
+        Position {
+            shares,
+            cost,
+            price: 10.0,
+        }
+    }
+
+    /// With invented money: `cash` and what the holdings are worth.
+    fn open(day: &str, cash: f64, held: &[(&str, Position)], before: Option<&Notes>) -> Result<Opening, Fault> {
+        let held: ByName<Position> = held.iter().map(|(name, of)| ((*name).to_owned(), *of)).collect();
+        let worth = cash + held.values().map(|of| of.shares as f64 * of.price).sum::<f64>();
+        let account = Account {
+            id: "PAPER".into(),
+            cash,
+            worth,
+        };
+        let limits = hard_risk::limits(LIMITS)?;
+        opening(date(day), &account, &held, before, &limits, &ByName::new(), 1000.0)
+    }
+
+    #[test]
+    fn a_book_that_weighs_more_than_its_money_or_hides_cash() {
+        let (a, b) = (("A", position(20, 10.0)), ("B", position(30, 10.0)));
+        for (cash, of, left) in [
+            // Half of the account, then more money than the book may use, then a debt.
+            (500.0, [0.2, 0.3], 0.5),
+            (4500.0, [0.2, 0.3], 0.5),
+            (-100.0, [0.4, 0.6], 0.0),
+        ] {
+            let day = open("2026-03-06", cash, &[a, b], None).unwrap();
+            let held: Vec<f64> = day.held.values().copied().collect();
+            assert!((held[0] - of[0]).abs() + (held[1] - of[1]).abs() < 1e-12, "{held:?}");
+            assert!((day.cash - left).abs() < 1e-12);
+            assert_eq!(day.money, (cash + 500.0).min(1000.0));
+        }
+    }
+
+    #[test]
+    fn a_holding_older_or_younger_than_it_is() {
+        let old = ("OLD", position(1, 10.0));
+        let first = open("2026-12-23", 500.0, &[old], None).unwrap();
+        assert!(first.ages.is_empty());
+        // The first session bought it. Thursday is a session and Friday a holiday.
+        let new = ("NEW", position(1, 10.0));
+        let second = open("2026-12-24", 500.0, &[old, new], Some(&first.notes)).unwrap();
+        assert_eq!(second.ages, ByName::from([("NEW".to_owned(), 1)]));
+        let third = open("2026-12-29", 500.0, &[old, new], Some(&second.notes)).unwrap();
+        assert_eq!(third.ages, ByName::from([("NEW".to_owned(), 3)]));
+        // Whoever was sold in between starts anew.
+        let without = open("2026-12-29", 500.0, &[old], Some(&second.notes)).unwrap();
+        let again = open("2026-12-30", 500.0, &[old, new], Some(&without.notes)).unwrap();
+        assert_eq!(again.ages, ByName::from([("NEW".to_owned(), 1)]));
+        // Nor do the notes of the same day count, which would make a holding of the last session one of this one.
+        assert!(open("2026-12-30", 500.0, &[old], Some(&again.notes)).is_err());
+    }
+
+    #[test]
+    fn a_fall_or_a_lockout_is_forgotten_over_night() {
+        let first = open("2026-03-02", 500.0, &[("A", position(50, 20.0))], None).unwrap();
+        assert!(first.risk.forced.contains_key("A") && first.risk.buy_multiplier == 1.0);
+        let second = open("2026-03-03", 850.0, &[], Some(&first.notes)).unwrap();
+        assert!(second.risk.forced.contains_key("A") && second.risk.buy_multiplier == 0.5);
+        let third = open("2026-03-04", 900.0, &[], Some(&second.notes)).unwrap();
+        assert!(third.risk.forced.is_empty() && third.notes.peak == 1000.0);
+        // Notes that can't be are no reason to start anew.
+        for change in [
+            |of: &mut Notes| of.peak = f64::NAN,
+            |of: &mut Notes| of.since = [("A".to_owned(), Some(of.day.next()))].into(),
+        ] {
+            let mut bad = third.notes.clone();
+            change(&mut bad);
+            assert!(open("2026-03-05", 900.0, &[], Some(&bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn an_account_that_nobody_can_count_opens_the_day() {
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert!(open("2026-03-06", bad, &[], None).is_err());
+            assert!(open("2026-03-06", 500.0, &[("A", position(1, bad))], None).is_err());
+        }
+        assert!(open("2026-03-06", 0.0, &[], None).is_err());
+        assert!(open("2026-03-06", 500.0, &[("A", position(0, 10.0))], None).is_err());
+    }
+}
