@@ -1,4 +1,4 @@
-//! NYSE trading days, from a fixed table of holidays, as the engine's calendar has them.
+//! NYSE trading days and session hours, with full-day closures from a fixed table.
 
 use serde::{Deserialize, Serialize};
 
@@ -160,14 +160,49 @@ impl Date {
         (year + era * 400 + i64::from(m <= 2), m, d)
     }
 
+    // Monday is 0; 1970-01-01 was a Thursday.
+    fn weekday(self) -> i64 {
+        (self.0 + 3).rem_euclid(7)
+    }
+
+    fn is_weekday(self) -> bool {
+        self.weekday() < 5
+    }
+
+    fn weekday_on_or_after(self, weekday: i64) -> Self {
+        self.days_later((weekday - self.weekday()).rem_euclid(7))
+    }
+
     pub fn is_trading_day(self) -> Result<bool, Fault> {
         let (y, _, _) = self.civil();
         if !(FIRST_YEAR..=LAST_YEAR).contains(&y) {
             return Err(Fault::Input("the calendar doesn't have this year".into()));
         }
-        // 1970-01-01 was a Thursday, so 2 and 3 are Saturday and Sunday.
-        let weekend = matches!(self.0.rem_euclid(7), 2 | 3);
-        Ok(!weekend && !HOLIDAYS.contains(&self.to_string().as_str()))
+        Ok(self.is_weekday() && !HOLIDAYS.contains(&self.to_string().as_str()))
+    }
+
+    /// The opening and closing times in Unix seconds, or no session on a closed day.
+    pub fn session(self) -> Result<Option<(i64, i64)>, Fault> {
+        if !self.is_trading_day()? {
+            return Ok(None);
+        }
+        let (year, month, day) = self.civil();
+        // U.S. daylight saving time: second Sunday in March to first Sunday in November.
+        let dst_start = Self::from_civil(year, 3, 8).weekday_on_or_after(6);
+        let dst_end = Self::from_civil(year, 11, 1).weekday_on_or_after(6);
+        let hours_to_utc = if (dst_start..dst_end).contains(&self) { 4 } else { 5 };
+        const HOUR: i64 = 60 * 60;
+        let midnight_utc = self.0 * 24 * HOUR;
+
+        // NYSE's published "Holidays & Trading Hours" gives the core session and early closes.
+        // Thanksgiving is the fourth Thursday in November.
+        let thanksgiving = Self::from_civil(year, 11, 22).weekday_on_or_after(3);
+        let early_close = self == thanksgiving.next()
+            || (month, day) == (7, 3) && self.next().is_weekday()
+            || (month, day) == (12, 24);
+        let close_hour = if early_close { 13 } else { 16 };
+        let to_utc = |hour: i64| midnight_utc + (hour + hours_to_utc) * HOUR;
+        Ok(Some((to_utc(9) + 30 * 60, to_utc(close_hour))))
     }
 
     /// The number of trading days since the calendar begins, with this one.
@@ -243,6 +278,54 @@ mod tests {
         }
         for unknown in ["2023-12-29", "2033-01-03"] {
             assert!(Date::parse(unknown).unwrap().sessions().is_err(), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn session_opens_an_hour_late_after_spring_clock_change() {
+        for (day, open) in [("2026-03-06", 1_772_807_400), ("2026-03-09", 1_773_063_000)] {
+            let session = Date::parse(day).unwrap().session().unwrap().unwrap();
+            assert_eq!(session.0, open, "{day}");
+        }
+    }
+
+    #[test]
+    fn session_closes_an_hour_early_after_autumn_clock_change() {
+        for (day, close) in [("2026-10-30", 1_793_390_400), ("2026-11-02", 1_793_653_200)] {
+            let session = Date::parse(day).unwrap().session().unwrap().unwrap();
+            assert_eq!(session.1, close, "{day}");
+        }
+    }
+
+    #[test]
+    fn session_closes_late_on_an_early_close_day() {
+        for (day, close) in [
+            ("2026-11-27", 1_795_802_400),
+            ("2026-12-24", 1_798_135_200),
+            ("2028-07-03", 1_846_256_400),
+        ] {
+            let session = Date::parse(day).unwrap().session().unwrap().unwrap();
+            assert_eq!(session.1, close, "{day}");
+        }
+    }
+
+    #[test]
+    fn july_early_close_moves_to_the_previous_trading_day() {
+        let session = Date::parse("2026-07-02").unwrap().session().unwrap().unwrap();
+        assert_eq!(session.1, 1_783_022_400);
+    }
+
+    #[test]
+    fn a_holiday_or_weekend_has_session_hours() {
+        for day in ["2026-07-03", "2026-12-25", "2026-12-26"] {
+            assert_eq!(Date::parse(day).unwrap().session().unwrap(), None, "{day}");
+        }
+    }
+
+    #[test]
+    fn a_year_outside_the_calendar_is_treated_as_known() {
+        for day in ["2023-12-29", "2033-01-03"] {
+            assert!(Date::parse(day).unwrap().session().is_err(), "{day}");
         }
     }
 
