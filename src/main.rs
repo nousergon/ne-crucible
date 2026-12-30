@@ -44,6 +44,7 @@ const CODE_SHA: &str = match option_env!("NE_CRUCIBLE_SHA") {
 /// Builds one recorded day and returns whether it came out the same.
 fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
+    recorded::check_files(folder)?;
     compare_book("compare", folder, recorded::read(folder)?, start)
 }
 
@@ -52,6 +53,7 @@ fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
 /// held, the hard-risk decision and the settings are the recorded ones.
 fn compare_chain(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
+    recorded::check_files(folder)?;
     let day = recorded::read_features(folder)?;
     let built = features::build(&day.bars, &day.day, &day.companies, liquidity_floor()?)?;
     let (cut, _) = recorded::read_members(folder)?;
@@ -190,6 +192,7 @@ fn read_account() -> Result<(), Box<dyn Error>> {
 /// Builds one recorded day's features and returns whether every one matches the recorded value.
 fn compare_features(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
+    recorded::check_files(folder)?;
     let floor = liquidity_floor()?;
     let day = recorded::read_features(folder)?;
     let built = features::build(&day.bars, &day.day, &day.companies, floor)?;
@@ -221,6 +224,7 @@ fn compare_features(folder: &Path) -> Result<bool, Box<dyn Error>> {
 /// names in the recorded order.
 fn compare_members(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
+    recorded::check_files(folder)?;
     let floor = liquidity_floor()?;
     let day = recorded::read_features(folder)?;
     let built = features::build(&day.bars, &day.day, &day.companies, floor)?;
@@ -284,6 +288,7 @@ fn member_differences(ours: &[String], recorded: &[String]) -> String {
 /// and returns whether the session matches the one the engine built.
 fn compare_session(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
+    recorded::check_files(folder)?;
     let floor = liquidity_floor()?;
     let day = recorded::read_features(folder)?;
     let built = features::build(&day.bars, &day.day, &day.companies, floor)?;
@@ -370,7 +375,19 @@ enum Outcome {
 fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
     match args {
         [command, folder, out] if command == "write-features" => {
-            let of = recorded::read_features(Path::new(folder))?;
+            let folder = Path::new(folder);
+            let of = match recorded::check_files(folder).and_then(|()| recorded::read_features(folder)) {
+                Ok(of) => of,
+                Err(fault) => {
+                    let day = folder.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+                    error!(day, %fault, "not built");
+                    return Ok(Outcome::NotBuilt {
+                        days: 1,
+                        different: 0,
+                        not_built: 1,
+                    });
+                }
+            };
             write_features(&of.day, &of.bars, &of.companies, Path::new(out))?;
             return Ok(Outcome::Same);
         }
@@ -457,6 +474,7 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
 /// before, and returns whether the decision matches the recorded one.
 fn compare_hard_risk(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
+    recorded::check_files(folder)?;
     let off = recorded::compare_hard_risk(folder)?;
     let ms = start.elapsed().as_millis();
     let same = off.is_empty();
@@ -554,6 +572,28 @@ mod tests {
             "compare".to_string(),
             folder.to_str().unwrap().to_string(),
             "2026-01-02".to_string(),
+        ];
+        let outcome = run(&args);
+        std::fs::remove_dir(&folder).unwrap();
+        assert_eq!(
+            outcome.unwrap(),
+            Outcome::NotBuilt {
+                days: 1,
+                different: 0,
+                not_built: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn write_features_without_files_json_is_not_built() {
+        let folder = std::env::temp_dir().join(format!("ne-crucible-{}", Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let out = folder.join("features.parquet");
+        let args = [
+            "write-features".to_string(),
+            folder.to_str().unwrap().to_string(),
+            out.to_str().unwrap().to_string(),
         ];
         let outcome = run(&args);
         std::fs::remove_dir(&folder).unwrap();

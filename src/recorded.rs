@@ -27,6 +27,8 @@ use crate::{
 };
 
 const CASH: &str = "cash";
+const FILES_JSON: &str = "files.json";
+const SHA256_PREFIX: &str = "sha256:";
 
 #[derive(Deserialize)]
 struct Session {
@@ -135,6 +137,97 @@ pub struct Record {
 
 fn json<T: DeserializeOwned>(file: &Path) -> Result<T, Fault> {
     Ok(serde_json::from_slice(&fs::read(file)?)?)
+}
+
+/// Checks every file `files.json` names with a SHA-256 against the day folder.
+pub fn check_files(folder: &Path) -> Result<(), Fault> {
+    #[derive(Deserialize)]
+    struct Manifest {
+        #[serde(rename = "book_day")]
+        _book_day: String,
+        #[serde(rename = "session_day")]
+        _session_day: String,
+        files: BTreeMap<String, String>,
+    }
+    let bytes = match fs::read(folder.join(FILES_JSON)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Fault::Input("files.json is missing".into()));
+        }
+        Err(error) => return Err(Fault::File(error)),
+    };
+    let manifest: Manifest = serde_json::from_slice(&bytes)?;
+    for (name, source) in manifest.files {
+        if !plain_file_name(&name) {
+            return Err(Fault::Input("files.json has a file name outside the folder".into()));
+        }
+        let Some(expected) = sha256_in(&source) else {
+            continue;
+        };
+        let bytes = match fs::read(folder.join(&name)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Fault::Input(format!("{name} is missing")));
+            }
+            Err(error) => return Err(Fault::File(error)),
+        };
+        if sha256_hex(&bytes)? != expected {
+            return Err(Fault::Input(format!("{name} does not match files.json")));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `name` is one component directly inside the day folder.
+fn plain_file_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none()
+}
+
+/// The SHA-256 digest in a `files.json` value, if it names one.
+fn sha256_in(value: &str) -> Option<String> {
+    for (at, _) in value.match_indices(SHA256_PREFIX) {
+        let rest = &value[at + SHA256_PREFIX.len()..];
+        let Some(digest) = rest.get(..64) else {
+            continue;
+        };
+        if digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && rest.as_bytes().get(64).is_none_or(|byte| !byte.is_ascii_hexdigit())
+        {
+            return Some(digest.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// SHA-256 from the system's `sha256sum` rather than a local implementation; the `sha2` crate is not available here.
+fn sha256_hex(bytes: &[u8]) -> Result<String, Fault> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut child = Command::new("sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Fault::Input("sha256sum is not available".into()))?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| Fault::Input("sha256sum has no input".into()))?;
+    input.write_all(bytes)?;
+    drop(input);
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(Fault::Input("sha256sum failed".into()));
+    }
+    let digest = String::from_utf8_lossy(&output.stdout);
+    let digest = digest.split_whitespace().next().unwrap_or_default();
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Fault::Input("sha256sum gave no digest".into()));
+    }
+    Ok(digest.to_ascii_lowercase())
 }
 
 /// Text columns and number columns, row by row. A missing text is empty, a missing number NaN.
@@ -665,6 +758,96 @@ mod tests {
     use parquet::arrow::ArrowWriter;
 
     use super::*;
+
+    const A_JSON_SHA256: &str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+
+    fn temp_folder() -> std::path::PathBuf {
+        let folder = std::env::temp_dir().join(format!("ne-crucible-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&folder).unwrap();
+        folder
+    }
+
+    fn manifest(files: &str) -> String {
+        format!(r#"{{"book_day":"2026-01-02","session_day":"2026-01-02","files":{files}}}"#)
+    }
+
+    fn write_manifest(folder: &Path, files: &str) {
+        fs::write(folder.join(FILES_JSON), manifest(files)).unwrap();
+    }
+
+    #[test]
+    fn a_listed_hash_that_matches_passes() {
+        let folder = temp_folder();
+        fs::write(folder.join("a.json"), "{}").unwrap();
+        write_manifest(&folder, &format!(r#"{{"a.json":"{SHA256_PREFIX}{A_JSON_SHA256}"}}"#));
+        assert!(check_files(&folder).is_ok());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_changed_file_does_not_match_its_listed_hash() {
+        let folder = temp_folder();
+        fs::write(folder.join("a.json"), "{]}").unwrap();
+        write_manifest(&folder, &format!(r#"{{"a.json":"{SHA256_PREFIX}{A_JSON_SHA256}"}}"#));
+        let fault = check_files(&folder).unwrap_err().to_string();
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(fault, "a.json does not match files.json");
+    }
+
+    #[test]
+    fn a_missing_listed_file_is_named() {
+        let folder = temp_folder();
+        write_manifest(&folder, &format!(r#"{{"a.json":"{SHA256_PREFIX}{A_JSON_SHA256}"}}"#));
+        let fault = check_files(&folder).unwrap_err().to_string();
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(fault, "a.json is missing");
+    }
+
+    #[test]
+    fn a_valid_hash_after_an_earlier_sha256_word_is_checked() {
+        let folder = temp_folder();
+        fs::write(folder.join("a.json"), "{]}").unwrap();
+        write_manifest(
+            &folder,
+            &format!(r#"{{"a.json":"source sha256:not-a-hash {SHA256_PREFIX}{A_JSON_SHA256}"}}"#),
+        );
+        let fault = check_files(&folder).unwrap_err().to_string();
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(fault, "a.json does not match files.json");
+    }
+
+    #[test]
+    fn a_file_name_outside_the_folder_is_refused() {
+        let folder = temp_folder();
+        write_manifest(&folder, &format!(r#"{{"../a.json":"{SHA256_PREFIX}{A_JSON_SHA256}"}}"#));
+        let fault = check_files(&folder).unwrap_err().to_string();
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(fault, "files.json has a file name outside the folder");
+    }
+
+    #[test]
+    fn a_manifest_without_its_days_is_refused() {
+        let folder = temp_folder();
+        fs::write(folder.join(FILES_JSON), r#"{"files":{}}"#).unwrap();
+        assert!(check_files(&folder).is_err());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_version_value_is_not_checked() {
+        let folder = temp_folder();
+        write_manifest(&folder, r#"{"a.json":"version 7 of 2026-01-01"}"#);
+        assert!(check_files(&folder).is_ok());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_folder_without_files_json_fails() {
+        let folder = temp_folder();
+        let fault = check_files(&folder).unwrap_err().to_string();
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(fault, "files.json is missing");
+    }
 
     #[test]
     fn a_text_where_a_number_belongs_passes_for_a_gap() {
