@@ -11,6 +11,7 @@ pub mod company;
 pub mod dry_run;
 pub mod earned;
 pub mod evening;
+pub mod exposure;
 pub mod features;
 pub mod folds;
 pub mod funds;
@@ -35,6 +36,7 @@ mod solve;
 pub mod stops;
 pub mod timing;
 pub mod trading_day;
+pub mod why;
 
 use std::{fs::File, path::Path};
 

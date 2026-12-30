@@ -1,4 +1,4 @@
-//! The new engine's own book: trades each day that is scored in the archive in a dry run, and reports what it earned.
+//! The new engine's own book: trades each day that is scored in the archive in a dry run, and says how the newest of them ended.
 //!
 //! `book/DAY.json` in the archive is the file of a dry run, and the next day goes on from it. The book begins with cash alone
 //! on the newest day, because it is to be compared with others from now on, not to make up a past.
@@ -14,16 +14,14 @@ use crate::{
     Fault, alone,
     calendar::Date,
     dry_run::{self, Ended},
-    earned,
     evening::SHOWN,
     learn::{Archive, unusable},
     recipe::Recipe,
 };
 
 /// Trades each day that is scored and later than the newest one in the book, the oldest first, and logs how the newest days
-/// of the book ended and what the whole book earned. `trade` gets the scores of the day before, the day,
-/// the file of the day before if the book had begun, and the file for how the day ends. The book must cover every
-/// scored day from its first trade on.
+/// of the book ended. `trade` gets the scores of the day before, the day, the file of the day before if the book had begun,
+/// and the file for how the day ends. It is a fault if the book doesn't end on the newest day that is scored.
 pub fn book(
     archive: &Archive,
     recipe: &Recipe,
@@ -31,8 +29,7 @@ pub fn book(
 ) -> Result<(), Fault> {
     // Until the last line is said, nobody else changes what it is about.
     let _alone = alone(&archive.folder)?;
-    let rows = catch_up(archive, recipe, trade)?;
-    for row in rows.iter().take(SHOWN) {
+    for row in catch_up(archive, recipe, trade)? {
         info!(
             day = %row.day,
             worth = row.worth,
@@ -45,29 +42,6 @@ pub fn book(
             paid_out = row.paid_out,
             look = row.look,
             "in the book"
-        );
-    }
-    if rows.len() >= earned::MIN_DAYS {
-        let days: Vec<_> = rows
-            .iter()
-            .rev()
-            .map(|row| earned::Day {
-                worth: row.worth,
-                paid_in: 0.0,
-                traded: row.bought + row.sold,
-            })
-            .collect();
-        let earned = earned::of(&days)?;
-        info!(
-            days = days.len(),
-            total = earned.total,
-            yearly = earned.yearly,
-            spread_yearly = earned.spread_yearly,
-            // The JSON logger writes an undefined ratio as null.
-            sharpe = earned.sharpe.unwrap_or(f64::NAN),
-            deepest_fall = earned.deepest_fall,
-            turnover_yearly = earned.turnover_yearly,
-            "the book so far"
         );
     }
     Ok(())
@@ -93,17 +67,13 @@ fn catch_up(
         trade(&archive.scores_of(recipe, *before), *day, ended.as_deref(), &of(*day))?;
         last = Some(*day);
     }
-    let traded: Vec<_> = archive.traded()?.into_iter().collect();
-    if traded.is_empty() || !days.ends_with(&traded) {
+    if last.is_none() || last != days.last().copied() {
         return Err(Fault::Input(
-            "the book doesn't cover the newest scored days without a gap".into(),
+            "the book doesn't end on the newest day that is scored".into(),
         ));
     }
-    traded
-        .into_iter()
-        .rev()
-        .map(|day| dry_run::ended(&of(day), day))
-        .collect()
+    let newest = archive.traded()?.into_iter().rev().take(SHOWN);
+    newest.map(|day| dry_run::ended(&of(day), day)).collect()
 }
 
 #[cfg(test)]
@@ -115,55 +85,6 @@ mod tests {
         dry_run::tests::end,
         learn::tests::{FORMULA, Files, day, recipe},
     };
-
-    fn report(count: usize) -> Result<Vec<serde_json::Value>, Fault> {
-        let files = Files::new(count);
-        let (archive, recipe) = (files.archive(), recipe(&[("first", FORMULA)]));
-        for at in 0..=count {
-            archive.score(&recipe, day(at))?;
-        }
-        fs::create_dir(files.0.join("book"))?;
-        for at in 1..=count {
-            end(&archive.book_of(day(at)), day(at))?;
-        }
-        let log = files.0.join("log");
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .flatten_event(true)
-            .with_writer(fs::File::create(&log)?)
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            book(&archive, &recipe, |_, _, _, _| panic!("already traded"))
-        })?;
-        Ok(fs::read_to_string(log)?
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect())
-    }
-
-    #[test]
-    fn earnings_count_only_the_ten_days_shown() -> Result<(), Fault> {
-        let lines = report(12)?;
-        assert_eq!(lines.len(), SHOWN + 1);
-        for (at, line) in lines[..SHOWN].iter().enumerate() {
-            assert_eq!(line["message"], "in the book");
-            assert_eq!(line["day"], day(12 - at).to_string());
-        }
-        let summary = &lines[SHOWN];
-        assert_eq!(summary["message"], "the book so far");
-        assert_eq!(summary["days"], 12);
-        assert!(summary.get("sharpe").unwrap().is_null());
-        assert!(summary["turnover_yearly"].as_f64().unwrap() > 0.0);
-        Ok(())
-    }
-
-    #[test]
-    fn two_days_fail_or_report_earnings() -> Result<(), Fault> {
-        let lines = report(2)?;
-        assert_eq!(lines.len(), 2);
-        assert!(lines.iter().all(|line| line["message"] == "in the book"));
-        Ok(())
-    }
 
     #[test]
     fn the_book_skips_a_day_or_trades_one_twice() -> Result<(), Fault> {
@@ -205,9 +126,6 @@ mod tests {
         );
         assert!(rows.len() == 3 && rows[0].day == day(4) && rows[0].holdings == 2);
         assert!((rows[0].worth - 1000.0).abs() < 20.0);
-        fs::remove_file(archive.book_of(day(3)))?;
-        assert!(book().is_err());
-        end(&archive.book_of(day(3)), day(3))?;
         // The scores that the newest day of the book was to be traded by are gone.
         fs::remove_file(files.0.join(scores(4)))?;
         assert!(book().is_err());

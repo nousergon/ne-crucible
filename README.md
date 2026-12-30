@@ -38,10 +38,10 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 | `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads |
 | `write-features STORE DAY OUT_FILE` | The same for the stocks that are in an index on the day, from a copy of ne-data's store and nothing else |
 | `dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE]` | Trades a day that is over at a pretended broker, from what was known before it. See below |
-| `score ARCHIVE RECIPES NAME DAY` | Scores a day's stocks. [Scores](#scores) says how |
+| `score ARCHIVE RECIPES NAME [DAY]` | Scores a day's stocks. Without `DAY`, fills missing scores by `NAME`, oldest first, without replacing existing scores. Score the recipes it learns from first. A missing input day stops the run before it writes anything. A formula starts when features and all its input scores are available. A learned recipe starts later by the sum of its minimum training days, label horizon and refit cadence, all in trading days. [Scores](#scores) says how |
 | `choose ARCHIVE RECIPES NAME OTHER...` | For the monthly choice, compares each `OTHER` with the current `NAME` on archived scores (`lived`) and cross-validation (`tried`). It reports `better` as 1 only for a lead in both. It changes neither the archive nor the recipe in use |
 | `evening STORE ARCHIVE RECIPES NAME OTHER_SCORES` | Makes the features and scores of each published day that isn't scored by `NAME` in the archive, the oldest first. It goes on from the first day that `score` has scored by `NAME`: what is before that is the past, and must be there. Then it logs a line `in the archive` for each of the newest ten days: how many stocks, how alike another engine's `OTHER_SCORES/DAY.json` rank them (`alike`, `stocks_in_both`), and of a day that it made `rows_learned` and `ms`. Run again after a failure, it goes on where it stopped |
-| `book STORE ARCHIVE RECIPES NAME SETTINGS` | After `evening`, trades each day that is scored and later than the book, in a `dry-run` that goes on from the day before. The book is in `ARCHIVE/book/` and begins with cash alone on the newest day. Then it logs a line `in the book` for each of its newest ten days: worth, holdings, orders, and `look`, which is 1 if somebody should look at the day. From the third day on, one line `the book so far` follows with the number of days, total and annualized returns, annualized spread, Sharpe ratio, deepest fall and annualized turnover over the whole book |
+| `book STORE ARCHIVE RECIPES NAME SETTINGS` | After `evening`, trades each day that is scored and later than the book, in a `dry-run` that goes on from the day before. The book is in `ARCHIVE/book/` and begins with cash alone on the newest day. Then it logs a line `in the book` for each of its newest ten days: worth, holdings, orders, and `look`, which is 1 if somebody should look at the day |
 | `account` | Reads the account at Interactive Brokers once and logs how much of it came. It never sends an order |
 
 `ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.
@@ -90,9 +90,9 @@ from others also put their past scores there. Score one day first: its file show
 - **Gaps are counted, not filled.** If more rows are missing than the recipe allows, nothing is scored.
 - **No trading day may be missing** between the first file of a kind and the day that is scored, or the scores would change
   once somebody adds it.
-- **The archive is read once**, in the columns that the recipes use, before anything is made of it. A file that is broken, of
-  another day or from another recipe is a fault and not a gap, and so is one that comes or goes meanwhile.
-- **Nothing is kept but the scores.** The same archive always gives the same ones, so a second run on a day checks the
+- **For each day the recipes share one read of the features** in the columns they use. A file that is broken, of another
+  day or from another recipe is a fault and not a gap, and so is one that comes or goes meanwhile.
+- **Nothing is kept but the scores.** The same archive always gives the same ones, so a second run with `DAY` checks the
   first. A run that is killed while it writes can leave a `.partial-` file, which nothing reads.
 - **One run at a time** has the archive. A second one ends at once and says so.
 
