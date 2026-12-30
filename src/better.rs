@@ -121,7 +121,7 @@ mod tests {
     #[test]
     fn a_small_rho_is_rounded_away_inside_the_log() {
         let result = sequence(&[0.0], 1.0, 1e-10, 1.0 - f64::EPSILON / 2.0).unwrap();
-        assert!((result.upper - 149.01496734389849).abs() < 1e-9);
+        assert!((result.upper - 149.014_967_343_898_5).abs() < 1e-9);
     }
 
     #[test]
