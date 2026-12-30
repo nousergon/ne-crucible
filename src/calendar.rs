@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::Fault;
 
+/// The conventional number of trading sessions used to annualize daily figures.
+pub(crate) const SESSIONS_PER_YEAR: usize = 252;
+
 /// The exchange's full-day closures from 2024 to 2032. A date outside those years is refused, never guessed.
 const HOLIDAYS: [&str; 90] = [
     "2024-01-01",

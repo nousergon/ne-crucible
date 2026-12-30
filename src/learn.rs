@@ -199,9 +199,13 @@ impl Archive {
         Ok(all)
     }
 
-    /// The days that the new engine's own book has traded.
-    pub(crate) fn traded(&self) -> Result<BTreeSet<Date>, Fault> {
-        files(&self.folder.join("book"), ".json")
+    /// The days that the new engine's own book has traded, without a gap since it began.
+    pub(crate) fn traded(&self) -> Result<Vec<Date>, Fault> {
+        let days = files(&self.folder.join("book"), ".json")?;
+        match days.last() {
+            Some(last) => unbroken(&days, last.next()),
+            None => Ok(Vec::new()),
+        }
     }
 
     pub(crate) fn book_of(&self, day: Date) -> PathBuf {
@@ -520,8 +524,8 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Ten trading days in a row, without a holiday between them.
-    const DAYS: [&str; 10] = [
+    /// Trading days in a row, without a holiday between them.
+    const DAYS: [&str; 13] = [
         "2026-03-02",
         "2026-03-03",
         "2026-03-04",
@@ -532,6 +536,9 @@ pub(crate) mod tests {
         "2026-03-11",
         "2026-03-12",
         "2026-03-13",
+        "2026-03-16",
+        "2026-03-17",
+        "2026-03-18",
     ];
     const LINE: &str = "{features: [size], estimator: {kind: ols}, label_horizon_trading_days: 2, \
          refit_cadence_trading_days: 1, training_window: {kind: expanding, min_trading_days: 3}}";

@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{
+    calendar::SESSIONS_PER_YEAR,
     company,
-    features::{Bar, Features},
+    features::{self, Bar, Features},
     model::Scores,
 };
 
@@ -116,9 +117,7 @@ fn stance_caps(tickers: &[String], bars: &[Bar], features: &Features, day: &str)
             let recent = &close[close.len() - 21..];
             momentum = latest / recent[0] - 1.0;
             let daily: Vec<f64> = recent.windows(2).map(|w| w[1] / w[0] - 1.0).collect();
-            let mean = daily.iter().sum::<f64>() / daily.len() as f64;
-            let variance = daily.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (daily.len() - 1) as f64;
-            vol = variance.sqrt() * 252.0_f64.sqrt();
+            vol = features::std(&daily, 1) * (SESSIONS_PER_YEAR as f64).sqrt();
         }
         let ma50 = if close.len() == 50 {
             close.iter().sum::<f64>() / 50.0
