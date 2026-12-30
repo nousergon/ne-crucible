@@ -10,12 +10,23 @@ use std::{
     time::Instant,
 };
 
-use tracing::info;
+use tracing::{info, warn};
 
-use crate::{Fault, alone, calendar::Date, learn::Archive, model, ranked, recipe::Recipe};
+use crate::{
+    Fault, alone,
+    calendar::Date,
+    gaps::{self, Worse},
+    learn::Archive,
+    model, ranked,
+    recipe::Recipe,
+};
 
 /// So many days are in what a run says, so one that was made up for later is still seen.
 pub(crate) const SHOWN: usize = 10;
+
+/// An input that lacks its value for so many more of the stocks than the day before is worth a look. In more than 500 days
+/// of the past none ever lacked it for 0.6% more.
+const MORE_GAPS: f64 = 0.02;
 
 /// What an evening says of a day.
 #[derive(Debug, PartialEq)]
@@ -28,6 +39,15 @@ struct Row {
     /// Only of a day that this evening made: from how many rows the last recipe learned, and how long the day took.
     rows_learned: Option<usize>,
     ms: Option<u64>,
+    broken: Broken,
+}
+
+/// The inputs of the model that broke since the day before.
+#[derive(Debug, PartialEq)]
+struct Broken {
+    worse: Vec<Worse>,
+    /// With one value for all stocks.
+    stuck: Vec<String>,
 }
 
 /// Makes each published day that isn't done, the oldest first, and logs what the archive has of the newest days.
@@ -52,10 +72,30 @@ pub fn evening(
             stocks_in_both = row.stocks_in_both,
             rows_learned = row.rows_learned,
             ms = row.ms,
+            more_gaps = row.broken.worse.len(),
+            stuck = row.broken.stuck.len(),
             "in the archive"
         );
+        for Worse { column, before, today } in &row.broken.worse {
+            warn!(day = %row.day, column, before, today, "an input has more gaps than the day before");
+        }
+        for column in &row.broken.stuck {
+            warn!(day = %row.day, column, "an input has one value for all stocks");
+        }
     }
     Ok(())
+}
+
+/// It is read from the archive for each day that is said, so it is the same whenever the day was made.
+fn broken(archive: &Archive, recipe: &Recipe, day: Date) -> Result<Broken, Fault> {
+    let days = archive.featured()?;
+    let before = days.range(..day).next_back();
+    let before = before.ok_or_else(|| Fault::Input(format!("the archive has no features before {day}")))?;
+    let (before, today) = (archive.inputs(recipe, *before)?, archive.inputs(recipe, day)?);
+    Ok(Broken {
+        worse: gaps::worse(&gaps::of(&before)?, &gaps::of(&today)?, MORE_GAPS)?,
+        stuck: gaps::stuck(&before, &today),
+    })
 }
 
 fn catch_up(
@@ -110,6 +150,7 @@ fn catch_up(
             stocks_in_both: None,
             rows_learned: made.get(&day).map(|(rows, _)| *rows),
             ms: made.get(&day).map(|(_, ms)| *ms),
+            broken: broken(archive, recipe, day)?,
         };
         if theirs.try_exists().map_err(|fault| unusable(&fault))? {
             let theirs = model::read_scores(&theirs, &day.to_string())?.alpha;
@@ -214,6 +255,35 @@ mod tests {
         let made = evenings.made.borrow().len();
         assert!(evenings.run(&[1, 2, 3, 4], &first).unwrap()[0].ms.is_none());
         assert_eq!(evenings.made.borrow().len(), made);
+    }
+
+    #[test]
+    fn an_input_or_a_score_that_another_recipe_learns_from_breaks_unseen() -> Result<(), Fault> {
+        let files = Files::new(0);
+        let (archive, moved) = (files.archive(), FORMULA.replace("size", crate::features::MOVED));
+        let second = recipe(&[("second", &behind_first()), ("first", &moved)]);
+        files.features(1, &[1, 2, 3], |n| if n == 3 { f64::NAN } else { n as f64 });
+        files.features(2, &[1, 2, 3], |_| 0.5);
+        for at in 0..3 {
+            // On day 1 the third stock has no score, on day 2 all have the same.
+            let stocks = if at == 1 { 1..=2 } else { 1..=3 };
+            let alpha = stocks
+                .map(|n| (format!("S{n}"), if at == 2 { 1.0 } else { n as f64 }))
+                .collect();
+            let (first, scores) = (&second.others[0], model::Scores { alpha, spread: None });
+            let file = archive.scores_of(first, day(at));
+            fs::create_dir_all(file.parent().unwrap())?;
+            model::write_scores(&file, &day(at).to_string(), scores, &first.said)?;
+        }
+        let looks = |at| broken(&archive, &second, day(at));
+        let both = ["predictions[first]", crate::features::MOVED];
+        let gap = looks(1)?;
+        let worse: BTreeSet<&str> = gap.worse.iter().map(|of| of.column.as_str()).collect();
+        assert!(gap.stuck.is_empty() && worse == both.into());
+        let still = looks(2)?;
+        assert!(still.worse.is_empty() && still.stuck == both);
+        assert!(looks(0).is_err());
+        Ok(())
     }
 
     #[test]
