@@ -75,6 +75,50 @@ impl Archive {
         self.score_alone(recipe, day)
     }
 
+    /// Scores the days this recipe still lacks, oldest first. The last score of each day is its own.
+    pub fn score_missing(&self, recipe: &Recipe, mut report: impl FnMut(Date, Scored)) -> Result<(), Fault> {
+        let _alone = alone(&self.folder)?;
+        for day in self.to_score(recipe)? {
+            let mut scored = self.score_alone(recipe, day)?;
+            report(day, scored.pop().ok_or_else(|| fault("no recipe was scored"))?);
+        }
+        Ok(())
+    }
+
+    fn to_score(&self, recipe: &Recipe) -> Result<Vec<Date>, Fault> {
+        let features = self.featured()?;
+        let last = features.last().ok_or_else(|| fault("the archive has no features"))?;
+        let days = unbroken(&features, last.next())?;
+        let mut starts = Vec::new();
+
+        // Even the last day's inputs must be there before the first day is written.
+        let mut recipes = Vec::new();
+        in_order(recipe, &mut recipes);
+        recipes.pop();
+        for other in recipes {
+            let given = unbroken(&self.scored(other)?, last.next())?;
+            starts.push(*given.first().ok_or_else(|| missing(days[0]))?);
+            for day in given {
+                self.scores(other, day)?;
+            }
+        }
+        let first = first_day(&days, starts.into_iter());
+        let wait = match recipe.estimator {
+            Estimator::Formula(..) => 0,
+            Estimator::Learned { .. } => recipe.days.saturating_add(recipe.ahead).saturating_add(recipe.anew),
+        };
+        let scored = self.scored(recipe)?;
+        let mut missing = Vec::new();
+        for day in days.into_iter().skip(first).skip(wait) {
+            if scored.contains(&day) {
+                self.scores(recipe, day)?;
+            } else {
+                missing.push(day);
+            }
+        }
+        Ok(missing)
+    }
+
     /// The same for one that already has the archive alone.
     pub(crate) fn score_alone(&self, recipe: &Recipe, day: Date) -> Result<Vec<Scored>, Fault> {
         let mut recipes = Vec::new();
@@ -363,8 +407,7 @@ impl Past {
     fn known(&self, recipe: &Recipe) -> Result<Known, Fault> {
         let today = self.days.len() - 1;
         let since = |other: &Recipe| *self.scores[&other.name].keys().next().unwrap_or(&self.days[today]);
-        let since = recipe.others.iter().map(since).max().unwrap_or(self.days[0]);
-        let first = self.days.partition_point(|day| *day < since);
+        let first = first_day(&self.days, recipe.others.iter().map(since));
         let end = (today + 1).saturating_sub(self.days[today].sessions()? % recipe.anew);
         let settled = first..end.saturating_sub(recipe.ahead);
         let moved = self.columns.iter().position(|column| column == MOVED);
@@ -409,6 +452,12 @@ impl Past {
         }
         Ok(known)
     }
+}
+
+/// The first day with features and scores by every recipe this one learns from.
+fn first_day(days: &[Date], starts: impl Iterator<Item = Date>) -> usize {
+    let since = starts.max().unwrap_or(days[0]);
+    days.partition_point(|day| *day < since)
 }
 
 /// The recipes that this one learns from, each after those behind it, and then itself.
@@ -630,6 +679,77 @@ pub(crate) mod tests {
         let recipe = Recipe::read(&folder, files[0].0).unwrap();
         fs::remove_dir_all(folder).unwrap();
         recipe
+    }
+
+    #[test]
+    fn a_formula_skips_a_day_or_scores_it_twice() {
+        let files = Files::new(5);
+        let archive = files.archive();
+        let first = recipe(&[("first", FORMULA)]);
+        let run = || {
+            let mut made = Vec::new();
+            archive.score_missing(&first, |day, _| made.push(day)).unwrap();
+            made
+        };
+        assert_eq!(run(), (0..=5).map(day).collect::<Vec<_>>());
+        assert_eq!(archive.scored(&first).unwrap(), archive.featured().unwrap());
+        assert!(run().is_empty());
+    }
+
+    #[test]
+    fn a_broken_score_passes_for_a_finished_day_or_an_input() {
+        let files = Files::new(1);
+        let archive = files.archive();
+        let second = recipe(&[("second", &behind_first()), ("first", FORMULA)]);
+        let first = &second.others[0];
+        archive.score_missing(first, |_, _| {}).unwrap();
+        fs::write(archive.scores_of(first, day(1)), "{}").unwrap();
+        for recipe in [first, &second] {
+            let fault = archive.score_missing(recipe, |_, _| {}).unwrap_err();
+            assert!(fault.to_string().contains(DAYS[1]));
+        }
+        assert!(archive.scored(&second).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_run_starts_after_a_hole_or_scores_the_days_around_it_again() {
+        let files = Files::new(2);
+        let archive = files.archive();
+        let first = recipe(&[("first", FORMULA)]);
+        archive.score_missing(&first, |_, _| {}).unwrap();
+        fs::remove_file(archive.scores_of(&first, day(1))).unwrap();
+        let mut made = Vec::new();
+        archive.score_missing(&first, |day, _| made.push(day)).unwrap();
+        assert_eq!(made, [day(1)]);
+        assert!(archive.scores(&first, day(1)).is_ok());
+    }
+
+    #[test]
+    fn a_model_is_asked_to_score_before_it_can_have_learned() {
+        let files = Files::new(6);
+        let line = LINE
+            .replace("min_trading_days: 3", "min_trading_days: 1")
+            .replace("cadence_trading_days: 1", "cadence_trading_days: 2");
+        let line = recipe(&[("line", &line)]);
+        assert_eq!(files.archive().to_score(&line).unwrap(), [day(5), day(6)]);
+    }
+
+    #[test]
+    fn a_run_writes_before_it_finds_a_day_without_the_scores_it_needs() {
+        let files = Files::new(3);
+        let archive = files.archive();
+        let second = recipe(&[("second", &behind_first()), ("first", FORMULA)]);
+        let first = &second.others[0];
+        for at in 1..=2 {
+            archive.score(first, day(at)).unwrap();
+        }
+        let run = || archive.score_missing(&second, |_, _| {});
+        assert!(run().unwrap_err().to_string().contains(DAYS[3]));
+        assert!(archive.scored(&second).unwrap().is_empty());
+        archive.score(first, day(3)).unwrap();
+        run().unwrap();
+        assert_eq!(archive.scored(&second).unwrap(), archive.scored(first).unwrap());
+        assert!(!archive.scored(&second).unwrap().contains(&day(0)));
     }
 
     #[test]

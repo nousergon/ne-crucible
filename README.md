@@ -38,7 +38,7 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 | `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads |
 | `write-features STORE DAY OUT_FILE` | The same for the stocks that are in an index on the day, from a copy of ne-data's store and nothing else |
 | `dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE]` | Trades a day that is over at a pretended broker, from what was known before it. See below |
-| `score ARCHIVE RECIPES NAME DAY` | Scores a day's stocks. [Scores](#scores) says how |
+| `score ARCHIVE RECIPES NAME [DAY]` | Scores a day's stocks. Without `DAY`, scores the days with features that lack scores by `NAME`, oldest first. Score the recipes it learns from first. A formula starts when the features and those scores are all there. A learned model waits a further minimum training window, label horizon and refit cadence in trading days. [Scores](#scores) says how |
 | `evening STORE ARCHIVE RECIPES NAME OTHER_SCORES` | Makes the features and scores of each published day that isn't scored by `NAME` in the archive, the oldest first. It goes on from the first day that `score` has scored by `NAME`: what is before that is the past, and must be there. Then it logs a line `in the archive` for each of the newest ten days: how many stocks, how alike another engine's `OTHER_SCORES/DAY.json` rank them (`alike`, `stocks_in_both`), and of a day that it made `rows_learned` and `ms`. Run again after a failure, it goes on where it stopped |
 | `book STORE ARCHIVE RECIPES NAME SETTINGS` | After `evening`, trades each day that is scored and later than the book, in a `dry-run` that goes on from the day before. The book is in `ARCHIVE/book/` and begins with cash alone on the newest day. Then it logs a line `in the book` for each of its newest ten days: worth, holdings, orders, and `look`, which is 1 if somebody should look at the day |
 | `account` | Reads the account at Interactive Brokers once and logs how much of it came. It never sends an order |
@@ -89,8 +89,9 @@ from others also put their past scores there. Score one day first: its file show
 - **Gaps are counted, not filled.** If more rows are missing than the recipe allows, nothing is scored.
 - **No trading day may be missing** between the first file of a kind and the day that is scored, or the scores would change
   once somebody adds it.
-- **The archive is read once**, in the columns that the recipes use, before anything is made of it. A file that is broken, of
-  another day or from another recipe is a fault and not a gap, and so is one that comes or goes meanwhile.
+- **Before scoring each day**, the program reads the columns the recipes use. Without `DAY`, it checks the scores it
+  needs and those it will skip before writing anything. A broken file, one from another day or recipe, or one that
+  comes or goes while the archive is read is a fault.
 - **Nothing is kept but the scores.** The same archive always gives the same ones, so a second run on a day checks the
   first. A run that is killed while it writes can leave a `.partial-` file, which nothing reads.
 - **One run at a time** has the archive. A second one ends at once and says so.
