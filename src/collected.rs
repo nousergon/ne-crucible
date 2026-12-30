@@ -144,6 +144,13 @@ pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
     })
 }
 
+/// What a stock closed at on each day until `day`, with splits and dividends taken out. A day without a price isn't there.
+pub fn closes(store: &Path, day: Date, ticker: &str) -> Result<BTreeMap<Date, f64>, Fault> {
+    let bars = bars(&newest(store, &day.to_string())?)?.into_iter();
+    let known = bars.filter(|bar| bar.ticker == ticker && is_price(bar.close));
+    known.map(|bar| Ok((date(&bar.day)?, bar.close))).collect()
+}
+
 /// The listed names' price history, including the publication day. A null, a price that isn't above 0 and a volume below 0 are unknown (NaN), and so
 /// are all prices of a day whose low is above its high.
 pub fn bars(published: &Published) -> Result<Vec<Bar>, Fault> {
