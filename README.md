@@ -27,6 +27,11 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 `features` adds `features` and `inputs`, `members` adds `members` and `recorded`, and `session` adds `names` and
 `stances`.
 
+`ne-crucible report FILE...` reads JSON lines in file order, keeping the last result for each day and step.
+It prints counts for compare, features, members, session and chain, then differences and build faults by day
+and step. It exits 0 if all reported days match and 1 for differences, build failures or unreadable results.
+A `not built` line needs a `step` field.
+
 | Step | What it builds and compares |
 | --- | --- |
 | `features` | The day's feature table from its prices, against the recorded features |
