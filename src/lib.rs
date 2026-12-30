@@ -14,6 +14,7 @@ pub mod evening;
 pub mod features;
 pub mod folds;
 pub mod funds;
+pub mod gaps;
 pub mod graded;
 pub mod hard_risk;
 pub mod learn;

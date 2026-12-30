@@ -21,6 +21,7 @@ One row per module. A new module adds its row.
 | `src/collected.rs` | Reading a day from a local copy of ne-data's store: its publication, listed price history and company figures |
 | `src/company.rs` | The company inputs: their names, and what the filings say about each |
 | `src/features.rs` | The day's feature table, built from prices and company records exactly as Crucible builds it |
+| `src/gaps.rs` | Feature columns with more gaps than the day before or stuck at one value. Nothing calls it yet |
 | `src/funds.rs` | Counting, from the 13F reports, the funds that raised and cut their holding of each stock |
 | `src/solve.rs` | The one call to the optimizer: the best weights inside the limits |
 | `src/hard_risk.rs` | The hard-risk rules: loss floor, drawdown ladder and re-entry lockout, from the broker's facts |
