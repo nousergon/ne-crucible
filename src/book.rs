@@ -21,7 +21,8 @@ use crate::{
     exposure::{self, Exposure},
     features::Bar,
     learn::{Archive, unusable},
-    lineup::returns,
+    lineup::{names, returns},
+    morning::CASH,
     orders::{ByName, is_price},
     recipe::Recipe,
     risk::Risk,
@@ -69,7 +70,9 @@ pub fn book(
     if let newest @ 1.. = rows.len() - 1 {
         made.push((rows[newest].day, most(&rows, newest)?));
     }
-    let spread = spread(&rows[rows.len() - 1], &known)?;
+    let newest = &rows[rows.len() - 1];
+    let scores = archive.scores(recipe, newest.day)?.alpha;
+    let spread = spread(newest, &known, &scores, benchmark)?;
     for row in rows.iter().rev().take(SHOWN) {
         info!(
             day = %row.day,
@@ -137,21 +140,27 @@ fn closes(bars: &[Bar], ticker: &str) -> Result<BTreeMap<Date, f64>, Fault> {
     bars.map(|bar| Ok((Date::parse(&bar.day)?, bar.close))).collect()
 }
 
-/// How what is held at the end of the day is spread, as parts of the book's worth.
-fn spread(row: &Ended, known: &Known) -> Result<Exposure, Fault> {
+/// How what is held at the end of the day is spread, as parts of the book's worth. The covariance is the one that the next
+/// orders go by, so it is estimated from all that is scored or held, as they do it.
+fn spread(row: &Ended, known: &Known, scores: &ByName<f64>, benchmark: &str) -> Result<Exposure, Fault> {
     let worth = |of: &Stock| of.after.shares * of.after.price;
-    let held = row.stocks.iter().filter(|(_, of)| worth(of) > 0.0);
-    let (names, weights): (Vec<String>, Vec<f64>) =
-        held.map(|(name, of)| (name.clone(), worth(of) / row.worth)).unzip();
-    if names.is_empty() {
-        return Ok(Exposure::default());
-    }
-    let risk = Risk::new(&returns(&known.bars, &row.day.to_string(), &names))?;
-    let sectors: Vec<_> = names
+    let held: ByName<f64> = row
+        .stocks
         .iter()
-        .map(|name| known.sectors.get(name).map(String::as_str))
+        .map(|(name, of)| (name.clone(), worth(of) / row.worth))
+        .filter(|(_, weight)| *weight > 0.0)
         .collect();
-    exposure::of(&weights, &sectors, |a, b| risk.of(a, b))
+    let names = names(held.keys().chain(scores.keys()), benchmark, CASH);
+    let risk = Risk::new(&returns(&known.bars, &row.day.to_string(), &names))?;
+    let (mut places, mut weights, mut sectors) = (Vec::new(), Vec::new(), Vec::new());
+    for (place, name) in names.iter().enumerate() {
+        if let Some(weight) = held.get(name) {
+            places.push(place);
+            weights.push(*weight);
+            sectors.push(known.sectors.get(name).map(String::as_str));
+        }
+    }
+    exposure::of(&weights, &sectors, |a, b| risk.of(places[a], places[b]))
 }
 
 /// What the book and the market earned on each day of the book that the market has a return for. `returns` are the book's,
@@ -435,15 +444,16 @@ mod tests {
             sectors: [("AAA".into(), "Energy".into())].into(),
         };
         let held = |shares| stock(shares, 10.0, 0.0, 0.0, 0.0);
-        let both = spread(
-            &row(1, &[("AAA", held(30.0)), ("BBB", held(10.0)), ("CCC", held(0.0))]),
-            &known,
-        )?;
+        let scores = [("AAA".into(), 0.1), ("DDD".into(), 0.2)].into();
+        let of = |stocks: &[(&str, Stock)]| spread(&row(1, stocks), &known, &scores, "MARKET");
+        let both = of(&[("AAA", held(30.0)), ("BBB", held(10.0)), ("CCC", held(0.0))])?;
         assert!((both.invested - 0.4).abs() < 1e-12 && (both.effective - 1.6).abs() < 1e-12);
         assert_eq!(both.sectors, [("Energy".into(), 0.3), ("unknown".into(), 0.1)].into());
         assert!(both.swing_yearly > 0.3 * 0.09 * 252_f64.sqrt());
+        // The orders estimate the covariance from AAA too, which is scored. So BBB alone isn't without a risk.
+        assert!(of(&[("BBB", held(10.0))])?.swing_yearly > 0.0);
         // Cash alone.
-        assert_eq!(spread(&row(1, &[]), &known)?.invested, 0.0);
+        assert_eq!(of(&[])?.invested, 0.0);
         Ok(())
     }
 

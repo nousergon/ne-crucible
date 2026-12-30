@@ -49,12 +49,15 @@ pub fn lineup(of: &Known) -> Result<Lineup, Fault> {
     }
     let position: BTreeMap<&String, usize> = session.tickers.iter().zip(0..).collect();
     let held = of.held.iter().filter(|(_, weight)| **weight > 0.0);
-    let own: BTreeSet<&String> = held.map(|(name, _)| name).chain(&session.tickers).collect();
-    let own = own.into_iter().filter(|name| *name != of.cash && *name != of.benchmark);
-    let mut names: Vec<String> = own.cloned().collect();
+    let names = names(
+        held.map(|(name, _)| name).chain(&session.tickers),
+        of.benchmark,
+        of.cash,
+    );
+    let (own, others) = names.split_at(names.len() - 2);
 
     // The model names a return. The book wants how much better a name is than the others.
-    let alphas: Vec<f64> = names
+    let alphas: Vec<f64> = own
         .iter()
         .filter_map(|name| Some(session.alpha[*position.get(name)?]))
         .collect();
@@ -66,7 +69,7 @@ pub fn lineup(of: &Known) -> Result<Lineup, Fault> {
         volume: of.volumes.get(name).copied(),
         ..Stock::default()
     };
-    let own = names.iter().map(|name| match position.get(name) {
+    let stocks = own.iter().map(|name| match position.get(name) {
         Some(&at) => Stock {
             alpha: session.alpha[at] - mean,
             doubt: session.spread.as_ref().map(|spread| spread[at]),
@@ -76,20 +79,24 @@ pub fn lineup(of: &Known) -> Result<Lineup, Fault> {
         },
         None => common(name),
     });
-    let mut stocks: Vec<Stock> = own.collect();
-    for name in [of.benchmark, of.cash].map(str::to_owned) {
-        stocks.push(Stock {
-            eligible: true,
-            most: 1.0,
-            ..common(&name)
-        });
-        names.push(name);
-    }
+    let others = others.iter().map(|name| Stock {
+        eligible: true,
+        most: 1.0,
+        ..common(name)
+    });
+    let stocks = stocks.chain(others).collect();
     Ok(Lineup {
         returns: returns(of.bars, of.day, &names),
         names,
         stocks,
     })
+}
+
+/// The names of a day in the order of its covariance: `own`, each once and by its ticker, then the benchmark and cash.
+pub(crate) fn names<'a>(own: impl Iterator<Item = &'a String>, benchmark: &str, cash: &str) -> Vec<String> {
+    let own: BTreeSet<&String> = own.filter(|name| *name != cash && *name != benchmark).collect();
+    let others = [benchmark, cash].map(str::to_owned);
+    own.into_iter().cloned().chain(others).collect()
 }
 
 /// A name without a price on a day has a return of 0 there, and the whole change on its next day.

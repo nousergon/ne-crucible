@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// No ticker has brackets.
-const CASH: &str = "(cash)";
+pub(crate) const CASH: &str = "(cash)";
 /// So many days without a lower price make the lowest one a support.
 const SUPPORT_DAYS: usize = 20;
 
