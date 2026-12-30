@@ -34,6 +34,15 @@ impl Paired {
 
 /// First less second. Consecutive results overlap for `ahead - 1` days.
 pub fn paired(first: &BTreeMap<Date, f64>, second: &BTreeMap<Date, f64>, ahead: usize) -> Result<Paired, Fault> {
+    let (days, lags) = differences(first, second, ahead)?;
+    estimate(&days, lags)
+}
+
+pub(crate) fn differences(
+    first: &BTreeMap<Date, f64>,
+    second: &BTreeMap<Date, f64>,
+    ahead: usize,
+) -> Result<(Vec<f64>, usize), Fault> {
     let lags = ahead
         .checked_sub(1)
         .ok_or_else(|| Fault::Input("results must look ahead at least one day".into()))?;
@@ -41,7 +50,11 @@ pub fn paired(first: &BTreeMap<Date, f64>, second: &BTreeMap<Date, f64>, ahead: 
         .iter()
         .filter_map(|(day, a)| second.get(day).map(|b| a - b))
         .collect();
-    let (mean, error) = ranked::mean(&differences, lags)
+    Ok((differences, lags))
+}
+
+pub(crate) fn estimate(differences: &[f64], lags: usize) -> Result<Paired, Fault> {
+    let (mean, error) = ranked::mean(differences, lags)
         .ok_or_else(|| Fault::Input("too few shared days or invalid daily differences".into()))?;
     Ok(Paired {
         days: differences.len(),
