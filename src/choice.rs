@@ -24,12 +24,6 @@ pub struct Compared {
     pub found: Option<Found>,
 }
 
-impl Compared {
-    fn better(&self) -> bool {
-        self.found.as_ref().is_some_and(|f| f.better)
-    }
-}
-
 #[derive(Debug)]
 pub struct Found {
     pub mean: f64,
@@ -72,14 +66,10 @@ pub fn compared(first: &BTreeMap<Date, f64>, second: &BTreeMap<Date, f64>, ahead
     })
 }
 
-/// Whether chance beats the model on its own days.
-pub fn faded(days: &BTreeMap<Date, f64>, ahead: usize) -> Result<Compared, Fault> {
-    let chance = days.keys().map(|&day| (day, 0.0)).collect();
-    compared(&chance, days, ahead)
-}
-
 pub fn chosen(lived: &Compared, tried: &Compared) -> bool {
-    lived.better() && tried.better()
+    [lived, tried]
+        .iter()
+        .all(|c| c.found.as_ref().is_some_and(|f| f.better))
 }
 
 struct Grades {
@@ -121,9 +111,6 @@ pub fn choose(archive: &Archive, current: &Recipe, others: &[Recipe]) -> Result<
 
     let against = &current.name;
     let used = grade(current)?;
-    let comparison = faded(&used.lived, current.ahead)?;
-    let faded = u8::from(comparison.better());
-    info!(name = against, how = "lived", days = comparison.days, faded, "faded");
     for other in others {
         let name = &other.name;
         let candidate = grade(other)?;
@@ -199,12 +186,6 @@ mod tests {
                 rows.next().unwrap(),
                 json!({"message":"graded", "name":name, "how":"tried", "days":0})
             );
-            if name == "down" {
-                assert_eq!(
-                    rows.next().unwrap(),
-                    json!({"message":"faded", "name":name, "how":"lived", "days":2, "faded":0})
-                );
-            }
         }
         for (how, days) in [("lived", 2), ("tried", 0)] {
             assert_eq!(
@@ -243,21 +224,6 @@ mod tests {
         (0..days)
             .map(|i| (start.days_later(i), if i % 2 == 0 { even } else { odd }))
             .collect()
-    }
-
-    #[test]
-    fn missing_a_model_clearly_worse_than_chance() {
-        assert!(faded(&series(60, -0.35, 0.15), 1).unwrap().found.unwrap().better);
-    }
-
-    #[test]
-    fn flagging_a_model_that_beats_chance() {
-        assert!(!faded(&series(60, 0.35, -0.15), 1).unwrap().found.unwrap().better);
-    }
-
-    #[test]
-    fn declaring_a_model_faded_after_only_59_days() {
-        assert!(faded(&series(59, -0.35, 0.15), 1).unwrap().found.is_none());
     }
 
     fn example(mean: f64) -> Compared {

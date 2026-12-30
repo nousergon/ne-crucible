@@ -11,7 +11,7 @@ One row per module. A new module adds its row.
 | `src/ranked.rs` | How well scores ranked returns each day, and the mean and standard error across days |
 | `src/graded.rs` | Daily rank agreement and the mean difference between models on shared days, with its Newey-West standard error |
 | `src/better.rs` | A confidence sequence for the mean daily difference between two models |
-| `src/choice.rs` | `choose` grades archived scores and cross-validation, then reports whether each candidate beats the current model on shared days in both comparisons and whether the current model ranks clearly worse than chance on archived scores |
+| `src/choice.rs` | `choose` grades archived scores and cross-validation, then reports whether each candidate beats the current model on shared days in both comparisons |
 | `src/earned.rs` | Returns adjusted for money paid in or taken out, drawdown and turnover. Nothing calls it yet. The monthly choice between models will |
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
 | `src/lineup.rs` | From what is known at the end of a day to the names that its book is made of, for recorded and real days alike |
@@ -26,6 +26,7 @@ One row per module. A new module adds its row.
 | `src/hard_risk.rs` | The hard-risk rules: loss floor, drawdown ladder and re-entry lockout, from the broker's facts |
 | `src/calendar.rs` | NYSE trading days, from a fixed table of holidays |
 | `src/risk.rs` | How the names' returns move together (Ledoit-Wolf shrunk covariance) |
+| `src/exposure.rs` | How the book is spread across names and sectors and how much it may swing in a year. Nothing calls it yet. The book report will |
 | `src/settings.rs` | Reading the strategy's settings and cost model; refusing a value that isn't built |
 | `src/opening.rs` | From the account before a session and the notes of the last one to what the day's book is made from |
 | `src/morning.rs` | From what is known before a session to the orders of the day |
@@ -39,6 +40,7 @@ One row per module. A new module adds its row.
 | `src/broker/halt.rs` | Whether somebody stopped all orders for today or until the file is gone. A present file must be a valid JSON halt object |
 | `src/broker/ib.rs` | An account at Interactive Brokers, read through its gateway |
 | `src/broker/journal.rs` | What a day begins with, then each order written down before it goes, and which of them the broker doesn't know. One run at a time |
+| `src/broker/ledger.rs` | Whether the day's fills, fees and payments explain the change in cash and holdings. Nothing calls it yet. |
 | `src/broker/logged.rs` | A broker that writes each order down first, and counts one that may have gone as open |
 | `src/broker/look.rs` | Cash, holdings and orders of one moment, and what the orders take of the money and of the day's limit |
 | `src/broker/pretend.rs` | A broker that is only pretended, for tests and for days on which nothing may be sent |
@@ -46,9 +48,10 @@ One row per module. A new module adds its row.
 | `src/broker/protect.rs` | Ending the stops of a holding before it is sold, and keeping one on what is held |
 | `src/broker/run.rs` | A whole trading day: which order goes when, and what is there at the end |
 | `src/broker/summary.rs` | What each of the day's orders became, and what waiting for a good moment cost or saved |
-| `src/learn.rs` | What a model may learn from: which days, stocks and results were known. Then the day's scores |
+| `src/learn.rs` | What a model may learn from: which days, stocks and results were known. Scores one day or, under the archive lock, fills missing days after checking existing scores and the recipes they need |
 | `src/evening.rs` | Each evening: which days the archive still lacks, and how alike its scores and another engine's rank the stocks |
 | `src/book.rs` | The book of the new engine itself: which days it still has to trade, and how the newest ended |
+| `src/why.rs` | What each stock made for the book in a day, and the largest gains and losses. Nothing calls it yet. |
 | `src/recipe.rs` | Reading what a model learns, from what and how often, with the recipes behind it |
 | `src/stops.rs` | Which stops at the broker to cancel and to place |
 | `src/recorded.rs` | Reading a recorded day of Crucible, sharing the Parquet price-row mapping, and comparing a book built here with its recorded one |
