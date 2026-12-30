@@ -152,7 +152,7 @@ pub fn decide(
     if let Some(floor) = limits.position_loss_floor_pct {
         for (name, loss) in losses {
             // A floor that skips the names it can't price has holes exactly where a broker read went wrong.
-            let loss = loss.ok_or_else(|| Fault::Input(format!("{name} has no usable cost or price")))?;
+            let loss = loss.ok_or_else(|| Fault::Input("a holding has no usable cost or price".into()))?;
             if loss <= floor {
                 new_exits.insert(name.clone(), LOSS_FLOOR.to_string());
             }
