@@ -29,12 +29,12 @@ use crate::{
     rankings,
     session::{self, Session},
     settings,
-    timing::{Moments, Time, Timing, USUAL_CLOSE},
+    timing::{Moments, Time, Timing},
 };
 
 /// No broker has it, so nothing of a dry run passes for an order of a real account.
 const ACCOUNT: &str = "DRY-RUN";
-/// Of a usual day. The few short ones are played as long as any other.
+/// Of every day, in New York.
 const OPEN: Time = 9 * 3600 + 30 * 60;
 
 /// `dry_run.yaml`: what the day's book leaves open.
@@ -105,21 +105,65 @@ struct Look {
     without_stop: Vec<String>,
 }
 
+impl Look {
+    fn names(&self) -> [&Vec<String>; 5] {
+        [
+            &self.unknown,
+            &self.unpriced,
+            &self.unsent,
+            &self.lost,
+            &self.without_stop,
+        ]
+    }
+
+    /// Each session has at least one order, however small.
+    fn fine(&self) -> bool {
+        self.planned > 0 && !self.fallback && self.splits_known && self.names().iter().all(|names| names.is_empty())
+    }
+}
+
+/// How a day ended, for people.
+#[derive(Debug, PartialEq)]
+pub struct Ended {
+    pub day: Date,
+    pub worth: f64,
+    pub cash: f64,
+    pub holdings: usize,
+    pub planned: usize,
+    pub orders: usize,
+    pub bought: f64,
+    pub sold: f64,
+    pub paid_out: f64,
+    /// 1 if somebody should look at the day. The file of the day says at what.
+    pub look: u8,
+}
+
+/// Reads how `day` ended.
+pub fn ended(path: &Path, day: Date) -> Result<Ended, Fault> {
+    let done = read(path, day)?;
+    let total = total(&done.rows);
+    let held = done.held.values().map(|held| held.shares as f64 * held.price);
+    Ok(Ended {
+        day,
+        worth: done.cash + held.sum::<f64>(),
+        cash: done.cash,
+        holdings: done.held.len(),
+        planned: done.look.planned,
+        orders: total.orders,
+        bought: total.bought,
+        sold: total.sold,
+        paid_out: done.paid_out,
+        look: u8::from(!done.look.fine()),
+    })
+}
+
 impl Done {
     fn warn(&self) {
         let look = &self.look;
-        let names = [
-            &look.unknown,
-            &look.unpriced,
-            &look.unsent,
-            &look.lost,
-            &look.without_stop,
-        ];
-        // Each session has at least one order, however small.
-        if look.planned > 0 && !look.fallback && look.splits_known && names.iter().all(|names| names.is_empty()) {
+        if look.fine() {
             return;
         }
-        let [unknown, unpriced, unsent, lost, without_stop] = names.map(|names| names.join(" "));
+        let [unknown, unpriced, unsent, lost, without_stop] = look.names().map(|names| names.join(" "));
         warn!(
             day = %self.notes.day,
             run = self.run,
@@ -295,6 +339,14 @@ fn read(path: &Path, day: Date) -> Result<Done, Fault> {
     Ok(done)
 }
 
+/// When the day's session ends. A few are short.
+fn close(day: Date) -> Result<Time, Fault> {
+    let session = day.session()?.map(|(opens, closes)| Time::try_from(closes - opens));
+    let long = session.and_then(Result::ok);
+    let long = long.ok_or_else(|| Fault::Input(format!("{day} has no session")))?;
+    Ok(OPEN + long)
+}
+
 fn trade(
     of: &Known,
     last: Option<&Done>,
@@ -343,7 +395,8 @@ fn trade(
     }
     let shares = opening.iter().map(|(name, of)| (name.clone(), of.shares)).collect();
     let paid = opening.iter().map(|(name, of)| (name.clone(), of.cost)).collect();
-    let clock = Clock::new(OPEN, USUAL_CLOSE);
+    let close = close(of.day)?;
+    let clock = Clock::new(OPEN, close);
     let cash = last.map_or(limits.cash, |last| last.cash) + paid_out;
     let mut market = Market::new(ACCOUNT, cash, shares, ways, &clock)?.with_paid(paid);
     let mut old = BTreeSet::new();
@@ -411,7 +464,7 @@ fn trade(
 
     let set = run::Settings {
         account: ACCOUNT.into(),
-        timing: Timing::new(limits.moments.clone(), OPEN, USUAL_CLOSE)?,
+        timing: Timing::new(limits.moments.clone(), OPEN, close)?,
         cash_kept: limits.cash_kept,
         max_order: limits.max_order,
         max_session: limits.max_session,
@@ -585,7 +638,7 @@ fn prices(of: &Known, last: Option<&Done>) -> Prices {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::morning::tests::{RECIPE, SETTINGS, bars};
 
@@ -669,6 +722,13 @@ mod tests {
         done
     }
 
+    /// Writes a file of `day`.
+    pub(crate) fn end(path: &Path, day: Date) -> Result<(), Fault> {
+        let mut done = traded(FIRST, None, &bars(), &[("AAA", [10.2, 9.9, 10.0])])?;
+        done.notes.day = day;
+        model::save(path, &text(&done)?)
+    }
+
     fn bar(day: &str, name: &str, [high, low, close]: [f64; 3]) -> Bar {
         Bar {
             day: day.into(),
@@ -678,6 +738,14 @@ mod tests {
             close,
             volume: 1.0,
         }
+    }
+
+    #[test]
+    fn a_short_day_is_traded_until_four() -> Result<(), Fault> {
+        let at = |day: &str| close(Date::parse(day)?);
+        assert_eq!((at("2026-12-23")?, at("2026-12-24")?), (16 * 3600, 13 * 3600));
+        assert!(at("2026-12-25").is_err());
+        Ok(())
     }
 
     #[test]

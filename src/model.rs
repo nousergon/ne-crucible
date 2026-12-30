@@ -83,9 +83,8 @@ pub fn columns() -> impl Iterator<Item = &'static str> {
 /// The one text column.
 pub const SECTOR: &str = "sector_raw";
 
-/// Writes the day's features where the model reads them. A file already there is never replaced: a day's
-/// files are written once, so a later run can't change what an earlier decision read.
-pub fn write_features(path: &Path, features: &Features, companies: &BTreeMap<String, Company>) -> Result<(), Fault> {
+/// The day's features as the file that the model reads.
+pub fn features_table(features: &Features, companies: &BTreeMap<String, Company>) -> Result<Vec<u8>, Fault> {
     let rows = features.tickers.len();
     let day = Date::parse(&features.day)?.since_1970()?;
     let mut fields = vec![
@@ -122,10 +121,7 @@ pub fn write_features(path: &Path, features: &Features, companies: &BTreeMap<Str
         writer.write(&batch)?;
         writer.into_inner()
     };
-    save(
-        path,
-        &made().map_err(|_| Fault::Input("the features table can't be formed".into()))?,
-    )
+    made().map_err(|_| Fault::Input("the features table can't be formed".into()))
 }
 
 /// Written beside the target first and linked in whole, so a failed write leaves nothing that blocks a retry, and a file
