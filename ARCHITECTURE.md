@@ -5,7 +5,7 @@ One row per module. A new module adds its row.
 | Module | The one thing it owns |
 | --- | --- |
 | `src/main.rs` | Start the program, log one JSON line per key step with the run id, and exit 1 on failure |
-| `src/lib.rs` | The program's name, its error type and the lock that keeps two runs out of one folder |
+| `src/lib.rs` | The program's name, its error type, the shared JSON object reader and the lock that keeps two runs out of one folder |
 | `src/portfolio.rs` | The rules that turn alphas and the book held into the next book |
 | `src/rankings.rs` | The universe cut: which names the book may hold, ranked from the features |
 | `src/ranked.rs` | How well scores ranked returns each day, and the mean and standard error across days. The monthly choice between models will use the second |
@@ -31,6 +31,7 @@ One row per module. A new module adds its row.
 | `src/timing.rs` | Whether now is a good moment for an order, and why |
 | `src/trading_day.rs` | The orders of a day, minute by minute, and the money that buys may spend |
 | `src/broker/mod.rs` | What a trading day needs of a broker, and the key that tells our orders apart |
+| `src/broker/halt.rs` | Whether somebody stopped all orders for today or until the file is gone. A present file must be a valid JSON halt object. Nothing calls it yet; the clock of a real day will |
 | `src/broker/ib.rs` | An account at Interactive Brokers, read through its gateway |
 | `src/broker/journal.rs` | What a day begins with, then each order written down before it goes, and which of them the broker doesn't know. One run at a time |
 | `src/broker/logged.rs` | A broker that writes each order down first, and counts one that may have gone as open |
