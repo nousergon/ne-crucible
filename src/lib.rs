@@ -16,7 +16,6 @@ pub mod exposure;
 pub mod features;
 pub mod folds;
 pub mod funds;
-/// Pure checks for worsening gaps and stuck feature columns.
 pub mod gaps;
 pub mod graded;
 pub mod hard_risk;
