@@ -11,7 +11,7 @@ One row per module. A new module adds its row.
 | `src/ranked.rs` | How well scores ranked returns each day, and the mean and standard error across days. The monthly choice between models will use the second |
 | `src/graded.rs` | Daily rank agreement and the mean difference between models on shared days, with its Newey-West standard error. Nothing calls it yet. The monthly choice between models will |
 | `src/better.rs` | A confidence sequence for the mean daily difference between two models. Nothing calls it yet. The monthly choice between models will |
-| `src/earned.rs` | Returns adjusted for money paid in or taken out, drawdown and turnover. Nothing calls it yet. The monthly choice between models will |
+| `src/earned.rs` | Returns adjusted for money paid in or taken out, drawdown and turnover. `book` uses it to report performance over the whole book |
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
 | `src/lineup.rs` | From what is known at the end of a day to the names that its book is made of, for recorded and real days alike |
 | `model/model.py` | Learning from one table and scoring another. It keeps no model. The only Python here |
@@ -47,7 +47,7 @@ One row per module. A new module adds its row.
 | `src/broker/summary.rs` | What each of the day's orders became, and what waiting for a good moment cost or saved |
 | `src/learn.rs` | What a model may learn from: which days, stocks and results were known. Then the day's scores |
 | `src/evening.rs` | Each evening: which days the archive still lacks, and how alike its scores and another engine's rank the stocks |
-| `src/book.rs` | The book of the new engine itself: which days it still has to trade, and how the newest ended |
+| `src/book.rs` | The book of the new engine itself: which days it still has to trade, how the newest ended, and what the whole book earned |
 | `src/recipe.rs` | Reading what a model learns, from what and how often, with the recipes behind it |
 | `src/stops.rs` | Which stops at the broker to cancel and to place |
 | `src/recorded.rs` | Reading a recorded day of Crucible, sharing the Parquet price-row mapping, and comparing a book built here with its recorded one |

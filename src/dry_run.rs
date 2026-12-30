@@ -721,9 +721,10 @@ pub(crate) mod tests {
     }
 
     /// Writes a file of `day`.
-    pub(crate) fn end(path: &Path, day: Date) -> Result<(), Fault> {
+    pub(crate) fn end(path: &Path, day: Date, extra_cash: f64) -> Result<(), Fault> {
         let mut done = traded(FIRST, None, &bars(), &[("AAA", [10.2, 9.9, 10.0])])?;
         done.notes.day = day;
+        done.cash += extra_cash;
         model::save(path, &text(&done)?)
     }
 
