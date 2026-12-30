@@ -106,6 +106,24 @@ impl Archive {
         Ok(done)
     }
 
+    /// What each day's stocks earned, for every day whose result is there.
+    pub fn results(&self, recipe: &Recipe) -> Result<BTreeMap<Date, BTreeMap<String, f64>>, Fault> {
+        let listed = || self.featured();
+        steady(listed, |features| {
+            let Some(last) = features.last() else {
+                return Ok(BTreeMap::new());
+            };
+            let days = unbroken(features, last.next())?;
+            let tables = self.tables(&days, &[MOVED.into()])?;
+            let mut results = BTreeMap::new();
+            for at in 0..days.len().saturating_sub(recipe.ahead) {
+                let earned = |name: &String| result(recipe, &tables[at..], 0, name).map(|value| (name.clone(), value));
+                results.insert(days[at], tables[at].keys().filter_map(earned).collect());
+            }
+            Ok(results)
+        })
+    }
+
     /// Reads all that these recipes may need, once and before anything is made of it, so nothing in it that is wrong stays
     /// unseen. If a file came or went meanwhile, nobody knows which archive that was, and it is a fault.
     fn past(&self, recipes: &[&Recipe], day: Date) -> Result<Past, Fault> {
@@ -131,8 +149,7 @@ impl Archive {
             if days.last() != Some(&day) {
                 return Err(missing(day));
             }
-            let tables = days.iter().map(|day| self.features(*day, &columns));
-            let tables = tables.collect::<Result<_, Fault>>()?;
+            let tables = self.tables(&days, &columns)?;
             let mut scores = BTreeMap::new();
             for (recipe, days) in others.iter().zip(given) {
                 let of = unbroken(days, day)?.into_iter();
@@ -227,6 +244,10 @@ impl Archive {
     pub fn scores(&self, recipe: &Recipe, day: Date) -> Result<Scores, Fault> {
         let scores = model::read_scores_by(&recipe.said, &self.scores_of(recipe, day), &day.to_string());
         scores.map_err(|_| Fault::Input(format!("the scores of {day} can't be used, or are from another recipe")))
+    }
+
+    fn tables(&self, days: &[Date], columns: &[String]) -> Result<Vec<Rows>, Fault> {
+        days.iter().map(|day| self.features(*day, columns)).collect()
     }
 
     /// These columns of the day's features for each stock.
@@ -379,17 +400,10 @@ impl Past {
             let before = known.labels.len();
             for name in self.tables[today].keys() {
                 let Some(values) = rows.get(name) else { continue };
-                // From the close of the session to the one `ahead` sessions later. A split doesn't show in it.
-                let sum: f64 = self.tables[at + 1..=at + recipe.ahead]
-                    .iter()
-                    .map(|table| table.get(name).map_or(f64::NAN, |values| values[moved]))
-                    .sum();
-                let earned = sum.exp_m1();
-                let label = match recipe.target {
-                    Target::ForwardReturn => earned,
-                    Target::AbsForwardReturn => earned.abs(),
+                let Some(label) = result(recipe, &self.tables[at..], moved, name) else {
+                    continue;
                 };
-                if label.is_finite() && values.iter().all(|value| value.is_finite()) {
+                if values.iter().all(|value| value.is_finite()) {
                     for (column, value) in known.columns.iter_mut().zip(values) {
                         column.push(*value);
                     }
@@ -409,6 +423,20 @@ impl Past {
         }
         Ok(known)
     }
+}
+
+/// From the close of the first session to the one `ahead` sessions later. A split doesn't show in it.
+fn result(recipe: &Recipe, tables: &[Rows], moved: usize, name: &str) -> Option<f64> {
+    let sum: f64 = tables[1..=recipe.ahead]
+        .iter()
+        .map(|table| table.get(name).map(|values| values[moved]))
+        .sum::<Option<f64>>()?;
+    let earned = sum.exp_m1();
+    let label = match recipe.target {
+        Target::ForwardReturn => earned,
+        Target::AbsForwardReturn => earned.abs(),
+    };
+    label.is_finite().then_some(label)
 }
 
 /// The recipes that this one learns from, each after those behind it, and then itself.
@@ -630,6 +658,39 @@ pub(crate) mod tests {
         let recipe = Recipe::read(&folder, files[0].0).unwrap();
         fs::remove_dir_all(folder).unwrap();
         recipe
+    }
+
+    #[test]
+    fn a_result_uses_the_wrong_closes_or_is_given_before_the_last_close() {
+        let files = Files::new(2);
+        for at in 1..=2 {
+            files.features(at, &[1, 2], |n| if n == 1 { 1.1_f64.ln() } else { 0.9_f64.ln() });
+        }
+        let mut line = recipe(&[("line", LINE)]);
+        let results = files.archive().results(&line).unwrap();
+        assert_eq!(results.keys().copied().collect::<Vec<_>>(), [day(0)]);
+        assert!(close(results[&day(0)]["S1"], 0.21));
+        assert!(close(results[&day(0)]["S2"], -0.19));
+        line.target = Target::AbsForwardReturn;
+        assert!(close(files.archive().results(&line).unwrap()[&day(0)]["S2"], 0.19));
+    }
+
+    #[test]
+    fn a_missing_move_gives_a_result_or_costs_other_stocks_theirs() {
+        let files = Files::new(3);
+        files.features(1, &[1, 3], |n| moved(n, 1));
+        files.features(3, &[1, 2], |n| moved(n, 3));
+        let results = files.archive().results(&recipe(&[("line", LINE)])).unwrap();
+        assert_eq!(results[&day(0)].keys().collect::<Vec<_>>(), ["S1", "S3"]);
+        assert_eq!(results[&day(1)].keys().collect::<Vec<_>>(), ["S1"]);
+    }
+
+    #[test]
+    fn a_result_skips_a_missing_trading_day() {
+        let files = Files::new(3);
+        fs::remove_file(files.features_of(1)).unwrap();
+        let fault = files.archive().results(&recipe(&[("line", LINE)])).unwrap_err();
+        assert!(fault.to_string().contains(DAYS[1]));
     }
 
     #[test]
