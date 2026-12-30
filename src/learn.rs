@@ -169,13 +169,67 @@ impl Archive {
     }
 
     /// The days that this recipe has scored.
-    pub fn scored(&self, recipe: &Recipe) -> Result<BTreeSet<Date>, Fault> {
+    pub(crate) fn scored(&self, recipe: &Recipe) -> Result<BTreeSet<Date>, Fault> {
         files(&self.folder.join("scores").join(&recipe.name), ".json")
     }
 
+    /// Its scores for each day that it has scored, from an archive that is this recipe's own: whole up to the newest of these
+    /// days, and with nothing of any recipe that this one doesn't learn from. So what is unfinished in it may be cleared.
+    pub(crate) fn own(&self, recipe: &Recipe) -> Result<BTreeMap<Date, Scores>, Fault> {
+        let mut recipes = Vec::new();
+        in_order(recipe, &mut recipes);
+        let scores = self.folder.join("scores");
+        let folders = recipes.iter().map(|recipe| scores.join(&recipe.name));
+        for folder in folders.clone().chain([scores.clone(), self.folder.join("features")]) {
+            // A link would lead to files that aren't the archive's.
+            if !fs::symlink_metadata(folder).map_err(|fault| unusable(&fault))?.is_dir() {
+                return Err(fault("the archive has a file or a link in the place of a folder"));
+            }
+        }
+        for entry in fs::read_dir(&scores).map_err(|fault| unusable(&fault))? {
+            let folder = entry.map_err(|fault| unusable(&fault))?.path();
+            if !folders.clone().any(|own| own == folder) {
+                return Err(fault(
+                    "the archive has scores by a recipe that this one doesn't learn from",
+                ));
+            }
+        }
+        let Some(last) = self.scored(recipe)?.last().copied() else {
+            return Ok(BTreeMap::new());
+        };
+        let whole = |days: &BTreeSet<Date>| {
+            let days = unbroken(days, last.next())?;
+            if days.last() == Some(&last) {
+                Ok(days)
+            } else {
+                Err(missing(last))
+            }
+        };
+        whole(&self.featured()?)?;
+        let mut all = BTreeMap::new();
+        for recipe in recipes {
+            let of = whole(&self.scored(recipe)?)?.into_iter();
+            all = of
+                .map(|day| Ok((day, self.scores(recipe, day)?)))
+                .collect::<Result<_, Fault>>()?;
+        }
+        Ok(all)
+    }
+
     /// The days that have features.
-    pub(crate) fn featured(&self) -> Result<BTreeSet<Date>, Fault> {
+    fn featured(&self) -> Result<BTreeSet<Date>, Fault> {
         files(&self.folder.join("features"), ".parquet")
+    }
+
+    /// The days of which it has anything: features, or scores by this recipe or by those it learns from.
+    pub(crate) fn begun(&self, recipe: &Recipe) -> Result<BTreeSet<Date>, Fault> {
+        let mut recipes = Vec::new();
+        in_order(recipe, &mut recipes);
+        let mut all = self.featured()?;
+        for recipe in recipes {
+            all.append(&mut self.scored(recipe)?);
+        }
+        Ok(all)
     }
 
     /// Takes away the day's scores by this recipe and by those it learns from, and then its features.
@@ -192,11 +246,11 @@ impl Archive {
         Ok(())
     }
 
-    pub fn features_of(&self, day: Date) -> PathBuf {
+    pub(crate) fn features_of(&self, day: Date) -> PathBuf {
         self.folder.join("features").join(format!("{day}.parquet"))
     }
 
-    fn scores_of(&self, recipe: &Recipe, day: Date) -> PathBuf {
+    pub(crate) fn scores_of(&self, recipe: &Recipe, day: Date) -> PathBuf {
         self.folder
             .join("scores")
             .join(&recipe.name)

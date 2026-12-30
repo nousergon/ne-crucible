@@ -414,29 +414,13 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
             let (store, floor) = (Path::new(store), liquidity_floor()?);
             let archive = open(archive)?;
             let recipe = Recipe::read(Path::new(recipes), name)?;
-            let rows = evening(
-                &collected::days(store)?,
-                &archive,
-                &recipe,
-                Path::new(others),
-                |day, file| {
-                    let day = day.to_string();
-                    let of = collected::day(store, &day)?;
-                    let built = features::build(&of.bars, &day, &of.companies, floor)?;
-                    model::write_features(file, &built, &of.companies)
-                },
-            )?;
-            for row in rows {
-                info!(
-                    day = %row.day,
-                    stocks = row.stocks,
-                    alike = row.alike,
-                    stocks_in_both = row.stocks_in_both,
-                    rows_learned = row.rows_learned,
-                    ms = row.ms,
-                    "in the archive"
-                );
-            }
+            let days = || collected::days(store);
+            evening(days, &archive, &recipe, Path::new(others), |day, file| {
+                let day = day.to_string();
+                let of = collected::day(store, &day)?;
+                let built = features::build(&of.bars, &day, &of.companies, floor)?;
+                model::write_features(file, &built, &of.companies)
+            })?;
             return Ok(Outcome::Same);
         }
         _ => (),
