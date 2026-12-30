@@ -12,8 +12,7 @@ use std::{
 use tracing::info;
 
 use crate::{
-    Fault, alone,
-    beside::{self, Beside},
+    Fault, alone, beside,
     calendar::Date,
     dry_run::{self, Ended},
     earned,
@@ -80,17 +79,17 @@ pub fn book(
             "the book so far"
         );
         let market = pairs.iter().map(|(_, market)| 1.0 + market).reduce(|all, of| all * of);
-        let known = |what: fn(&Beside) -> f64| beside.as_ref().map_or(f64::NAN, what);
         // A number that isn't known is null.
+        let known = |number: Option<f64>| number.unwrap_or(f64::NAN);
         info!(
             days = pairs.len(),
-            market_total = market.map_or(f64::NAN, |all| all - 1.0),
-            beta = known(|of| of.beta),
-            alpha = known(|of| of.alpha),
-            alpha_error = known(|of| of.alpha_error),
-            alpha_yearly = known(|of| of.alpha_yearly),
-            correlation = known(|of| of.correlation),
-            apart_yearly = known(|of| of.apart_yearly),
+            market_total = known(market.map(|all| all - 1.0)),
+            beta = known(beside.beta),
+            alpha = known(beside.alpha),
+            alpha_error = known(beside.alpha_error),
+            alpha_yearly = known(beside.alpha_yearly),
+            correlation = known(beside.correlation),
+            apart_yearly = known(beside.apart_yearly),
             "beside the market"
         );
     }
