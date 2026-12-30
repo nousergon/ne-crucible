@@ -173,26 +173,30 @@ impl Archive {
         files(&self.folder.join("scores").join(&recipe.name), ".json")
     }
 
-    /// What this recipe has scored of each day, after a look at the whole archive up to the newest of them. No trading day may
-    /// lack its features or its scores since the first that it scored, and all scores must be by these recipes.
+    /// What this recipe has scored of each day, after a look at the whole archive up to the newest of them. From the first to
+    /// the newest day that it scored no trading day may lack its features or its scores by any of these recipes.
     pub(crate) fn whole(&self, recipe: &Recipe) -> Result<BTreeMap<Date, Scores>, Fault> {
         let scored = self.scored(recipe)?;
         let (Some(first), Some(last)) = (scored.first(), scored.last()) else {
             return Ok(BTreeMap::new());
         };
+        let whole = |mut days: BTreeSet<Date>| {
+            let days = unbroken(&days.split_off(first), last.next())?;
+            (days.first() == Some(first))
+                .then_some(days)
+                .ok_or_else(|| missing(*first))
+        };
+        whole(self.featured()?)?;
         let mut recipes = Vec::new();
         in_order(recipe, &mut recipes);
-        let days: BTreeSet<Date> = self.past(&recipes, *last)?.days.into_iter().collect();
-        if let Some(day) = days.range(first..).find(|day| !scored.contains(day)) {
-            return Err(missing(*day));
+        self.past(&recipes, *last)?;
+        let mut all = BTreeMap::new();
+        for recipe in recipes {
+            let days = whole(self.scored(recipe)?)?.into_iter();
+            let read = days.map(|day| Ok((day, self.scores(recipe, day)?)));
+            all = read.collect::<Result<_, Fault>>()?;
         }
-        if !days.contains(first) {
-            return Err(missing(*first));
-        }
-        scored
-            .into_iter()
-            .map(|day| Ok((day, self.scores(recipe, day)?)))
-            .collect()
+        Ok(all)
     }
 
     /// The days that have features.
@@ -526,6 +530,12 @@ pub(crate) mod tests {
          label_horizon_trading_days: 2, refit_cadence_trading_days: 2, \
          training_window: {kind: expanding, min_trading_days: 1}}";
 
+    /// The same formula of the scores by `first`.
+    pub(crate) fn behind_first() -> String {
+        let text = FORMULA.replace("features: [size]", "inputs: ['predictions[first]']");
+        text.replace("{size:", "{'predictions[first]':")
+    }
+
     pub(crate) fn day(at: usize) -> Date {
         Date::parse(DAYS[at]).unwrap()
     }
@@ -563,10 +573,10 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn features(&self, at: usize, stocks: &[usize], moved: impl Fn(usize) -> f64) {
-            self.features_to(&self.features_of(at), at, stocks, moved);
+            fs::write(self.features_of(at), self.table(at, stocks, moved)).unwrap();
         }
 
-        pub(crate) fn features_to(&self, to: &Path, at: usize, stocks: &[usize], moved: impl Fn(usize) -> f64) {
+        pub(crate) fn table(&self, at: usize, stocks: &[usize], moved: impl Fn(usize) -> f64) -> Vec<u8> {
             let tickers = stocks.iter().map(|n| Some(format!("S{n}"))).collect::<StringArray>();
             let days = Date32Array::from(vec![day(at).since_1970().unwrap(); stocks.len()]);
             let sizes = Float64Array::from_iter_values(stocks.iter().map(|n| *n as f64));
@@ -578,10 +588,9 @@ pub(crate) mod tests {
                 (MOVED, Arc::new(moves)),
             ]);
             let table = table.unwrap();
-            let file = fs::File::create(to).unwrap();
-            let mut writer = ArrowWriter::try_new(file, table.schema(), None).unwrap();
+            let mut writer = ArrowWriter::try_new(Vec::new(), table.schema(), None).unwrap();
             writer.write(&table).unwrap();
-            writer.close().unwrap();
+            writer.into_inner().unwrap()
         }
 
         pub(crate) fn archive(&self) -> Archive {
@@ -679,8 +688,7 @@ pub(crate) mod tests {
     #[test]
     fn a_recipe_is_scored_before_the_one_it_learns_from_or_twice_at_once_or_differently_the_second_time() {
         let files = Files::new(1);
-        let second = FORMULA.replace("features: [size]", "inputs: ['predictions[first]']");
-        let second = second.replace("{size:", "{'predictions[first]':");
+        let second = behind_first();
         let endless = second.replace("2.0", "1.0e+308");
         let second = recipe(&[("second", &second), ("first", FORMULA)]);
         let score = || files.archive().score(&second, day(1));

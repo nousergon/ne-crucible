@@ -11,7 +11,6 @@ use std::{
 };
 
 use tracing::info;
-use uuid::Uuid;
 
 use crate::{Fault, alone, calendar::Date, learn::Archive, model, ranked, recipe::Recipe};
 
@@ -32,7 +31,7 @@ struct Row {
 }
 
 /// Makes each published day that isn't done, the oldest first, and logs what the archive has of the newest days.
-/// `published` lists the days, and `features` writes those of a day to a file.
+/// `published` lists the days, and `features` makes the file with those of a day.
 ///
 /// The past ends with the first day that the recipe has scored. It is a fault if nothing is published after it, or if the
 /// other engine, whose scores are in `others`, has none of the newest days to compare with.
@@ -41,7 +40,7 @@ pub fn evening(
     archive: &Archive,
     recipe: &Recipe,
     others: &Path,
-    features: impl Fn(Date, &Path) -> Result<(), Fault>,
+    features: impl Fn(Date) -> Result<Vec<u8>, Fault>,
 ) -> Result<(), Fault> {
     // Until the last line is said, nobody else changes what it is about.
     let _alone = alone(&archive.folder)?;
@@ -64,7 +63,7 @@ fn catch_up(
     archive: &Archive,
     recipe: &Recipe,
     others: &Path,
-    features: impl Fn(Date, &Path) -> Result<(), Fault>,
+    features: impl Fn(Date) -> Result<Vec<u8>, Fault>,
 ) -> Result<Vec<Row>, Fault> {
     let mut scores = archive.whole(recipe)?;
     let (past, last) = match (scores.keys().next(), scores.keys().next_back()) {
@@ -82,16 +81,11 @@ fn catch_up(
     let mut made = BTreeMap::new();
     for day in published.range(last.next()..) {
         let start = Instant::now();
-        if begun.contains(day) {
-            let again = std::env::temp_dir().join(Uuid::new_v4().to_string());
-            features(*day, &again)?;
-            let same = same(&again, &archive.features_of(*day));
-            fs::remove_file(&again).map_err(|fault| unusable(&fault))?;
-            if !same.map_err(|fault| unusable(&fault))? {
-                return Err(Fault::Input(format!("the archive has other features of {day} already")));
-            }
-        } else {
-            features(*day, &archive.features_of(*day))?;
+        let (made_now, file) = (features(*day)?, archive.features_of(*day));
+        if !begun.contains(day) {
+            model::save(&file, &made_now)?;
+        } else if fs::read(file).map_err(|fault| unusable(&fault))? != made_now {
+            return Err(Fault::Input(format!("the archive has other features of {day} already")));
         }
         let mut learned = 0;
         for (name, stocks, rows_learned) in archive.score_alone(recipe, *day)? {
@@ -133,10 +127,6 @@ fn catch_up(
     Ok(rows)
 }
 
-fn same(one: &Path, other: &Path) -> io::Result<bool> {
-    Ok(fs::read(one)? == fs::read(other)?)
-}
-
 fn unusable(fault: &io::Error) -> Fault {
     Fault::Input(format!("a file can't be used: {:?}", fault.kind()))
 }
@@ -146,7 +136,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::learn::tests::{FORMULA, Files, day, recipe};
+    use crate::learn::tests::{FORMULA, Files, behind_first, day, recipe};
 
     fn days(of: &[usize]) -> BTreeSet<Date> {
         of.iter().map(|at| day(*at)).collect()
@@ -185,12 +175,11 @@ mod tests {
         }
 
         fn run(&self, published: &[usize], by: &Recipe) -> Result<Vec<Row>, String> {
-            let features = |on: Date, to: &Path| {
+            let features = |on: Date| {
                 let at = (0..9).find(|at| day(*at) == on).unwrap();
                 let stocks: Vec<usize> = (1..=*self.stocks.borrow()).collect();
                 self.made.borrow_mut().push(at);
-                self.files.features_to(to, at, &stocks, |n| n as f64);
-                Ok(())
+                Ok(self.files.table(at, &stocks, |n| n as f64))
             };
             let (archive, others) = (self.files.archive(), self.files.0.join("theirs"));
             catch_up(&days(published), &archive, by, &others, features).map_err(|fault| fault.to_string())
@@ -253,6 +242,23 @@ mod tests {
             }
         }
         assert_eq!(*evenings.made.borrow(), [1, 2]);
+
+        // The same holds for the scores that it learns from, also of the newest day.
+        let evenings = Evenings::new().0;
+        let (archive, second) = (
+            evenings.files.archive(),
+            recipe(&[("second", &behind_first()), ("first", FORMULA)]),
+        );
+        archive.score(&second, day(0)).unwrap();
+        other(&evenings.files, 1, r#"{"S1": 0.1, "S2": 0.3, "S3": 0.2}"#);
+        evenings.run(&[1], &second).unwrap();
+        for at in [0, 1] {
+            let file = archive.scores_of(&second.others[0], day(at));
+            let kept = fs::read(&file).unwrap();
+            fs::remove_file(&file).unwrap();
+            assert!(evenings.run(&[1], &second).unwrap_err().contains("lacks a file"));
+            fs::write(&file, kept).unwrap();
+        }
     }
 
     #[test]

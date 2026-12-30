@@ -348,7 +348,7 @@ fn write_features(
     out: &Path,
 ) -> Result<(), Box<dyn Error>> {
     let built = features::build(bars, day, companies, liquidity_floor()?)?;
-    model::write_features(out, &built, companies)?;
+    model::save(out, &model::features_table(&built, companies)?)?;
     info!(day, file = %out.display(), names = built.tickers.len(), "features written");
     Ok(())
 }
@@ -415,11 +415,11 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
             let archive = open(archive)?;
             let recipe = Recipe::read(Path::new(recipes), name)?;
             let days = || collected::days(store);
-            evening(days, &archive, &recipe, Path::new(others), |day, file| {
+            evening(days, &archive, &recipe, Path::new(others), |day| {
                 let day = day.to_string();
                 let of = collected::day(store, &day)?;
                 let built = features::build(&of.bars, &day, &of.companies, floor)?;
-                model::write_features(file, &built, &of.companies)
+                model::features_table(&built, &of.companies)
             })?;
             return Ok(Outcome::Same);
         }
