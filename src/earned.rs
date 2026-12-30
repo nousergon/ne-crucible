@@ -32,6 +32,8 @@ pub struct Earned {
     pub sharpe: Option<f64>,
     pub deepest_fall: f64,
     pub turnover_yearly: f64,
+    /// Of each day but the first.
+    pub returns: Vec<f64>,
 }
 
 /// The first close sets the starting high and has no return or turnover.
@@ -56,6 +58,7 @@ pub fn of(days: &[Day]) -> Result<Earned, Fault> {
     let mut turnover = 0.0;
     let mut mean = 0.0;
     let mut squares = 0.0;
+    let mut returns = Vec::new();
     for (i, [before, day]) in days.array_windows().enumerate() {
         let base = before.worth + day.paid_in;
         if !base.is_finite() || base <= 0.0 {
@@ -69,6 +72,7 @@ pub fn of(days: &[Day]) -> Result<Earned, Fault> {
 
         // Welford's running sum of squared deviations.
         let gain = factor - 1.0;
+        returns.push(gain);
         let difference = gain - mean;
         mean += difference / (i + 1) as f64;
         squares += difference * (gain - mean);
@@ -95,6 +99,7 @@ pub fn of(days: &[Day]) -> Result<Earned, Fault> {
         sharpe,
         deepest_fall,
         turnover_yearly,
+        returns,
     })
 }
 

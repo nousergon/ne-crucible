@@ -4,6 +4,7 @@
 //! on the newest day, because it is to be compared with others from now on, not to make up a past.
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -12,6 +13,7 @@ use tracing::info;
 
 use crate::{
     Fault, alone,
+    beside::{self, Beside},
     calendar::Date,
     dry_run::{self, Ended},
     earned,
@@ -21,13 +23,15 @@ use crate::{
 };
 
 /// Trades each day that is scored and later than the newest one in the book, the oldest first, and logs how the newest days
-/// of the book ended, then what it earned since it began if it has enough closes. `trade` gets the scores of the day before,
+/// of the book ended. If it has enough closes, it then says what the book earned since it began, and how that compares with
+/// the market, whose closes until a day `market` gives. `trade` gets the scores of the day before,
 /// the day, the file of the day before if the book had begun, and the file for how the day ends. It is a fault if the book
 /// doesn't end on the newest day that is scored.
 pub fn book(
     archive: &Archive,
     recipe: &Recipe,
     trade: impl Fn(&Path, Date, Option<&Path>, &Path) -> Result<(), Fault>,
+    market: impl FnOnce(Date) -> Result<BTreeMap<Date, f64>, Fault>,
 ) -> Result<(), Fault> {
     // Until the last line is said, nobody else changes what it is about.
     let _alone = alone(&archive.folder)?;
@@ -41,7 +45,10 @@ pub fn book(
                 traded: row.bought + row.sold,
             })
             .collect();
-        Some(earned::of(&days)?)
+        let earned = earned::of(&days)?;
+        let pairs = pairs(&rows, &earned.returns, &market(rows[rows.len() - 1].day)?);
+        let beside = beside::market(&pairs)?;
+        Some((earned, pairs, beside))
     } else {
         None
     };
@@ -60,7 +67,7 @@ pub fn book(
             "in the book"
         );
     }
-    if let Some(earned) = so_far {
+    if let Some((earned, pairs, beside)) = so_far {
         info!(
             days = rows.len(),
             total = earned.total,
@@ -72,8 +79,33 @@ pub fn book(
             turnover_yearly = earned.turnover_yearly,
             "the book so far"
         );
+        let market = pairs.iter().map(|(_, market)| 1.0 + market).reduce(|all, of| all * of);
+        let known = |what: fn(&Beside) -> f64| beside.as_ref().map_or(f64::NAN, what);
+        // A number that isn't known is null.
+        info!(
+            days = pairs.len(),
+            market_total = market.map_or(f64::NAN, |all| all - 1.0),
+            beta = known(|of| of.beta),
+            alpha = known(|of| of.alpha),
+            alpha_error = known(|of| of.alpha_error),
+            alpha_yearly = known(|of| of.alpha_yearly),
+            correlation = known(|of| of.correlation),
+            apart_yearly = known(|of| of.apart_yearly),
+            "beside the market"
+        );
     }
     Ok(())
+}
+
+/// What the book and the market earned on each day of the book that the market has a return for. `returns` are the book's,
+/// from its second day on.
+fn pairs(rows: &[Ended], returns: &[f64], market: &BTreeMap<Date, f64>) -> Vec<(f64, f64)> {
+    let days = rows.array_windows().zip(returns);
+    let pair = |([before, on], ours): (&[Ended; 2], &f64)| {
+        let theirs = market.get(&on.day)? / market.get(&before.day)? - 1.0;
+        Some((*ours, theirs))
+    };
+    days.filter_map(pair).collect()
 }
 
 fn catch_up(
@@ -171,7 +203,8 @@ mod tests {
         Ok(())
     }
 
-    fn report(days: usize) -> Result<Vec<Value>, Fault> {
+    /// The log of a book of so many days, beside a market with these closes.
+    fn report(days: usize, market: &[(usize, f64)]) -> Result<Vec<Value>, Fault> {
         let files = Files::new(days);
         let (archive, recipe) = (files.archive(), recipe(&[("first", FORMULA)]));
         for at in 0..=days {
@@ -185,7 +218,11 @@ mod tests {
         let (reader, writer) = io::pipe()?;
         let log = tracing_subscriber::fmt().json().with_writer(Arc::new(writer)).finish();
         tracing::subscriber::with_default(log, || {
-            book(&archive, &recipe, |_, _, _, _| panic!("the book already has this day"))
+            let trade = |_: &Path, _, _: Option<&Path>, _: &Path| panic!("the book already has this day");
+            book(&archive, &recipe, trade, |last| {
+                assert_eq!(last, day(days));
+                Ok(market.iter().map(|&(at, close)| (day(at), close)).collect())
+            })
         })?;
         Ok(io::read_to_string(reader)?
             .lines()
@@ -195,8 +232,8 @@ mod tests {
 
     #[test]
     fn the_book_so_far_counts_only_the_days_shown() -> Result<(), Fault> {
-        let rows = report(12)?;
-        assert_eq!(rows.len(), 11);
+        let rows = report(12, &[])?;
+        assert_eq!(rows.len(), 12);
         for (row, at) in rows[..10].iter().zip((3..=12).rev()) {
             assert_eq!(row["message"], "in the book");
             assert_eq!(row["day"], day(at).to_string());
@@ -212,12 +249,28 @@ mod tests {
         assert!(summary["spread_yearly"].as_f64().unwrap() > 0.0);
         assert!(summary["sharpe"].as_f64().unwrap() < 0.0);
         assert!(summary["turnover_yearly"].as_f64().unwrap() > 0.0);
+        // No market is known, and that isn't a market that stood still.
+        assert_eq!(rows[11]["days"], 0);
+        assert!(rows[11]["market_total"].is_null() && rows[11]["beta"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn a_day_without_a_market_shifts_the_others_beside_the_book() -> Result<(), Fault> {
+        // The book fell on its second day only. The market did so too, and has no close on the fifth.
+        let closes = [(1, 100.0), (2, 90.0), (3, 99.0), (4, 99.0), (6, 50.0), (7, 55.0)];
+        let rows = report(7, &closes)?;
+        let beside = &rows[8];
+        assert_eq!(beside["message"], "beside the market");
+        assert_eq!(beside["days"], 4);
+        assert!((beside["market_total"].as_f64().unwrap() - 0.089).abs() < 1e-9);
+        assert!(beside["beta"].as_f64().unwrap() > 0.0 && beside["correlation"].as_f64().unwrap() > 0.5);
         Ok(())
     }
 
     #[test]
     fn two_days_report_earnings_or_fail() -> Result<(), Fault> {
-        let rows = report(2)?;
+        let rows = report(2, &[])?;
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row["message"] == "in the book"));
         Ok(())
