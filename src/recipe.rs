@@ -35,10 +35,22 @@ pub struct Recipe {
     pub days: usize,
     /// The largest part of the rows that may have a gap.
     pub gaps: f64,
+    pub folds: Option<Folds>,
     /// The whole recipe, with those that it learns from, as text. Two recipes are the same if their texts are.
     pub said: String,
     /// What it says, and what each one behind it says, however far. Each is there once, so the text stays small.
     all: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Folds {
+    #[serde(rename = "n_groups")]
+    pub groups: usize,
+    #[serde(rename = "k_test")]
+    pub tested: usize,
+    #[serde(rename = "embargo_trading_days")]
+    pub embargo: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,9 +105,13 @@ struct Spec {
     training_window: Value,
     #[serde(default = "a_tenth")]
     max_incomplete_row_ratio: f64,
-    /// How recipes are compared. That is no matter of a day's scores.
-    #[serde(rename = "cpcv")]
-    _compared: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    cpcv: Option<Value>,
+}
+
+// Only an absent setting means None. An explicit null must pass the same checks as any other value.
+fn present<'de, D: serde::Deserializer<'de>>(given: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(given).map(Some)
 }
 
 fn earned() -> String {
@@ -209,6 +225,7 @@ impl Recipe {
             anew: spec.refit_cadence_trading_days,
             days: window.min_trading_days,
             gaps,
+            folds: spec.cpcv.map(named).transpose()?,
         })
     }
 }
@@ -289,6 +306,13 @@ mod tests {
             ("expanding", "rolling"),
             ("{features", "{target: another, features"),
             ("{features", "{surprise: 1, features"),
+            ("{features", "{cpcv: null, features"),
+            ("{features", "{cpcv: [4, 1, 0], features"),
+            ("{features", "{cpcv: {n_groups: 4, k_test: 1}, features"),
+            (
+                "{features",
+                "{cpcv: {n_groups: 4, k_test: 1, embargo_trading_days: 0, extra: 1}, features",
+            ),
             ("{features", "{max_incomplete_row_ratio: 1.0, features"),
             ("[size, age]", "[]"),
             ("[size, age]", "[size, size]"),
