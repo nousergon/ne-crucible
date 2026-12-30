@@ -84,7 +84,7 @@ fn compare_day(folder: &std::path::Path) -> recorded::Comparison {
         buying: record.buying,
     };
     let book = day.build(&Risk::new(&record.returns).unwrap()).unwrap();
-    recorded::compare(&record, &book.weights)
+    recorded::compare(&record, &book)
 }
 
 #[test]
