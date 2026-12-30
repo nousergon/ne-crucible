@@ -88,12 +88,10 @@ fn inside(store: &Path, name: impl AsRef<Path>, directory: bool) -> Result<PathB
     Ok(path)
 }
 
-/// The highest-numbered publication of the requested day, not a table of a different day.
-pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
-    let asked = date(day)?;
+/// What the store has published, by its number.
+fn publications(store: &Path) -> Result<BTreeMap<u64, (Date, Record)>, Fault> {
     let folder = inside(store, PUBLICATIONS, true)?;
-    let mut numbers = BTreeSet::new();
-    let (mut latest, mut found) = (None, None);
+    let mut all = BTreeMap::new();
     for entry in fs::read_dir(folder).map_err(io_fault("collected publication directory"))? {
         let path = entry.map_err(io_fault("collected publication entry"))?.path();
         if path.extension().is_none_or(|ext| ext != "json") {
@@ -105,9 +103,6 @@ pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
             .filter(|stem| stem.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|stem| stem.parse::<u64>().ok())
             .ok_or_else(|| Fault::Input("collected publication: invalid record number".into()))?;
-        if !numbers.insert(number) {
-            return Err(Fault::Input("collected publication: repeated record number".into()));
-        }
         let path = inside(store, &path, false)?;
         let bytes = fs::read(path).map_err(io_fault("collected publication read"))?;
         let record: Record = serde_json::from_slice(&bytes)
@@ -118,15 +113,26 @@ pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
         if let Some(path) = &record.members {
             relative(path)?;
         }
-        if latest.is_none_or(|(n, _)| number > n) {
-            latest = Some((number, on));
-        }
-        if on == asked && found.as_ref().is_none_or(|(n, _)| number > *n) {
-            found = Some((number, record));
+        if all.insert(number, (on, record)).is_some() {
+            return Err(Fault::Input("collected publication: repeated record number".into()));
         }
     }
+    Ok(all)
+}
+
+/// The days that the store has published.
+pub fn days(store: &Path) -> Result<BTreeSet<Date>, Fault> {
+    Ok(publications(store)?.into_values().map(|(day, _)| day).collect())
+}
+
+/// The highest-numbered publication of the requested day, not a table of a different day.
+pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
+    let asked = date(day)?;
+    let all = publications(store)?;
+    let latest = all.last_key_value().map(|(_, (on, _))| *on);
+    let found = all.into_values().rfind(|(on, _)| *on == asked);
     let (_, record) = found.ok_or_else(|| {
-        let latest = latest.map_or_else(|| "no published day".into(), |(_, on)| format!("newest day is {on}"));
+        let latest = latest.map_or_else(|| "no published day".into(), |on| format!("newest day is {on}"));
         Fault::Input(format!("no collected publication for {asked}; {latest}"))
     })?;
     let resolve = |path: PathBuf| inside(store, path, false);

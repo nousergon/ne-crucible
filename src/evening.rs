@@ -1,0 +1,271 @@
+//! The new engine's evening: makes the features and scores of each published day that the archive lacks.
+//!
+//! The scores by the last recipe are written last of all that a day needs, so a day that has them is done. Nothing in the
+//! archive is ever taken away or replaced: what a run that was cut short has left is made again and must be the same.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::Path,
+    time::Instant,
+};
+
+use tracing::info;
+use uuid::Uuid;
+
+use crate::{Fault, alone, calendar::Date, learn::Archive, model, ranked, recipe::Recipe};
+
+/// So many days are in what an evening says, so one that was made up for later is still seen.
+const SHOWN: usize = 10;
+
+/// What an evening says of a day.
+#[derive(Debug, PartialEq)]
+struct Row {
+    day: Date,
+    stocks: usize,
+    /// How alike the other engine ranks the stocks that both scored: 1 is the same order. None if it has no scores.
+    alike: Option<f64>,
+    stocks_in_both: Option<usize>,
+    /// Only of a day that this evening made: from how many rows the last recipe learned, and how long the day took.
+    rows_learned: Option<usize>,
+    ms: Option<u64>,
+}
+
+/// Makes each published day that isn't done, the oldest first, and logs what the archive has of the newest days.
+/// `published` lists the days, and `features` writes those of a day to a file.
+///
+/// The past ends with the first day that the recipe has scored. It is a fault if nothing is published after it, or if the
+/// other engine, whose scores are in `others`, has none of the newest days to compare with.
+pub fn evening(
+    published: impl Fn() -> Result<BTreeSet<Date>, Fault>,
+    archive: &Archive,
+    recipe: &Recipe,
+    others: &Path,
+    features: impl Fn(Date, &Path) -> Result<(), Fault>,
+) -> Result<(), Fault> {
+    // Until the last line is said, nobody else changes what it is about.
+    let _alone = alone(&archive.folder)?;
+    for row in catch_up(&published()?, archive, recipe, others, features)? {
+        info!(
+            day = %row.day,
+            stocks = row.stocks,
+            alike = row.alike,
+            stocks_in_both = row.stocks_in_both,
+            rows_learned = row.rows_learned,
+            ms = row.ms,
+            "in the archive"
+        );
+    }
+    Ok(())
+}
+
+fn catch_up(
+    published: &BTreeSet<Date>,
+    archive: &Archive,
+    recipe: &Recipe,
+    others: &Path,
+    features: impl Fn(Date, &Path) -> Result<(), Fault>,
+) -> Result<Vec<Row>, Fault> {
+    let mut scores = archive.whole(recipe)?;
+    let (past, last) = match (scores.keys().next(), scores.keys().next_back()) {
+        (Some(past), Some(last)) => (*past, *last),
+        _ => return Err(Fault::Input("the archive has no scores to go on from".into())),
+    };
+    // The next day would learn from features that nobody can make again.
+    let begun = archive.featured()?;
+    if let Some(day) = begun.range(last.next()..).find(|day| !published.contains(day)) {
+        return Err(Fault::Input(format!(
+            "the archive has features of {day}, which isn't published"
+        )));
+    }
+    scores.retain(|day, _| *day > past && published.contains(day));
+    let mut made = BTreeMap::new();
+    for day in published.range(last.next()..) {
+        let start = Instant::now();
+        if begun.contains(day) {
+            let again = std::env::temp_dir().join(Uuid::new_v4().to_string());
+            features(*day, &again)?;
+            let same = same(&again, &archive.features_of(*day));
+            fs::remove_file(&again).map_err(|fault| unusable(&fault))?;
+            if !same.map_err(|fault| unusable(&fault))? {
+                return Err(Fault::Input(format!("the archive has other features of {day} already")));
+            }
+        } else {
+            features(*day, &archive.features_of(*day))?;
+        }
+        let mut learned = 0;
+        for (name, stocks, rows_learned) in archive.score_alone(recipe, *day)? {
+            info!(%day, name, stocks, rows_learned, "scored");
+            learned = rows_learned;
+        }
+        scores.insert(*day, archive.scores(recipe, *day)?);
+        let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        made.insert(*day, (learned, ms));
+    }
+
+    if scores.is_empty() {
+        return Err(Fault::Input("nothing is published after the archive's past".into()));
+    }
+    let mut rows = Vec::new();
+    for (day, ours) in scores.into_iter().rev().take(SHOWN) {
+        let theirs = others.join(format!("{day}.json"));
+        let mut row = Row {
+            day,
+            stocks: ours.alpha.len(),
+            alike: None,
+            stocks_in_both: None,
+            rows_learned: made.get(&day).map(|(rows, _)| *rows),
+            ms: made.get(&day).map(|(_, ms)| *ms),
+        };
+        if theirs.try_exists().map_err(|fault| unusable(&fault))? {
+            let theirs = model::read_scores(&theirs, &day.to_string())?.alpha;
+            row.alike = ranked::agreement(&ours.alpha, &theirs)?;
+            if row.alike.is_none() {
+                return Err(Fault::Input(format!("the two scores of {day} can't be compared")));
+            }
+            row.stocks_in_both = Some(ours.alpha.keys().filter(|name| theirs.contains_key(*name)).count());
+        }
+        rows.push(row);
+    }
+    if rows.iter().all(|row| row.alike.is_none()) {
+        return Err(Fault::Input("the other engine has no scores of the newest days".into()));
+    }
+    Ok(rows)
+}
+
+fn same(one: &Path, other: &Path) -> io::Result<bool> {
+    Ok(fs::read(one)? == fs::read(other)?)
+}
+
+fn unusable(fault: &io::Error) -> Fault {
+    Fault::Input(format!("a file can't be used: {:?}", fault.kind()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::learn::tests::{FORMULA, Files, day, recipe};
+
+    fn days(of: &[usize]) -> BTreeSet<Date> {
+        of.iter().map(|at| day(*at)).collect()
+    }
+
+    /// The other engine's scores of a day.
+    fn other(files: &Files, at: usize, alpha: &str) {
+        let text = format!(
+            r#"{{"schema_version": "arm_predictions.v1", "trading_day": "{}", "predicted_alpha": {alpha}, "more": 1}}"#,
+            day(at)
+        );
+        fs::create_dir_all(files.0.join("theirs")).unwrap();
+        fs::write(files.0.join("theirs").join(format!("{}.json", day(at))), text).unwrap();
+    }
+
+    /// Which days were made, in this order, with so many stocks.
+    struct Evenings {
+        files: Files,
+        made: RefCell<Vec<usize>>,
+        stocks: RefCell<usize>,
+    }
+
+    impl Evenings {
+        fn new() -> (Self, Archive, Recipe) {
+            let files = Files::new(0);
+            let (archive, first) = (files.archive(), recipe(&[("first", FORMULA)]));
+            (
+                Self {
+                    files,
+                    made: RefCell::default(),
+                    stocks: RefCell::new(3),
+                },
+                archive,
+                first,
+            )
+        }
+
+        fn run(&self, published: &[usize], by: &Recipe) -> Result<Vec<Row>, String> {
+            let features = |on: Date, to: &Path| {
+                let at = (0..9).find(|at| day(*at) == on).unwrap();
+                let stocks: Vec<usize> = (1..=*self.stocks.borrow()).collect();
+                self.made.borrow_mut().push(at);
+                self.files.features_to(to, at, &stocks, |n| n as f64);
+                Ok(())
+            };
+            let (archive, others) = (self.files.archive(), self.files.0.join("theirs"));
+            catch_up(&days(published), &archive, by, &others, features).map_err(|fault| fault.to_string())
+        }
+    }
+
+    #[test]
+    fn a_day_that_came_late_or_was_cut_short_is_passed_over() {
+        let (evenings, archive, first) = Evenings::new();
+        other(&evenings.files, 1, r#"{"S1": 0.1, "S2": 0.3, "S3": 0.2}"#);
+        assert!(evenings.run(&[1], &first).unwrap_err().contains("no scores to go on"));
+        archive.score(&first, day(0)).unwrap();
+        assert!(evenings.run(&[0], &first).unwrap_err().contains("nothing is published"));
+
+        // Day 3 isn't published yet. What is left of day 4 is made again, and must be the same.
+        let fault = |published: &[usize]| evenings.run(published, &first).unwrap_err();
+        assert!(fault(&[0, 1, 2, 4]).contains("lacks a file"));
+        assert_eq!(archive.scored(&first).unwrap(), days(&[0, 1, 2]));
+        assert!(fault(&[0, 1, 2, 5]).contains("isn't published"));
+        evenings.stocks.replace(4);
+        assert!(fault(&[0, 1, 2, 3, 4]).contains("other features"));
+        fs::remove_file(archive.features_of(day(4))).unwrap();
+        let rows = evenings.run(&[0, 1, 2, 3, 4], &first).unwrap();
+        assert_eq!(*evenings.made.borrow(), [1, 2, 4, 3, 4, 4]);
+        let stocks: Vec<(Date, usize)> = rows.iter().map(|row| (row.day, row.stocks)).collect();
+        assert_eq!(stocks, [(day(4), 4), (day(3), 4), (day(2), 3), (day(1), 3)]);
+
+        // Without the last scores the day isn't done.
+        fs::remove_file(archive.scores_of(&first, day(4))).unwrap();
+        let again = evenings.run(&[1, 2, 3, 4], &first).unwrap();
+        assert!(again[0].ms.is_some() && again[1].ms.is_none());
+        let made = evenings.made.borrow().len();
+        assert!(evenings.run(&[1, 2, 3, 4], &first).unwrap()[0].ms.is_none());
+        assert_eq!(evenings.made.borrow().len(), made);
+    }
+
+    #[test]
+    fn an_evening_goes_on_from_an_archive_with_a_hole_or_of_another_recipe() {
+        let (evenings, archive, first) = Evenings::new();
+        archive.score(&first, day(0)).unwrap();
+        other(&evenings.files, 1, r#"{"S1": 0.1, "S2": 0.3, "S3": 0.2}"#);
+        evenings.run(&[1, 2], &first).unwrap();
+        let changed = recipe(&[("first", &FORMULA.replace("2.0", "3.0"))]);
+        assert!(
+            evenings
+                .run(&[1, 2, 3], &changed)
+                .unwrap_err()
+                .contains("another recipe")
+        );
+        for at in [0, 1, 2] {
+            for file in [archive.features_of(day(at)), archive.scores_of(&first, day(at))] {
+                // Without its first or last scores the archive is a shorter one, and whole.
+                if at != 1 && file.extension().unwrap() == "json" {
+                    continue;
+                }
+                let kept = evenings.files.0.join("kept");
+                fs::rename(&file, &kept).unwrap();
+                assert!(evenings.run(&[1, 2, 3], &first).unwrap_err().contains("lacks a file"));
+                fs::rename(&kept, &file).unwrap();
+            }
+        }
+        assert_eq!(*evenings.made.borrow(), [1, 2]);
+    }
+
+    #[test]
+    fn an_evening_says_all_is_well_without_a_comparison() {
+        let (evenings, archive, first) = Evenings::new();
+        archive.score(&first, day(0)).unwrap();
+        let run = || evenings.run(&[1, 2], &first);
+        assert!(run().unwrap_err().contains("no scores of the newest days"));
+        other(&evenings.files, 1, r#"{"S1": 0.1, "S2": 0.3, "S3": 0.2, "S4": 9.0}"#);
+        let rows = run().unwrap();
+        assert_eq!((rows[0].alike, rows[0].stocks_in_both), (None, None));
+        assert_eq!((rows[1].alike, rows[1].stocks_in_both), (Some(0.5), Some(3)));
+        other(&evenings.files, 2, r#"{"S1": 0.1, "S2": 0.1, "S3": 0.1}"#);
+        assert!(run().unwrap_err().contains("can't be compared"));
+    }
+}
