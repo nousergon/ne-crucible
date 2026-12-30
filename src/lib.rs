@@ -1,7 +1,6 @@
 //! Builds the day's stock portfolio from plain files: the book held, the model's alphas and the strategy's
 //! settings. The rule numbers in the comments are those of the rules list the engine is checked against.
 
-pub mod beside;
 pub mod better;
 pub mod book;
 pub mod broker;
@@ -12,6 +11,7 @@ pub mod company;
 pub mod dry_run;
 pub mod earned;
 pub mod evening;
+pub mod exposure;
 pub mod features;
 pub mod folds;
 pub mod funds;
@@ -36,6 +36,7 @@ mod solve;
 pub mod stops;
 pub mod timing;
 pub mod trading_day;
+pub mod why;
 
 use std::{fs::File, path::Path};
 
