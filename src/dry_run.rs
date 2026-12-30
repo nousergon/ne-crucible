@@ -105,21 +105,65 @@ struct Look {
     without_stop: Vec<String>,
 }
 
+impl Look {
+    fn names(&self) -> [&Vec<String>; 5] {
+        [
+            &self.unknown,
+            &self.unpriced,
+            &self.unsent,
+            &self.lost,
+            &self.without_stop,
+        ]
+    }
+
+    /// Each session has at least one order, however small.
+    fn fine(&self) -> bool {
+        self.planned > 0 && !self.fallback && self.splits_known && self.names().iter().all(|names| names.is_empty())
+    }
+}
+
+/// How a day ended, for people.
+#[derive(Debug, PartialEq)]
+pub struct Ended {
+    pub day: Date,
+    pub worth: f64,
+    pub cash: f64,
+    pub holdings: usize,
+    pub planned: usize,
+    pub orders: usize,
+    pub bought: f64,
+    pub sold: f64,
+    pub paid_out: f64,
+    /// 1 if somebody should look at the day. The file of the day says at what.
+    pub look: u8,
+}
+
+/// Reads how `day` ended.
+pub fn ended(path: &Path, day: Date) -> Result<Ended, Fault> {
+    let done = read(path, day)?;
+    let total = total(&done.rows);
+    let held = done.held.values().map(|held| held.shares as f64 * held.price);
+    Ok(Ended {
+        day,
+        worth: done.cash + held.sum::<f64>(),
+        cash: done.cash,
+        holdings: done.held.len(),
+        planned: done.look.planned,
+        orders: total.orders,
+        bought: total.bought,
+        sold: total.sold,
+        paid_out: done.paid_out,
+        look: u8::from(!done.look.fine()),
+    })
+}
+
 impl Done {
     fn warn(&self) {
         let look = &self.look;
-        let names = [
-            &look.unknown,
-            &look.unpriced,
-            &look.unsent,
-            &look.lost,
-            &look.without_stop,
-        ];
-        // Each session has at least one order, however small.
-        if look.planned > 0 && !look.fallback && look.splits_known && names.iter().all(|names| names.is_empty()) {
+        if look.fine() {
             return;
         }
-        let [unknown, unpriced, unsent, lost, without_stop] = names.map(|names| names.join(" "));
+        let [unknown, unpriced, unsent, lost, without_stop] = look.names().map(|names| names.join(" "));
         warn!(
             day = %self.notes.day,
             run = self.run,
@@ -594,7 +638,7 @@ fn prices(of: &Known, last: Option<&Done>) -> Prices {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::morning::tests::{RECIPE, SETTINGS, bars};
 
@@ -676,6 +720,13 @@ mod tests {
         let done = trade(&known, last, &rules, &limits, &journal, "run".into());
         fs::remove_dir_all(&journal)?;
         done
+    }
+
+    /// Writes a file of `day`.
+    pub(crate) fn end(path: &Path, day: Date) -> Result<(), Fault> {
+        let mut done = traded(FIRST, None, &bars(), &[("AAA", [10.2, 9.9, 10.0])])?;
+        done.notes.day = day;
+        model::save(path, &text(&done)?)
     }
 
     fn bar(day: &str, name: &str, [high, low, close]: [f64; 3]) -> Bar {

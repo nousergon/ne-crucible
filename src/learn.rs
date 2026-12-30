@@ -199,6 +199,15 @@ impl Archive {
         Ok(all)
     }
 
+    /// The days that the new engine's own book has traded.
+    pub(crate) fn traded(&self) -> Result<BTreeSet<Date>, Fault> {
+        files(&self.folder.join("book"), ".json")
+    }
+
+    pub(crate) fn book_of(&self, day: Date) -> PathBuf {
+        self.folder.join("book").join(format!("{day}.json"))
+    }
+
     /// The days that have features.
     pub(crate) fn featured(&self) -> Result<BTreeSet<Date>, Fault> {
         files(&self.folder.join("features"), ".parquet")
@@ -491,7 +500,7 @@ fn table(recipe: &Recipe, said: &str, known: &Known, rows: &Rows) -> Result<Vec<
     writer.into_inner()
 }
 
-fn unusable(fault: &std::io::Error) -> Fault {
+pub(crate) fn unusable(fault: &std::io::Error) -> Fault {
     Fault::Input(format!("the archive can't be used: {:?}", fault.kind()))
 }
 
