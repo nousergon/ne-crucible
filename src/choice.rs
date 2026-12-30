@@ -66,10 +66,20 @@ pub fn compared(first: &BTreeMap<Date, f64>, second: &BTreeMap<Date, f64>, ahead
     })
 }
 
+/// A lead for chance means the model ranks clearly worse than chance.
+pub fn faded(days: &BTreeMap<Date, f64>, ahead: usize) -> Result<Compared, Fault> {
+    let chance = days.keys().map(|&day| (day, 0.0)).collect();
+    compared(&chance, days, ahead)
+}
+
+impl Compared {
+    fn better(&self) -> bool {
+        self.found.as_ref().is_some_and(|f| f.better)
+    }
+}
+
 pub fn chosen(lived: &Compared, tried: &Compared) -> bool {
-    [lived, tried]
-        .iter()
-        .all(|c| c.found.as_ref().is_some_and(|f| f.better))
+    lived.better() && tried.better()
 }
 
 struct Grades {
@@ -127,6 +137,10 @@ pub fn choose(archive: &Archive, current: &Recipe, others: &[Recipe]) -> Result<
         let better = u8::from(chosen(&lived, &tried));
         info!(name, against, better, "chosen");
     }
+    let comparison = faded(&used.lived, current.ahead)?;
+    let days = comparison.days;
+    let faded = u8::from(comparison.better());
+    info!(name = against, how = "lived", days, faded, "faded");
     Ok(())
 }
 
@@ -197,6 +211,10 @@ mod tests {
             rows.next().unwrap(),
             json!({"message":"chosen", "name":"up", "against":"down", "better":0})
         );
+        assert_eq!(
+            rows.next().unwrap(),
+            json!({"message":"faded", "name":"down", "how":"lived", "days":2, "faded":0})
+        );
         assert!(rows.next().is_none());
         Ok(())
     }
@@ -224,6 +242,21 @@ mod tests {
         (0..days)
             .map(|i| (start.days_later(i), if i % 2 == 0 { even } else { odd }))
             .collect()
+    }
+
+    #[test]
+    fn a_model_ranking_clearly_worse_than_chance_goes_unnoticed() {
+        assert!(faded(&series(60, -0.35, 0.15), 1).unwrap().found.unwrap().better);
+    }
+
+    #[test]
+    fn a_model_beating_chance_is_reported_as_faded() {
+        assert!(!faded(&series(60, 0.35, -0.15), 1).unwrap().found.unwrap().better);
+    }
+
+    #[test]
+    fn fading_is_decided_after_only_59_days() {
+        assert!(faded(&series(59, -0.35, 0.15), 1).unwrap().found.is_none());
     }
 
     fn example(mean: f64) -> Compared {
