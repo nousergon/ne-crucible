@@ -5,16 +5,19 @@ pub mod broker;
 pub mod calendar;
 pub mod collected;
 pub mod company;
-pub mod earned;
+pub mod dry_run;
 pub mod features;
+pub mod folds;
 pub mod funds;
 pub mod hard_risk;
+pub mod learn;
 pub mod lineup;
 pub mod model;
 pub mod morning;
 pub mod opening;
 pub mod orders;
 pub mod portfolio;
+pub mod ranked;
 pub mod rankings;
 pub mod recipe;
 pub mod recorded;
@@ -26,6 +29,8 @@ mod solve;
 pub mod stops;
 pub mod timing;
 pub mod trading_day;
+
+use std::{fs::File, path::Path};
 
 /// The program's name, in one place, because it may change.
 pub const PRODUCT: &str = env!("CARGO_PKG_NAME");
@@ -46,6 +51,15 @@ pub enum Fault {
     Parquet(#[from] parquet::errors::ParquetError),
     #[error(transparent)]
     Arrow(#[from] arrow::error::ArrowError),
+}
+
+/// Until this is closed, no other run gets it for the same folder. The system also closes it when the program dies.
+pub(crate) fn alone(folder: &Path) -> Result<File, Fault> {
+    let unusable = |fault: std::io::Error| Fault::Input(format!("the folder can't be used: {:?}", fault.kind()));
+    let locked = File::open(folder).map_err(unusable)?;
+    let done = locked.try_lock();
+    done.map_err(|_| Fault::Rule("the folder can't be locked: another run may have it".into()))?;
+    Ok(locked)
 }
 
 /// Only where it is. The readers' own words quote what is there, and settings and holdings don't belong in a log.

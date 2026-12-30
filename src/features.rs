@@ -27,6 +27,12 @@ const EPS: f64 = 1e-8;
 /// Fewer funds moving than this is noise: the accumulation is 0.
 const MOVING_FUNDS: f64 = 3.0;
 
+/// Dollars traded in a day, over the last 20 days. It limits how much of a name may trade.
+pub const VOLUME: &str = "dollar_volume_20d_raw";
+
+/// How each stock moved in a session, in logarithms, with splits and dividends taken out.
+pub const MOVED: &str = "return_1d_log_return";
+
 /// One row of the daily price panel.
 #[derive(Clone, Debug)]
 pub struct Bar {
@@ -88,6 +94,16 @@ pub struct Features {
     pub day: String,
     pub tickers: Vec<String>,
     pub columns: BTreeMap<&'static str, Vec<f64>>,
+}
+
+impl Features {
+    /// The dollars traded in a day of each name.
+    pub fn volumes(&self) -> Result<BTreeMap<String, f64>, Fault> {
+        let of = self.columns.get(VOLUME);
+        let of = of.filter(|column| column.len() == self.tickers.len());
+        let of = of.ok_or_else(|| Fault::Input(format!("the built features have no {VOLUME} for every name")))?;
+        Ok(self.tickers.iter().cloned().zip(of.iter().copied()).collect())
+    }
 }
 
 /// The pillars, as weighted within-sector percentiles of their components. `true` ranks low as better.
@@ -369,7 +385,7 @@ fn price_series(bars: &[&Bar]) -> Series {
     );
     columns.insert("dist_from_52w_high_ratio", distance(&high));
     columns.insert("dist_from_52w_low_ratio", distance(&low));
-    columns.insert("dollar_volume_20d_raw", rolling(&notional, 20, mean));
+    columns.insert(VOLUME, rolling(&notional, 20, mean));
     columns.insert(
         "momentum_change_21d_log_return",
         recent
@@ -378,13 +394,13 @@ fn price_series(bars: &[&Bar]) -> Series {
             .map(|(a, b)| a - b)
             .collect(),
     );
-    columns.insert("return_1d_log_return", r);
+    columns.insert(MOVED, r);
     Series { columns }
 }
 
 /// Beta to the market over the last rows before each row, and what is left of the return without it.
 fn residual(series: &mut Series, market: &[f64]) {
-    let r = &series.columns["return_1d_log_return"];
+    let r = &series.columns[MOVED];
     let product: Vec<f64> = r.iter().zip(market).map(|(a, b)| a * b).collect();
     let square: Vec<f64> = market.iter().map(|m| m * m).collect();
     let (mr, mm) = (rolling(r, BETA, mean), rolling(market, BETA, mean));
@@ -455,7 +471,7 @@ pub fn build(
     // The market: the plain mean of every name's return that day.
     let mut sums: BTreeMap<&str, (f64, usize)> = BTreeMap::new();
     for (ticker, rows) in &by_name {
-        for (bar, r) in rows.iter().zip(&series[ticker].columns["return_1d_log_return"]) {
+        for (bar, r) in rows.iter().zip(&series[ticker].columns[MOVED]) {
             let sum = sums.entry(&bar.day).or_insert((0.0, 0));
             if !r.is_nan() {
                 sum.0 += r;
@@ -494,7 +510,7 @@ pub fn build(
                 .push(values.last().copied().unwrap_or(NAN));
         }
     }
-    let liquidity: Vec<f64> = columns["dollar_volume_20d_raw"]
+    let liquidity: Vec<f64> = columns[VOLUME]
         .iter()
         .map(|d| {
             if d.is_nan() {

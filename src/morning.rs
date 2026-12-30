@@ -32,8 +32,10 @@ pub struct Before<'a> {
     pub notes: Option<&'a Notes>,
     /// What the model says at the end of the day before.
     pub session: &'a Session,
-    /// Until the session before. The reader of ne-data's prices has refused what can't be a price. A missing one is NaN.
+    /// Until the session before, in shares of the day itself. The reader of ne-data's prices has refused what can't be a price. A missing one is NaN.
     pub bars: &'a [Bar],
+    /// Whether somebody knows what splits on the day. If not, a split looks like a fall, so no name is sold because it fell.
+    pub splits_known: bool,
     /// Dollars traded in a day, over the last 20 days.
     pub volumes: &'a ByName<f64>,
 }
@@ -184,7 +186,8 @@ impl Morning {
                 max_session: rules.max_session,
                 forced,
                 no_buys: open.risk.circuit_breaker,
-                closes,
+                // Without them there is no gap stop.
+                closes: if of.splits_known { closes } else { ByName::new() },
                 live: None,
                 gap: rules.gap,
             },
@@ -255,11 +258,11 @@ fn support(bars: &[Bar]) -> ByName<f64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{hard_risk, orders::Side, settings};
 
-    const SETTINGS: &str = "portfolio: {risk_aversion: 1.0, cash_sleeve_pct: 0.1, \
+    pub(crate) const SETTINGS: &str = "portfolio: {risk_aversion: 1.0, cash_sleeve_pct: 0.1, \
         min_position_pct: 0.0, max_position_pct: 0.5, max_pct_adv: null, max_daily_turnover: null, \
         sigma_horizon_days: 1, conviction_budget_gate_enabled: false, conviction_ir_floor: 0.1, \
         conviction_ir_full: 0.2, conviction_budget_min_multiple: 0.5, conviction_gate_min_names: 2, \
@@ -269,11 +272,11 @@ mod tests {
         hard_risk_reentry_lockout_sessions: 1, drawdown_circuit_breaker_at: null, drawdown_half_size_at: null, \
         drawdown_quarter_size_at: null, drawdown_forced_exits_at_half: null, \
         drawdown_forced_exits_at_quarter: null}";
-    const RECIPE: &str = "spec: {benchmark: FUND, cost_model: {name: flat_bps_v0, \
+    pub(crate) const RECIPE: &str = "spec: {benchmark: FUND, cost_model: {name: flat_bps_v0, \
         params: {half_spread_bps: 1.0, commission_bps: 1.0, slippage_bps: 1.0}}}";
 
     /// March has a session on each of these days. Each name costs 10 at the end of the last one.
-    fn bars() -> Vec<Bar> {
+    pub(crate) fn bars() -> Vec<Bar> {
         let names = ["AAA", "BBB", "CCC", "FUND"].into_iter().enumerate();
         let bar = |(i, name): (usize, &str), on: usize| {
             let close = 10.0 + ((i * 5 + on * 7) % 11) as f64 * 0.01 * (30 - on) as f64 / 30.0;
@@ -303,6 +306,10 @@ mod tests {
     }
 
     fn morning(yaml: &str, money: f64, price: f64, bars: &[Bar]) -> Result<Morning, Fault> {
+        morning_if(true, yaml, money, price, bars)
+    }
+
+    fn morning_if(splits_known: bool, yaml: &str, money: f64, price: f64, bars: &[Bar]) -> Result<Morning, Fault> {
         let position = Position {
             shares: 50,
             cost: 10.0,
@@ -330,6 +337,7 @@ mod tests {
                     stance_cap: vec![1.0; 3],
                 },
                 bars,
+                splits_known,
                 volumes: &volumes,
             },
             &Rules {
@@ -368,6 +376,10 @@ mod tests {
         let fell = orders("null", 8.0, &bars)?;
         assert_eq!(said(&fell)[0], ("AAA", Side::Sell, 50, true));
         assert!(fell[1..].iter().all(|of| !of.at_once));
+        // Unless it may only have split.
+        let day = morning_if(false, &SETTINGS.replace("BAND", "null"), 1000.0, 8.0, &bars)?;
+        let prices = day.unpriced().into_iter().map(|name| (name, 10.0)).collect();
+        assert!(day.orders(&prices)?.iter().all(|of| !of.at_once));
         Ok(())
     }
 
