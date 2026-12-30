@@ -13,6 +13,7 @@ One row per module. A new module adds its row.
 | `src/better.rs` | A confidence sequence for the mean daily difference between two models |
 | `src/choice.rs` | `choose` grades archived scores and cross-validation, then reports whether each candidate beats the current model on shared days in both comparisons |
 | `src/earned.rs` | Returns adjusted for money paid in or taken out, drawdown and turnover. Nothing calls it yet. The monthly choice between models will |
+| `src/beside.rs` | The book's daily returns regressed on the market's and the yearly spread of their difference. Nothing calls it yet. |
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
 | `src/lineup.rs` | From what is known at the end of a day to the names that its book is made of, for recorded and real days alike |
 | `model/model.py` | Learning from one table and scoring another. It keeps no model. The only Python here |
