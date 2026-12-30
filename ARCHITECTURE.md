@@ -8,11 +8,11 @@ One row per module. A new module adds its row.
 | `src/lib.rs` | The program's name, its error type, the shared JSON object reader and the lock that keeps two runs out of one folder |
 | `src/portfolio.rs` | The rules that turn alphas and the book held into the next book |
 | `src/rankings.rs` | The universe cut: which names the book may hold, ranked from the features |
-| `src/ranked.rs` | How well scores ranked returns each day, and the mean and standard error across days. The monthly choice between models will use the second |
+| `src/ranked.rs` | How well scores ranked returns each day, and the mean and standard error across days |
 | `src/graded.rs` | Daily rank agreement and the mean difference between models on shared days, with its Newey-West standard error |
 | `src/better.rs` | A confidence sequence for the mean daily difference between two models |
-| `src/choice.rs` | Whether one model is better on shared days in both comparisons. Nothing calls it yet. The command for the monthly choice will |
-| `src/earned.rs` | Returns adjusted for money paid in or taken out, drawdown and turnover. Used by the new engine's own book |
+| `src/choice.rs` | `choose` grades archived scores and cross-validation, then reports whether each candidate beats the current model on shared days in both comparisons |
+| `src/earned.rs` | Returns adjusted for money paid in or taken out, drawdown and turnover. Nothing calls it yet. The monthly choice between models will |
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
 | `src/lineup.rs` | From what is known at the end of a day to the names that its book is made of, for recorded and real days alike |
 | `model/model.py` | Learning from one table and scoring another. It keeps no model. The only Python here |
