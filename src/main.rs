@@ -2,8 +2,8 @@
 //! features, universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
 //! line per day and exits with 0 if every day is the same, 1 if at least one day differs and every day was built,
 //! or 2 if at least one day was not built or the arguments are wrong. `ne-crucible account` reads the account at the
-//! broker once, `write-features` makes a day's features, `score` scores a day's stocks, `evening` does both for each
-//! day that is still missing, and `book` trades them in the new engine's own book.
+//! broker once, `write-features` makes a day's features, `score` scores one day or fills missing scores, `evening`
+//! makes both features and scores for days that are still missing, and `book` trades them in the new engine's own book.
 
 use std::{collections::BTreeMap, error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
 
@@ -29,7 +29,7 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME DAY | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | book STORE ARCHIVE RECIPES NAME SETTINGS | account";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME [DAY] | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | book STORE ARCHIVE RECIPES NAME SETTINGS | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// A Python with the libraries of `model/`, if it isn't the one that a release is installed with.
@@ -401,14 +401,21 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
             dry_run(&files, day, liquidity_floor()?)?;
             return Ok(Outcome::Same);
         }
-        [command, archive, recipes, name, day] if command == "score" => {
+        [command, archive, recipes, name, day @ ..] if command == "score" && day.len() < 2 => {
             let start = Instant::now();
             let archive = open(archive)?;
             let recipe = Recipe::read(Path::new(recipes), name)?;
-            for (name, stocks, rows_learned) in archive.score(&recipe, Date::parse(day)?)? {
+            let report = |day: &str, (name, stocks, rows_learned)| {
                 info!(day, name, stocks, rows_learned, "scored");
+            };
+            if let Some(day) = day.first() {
+                for scored in archive.score(&recipe, Date::parse(day)?)? {
+                    report(day, scored);
+                }
+                info!(day, name, ms = start.elapsed().as_millis(), "all scored");
+            } else {
+                archive.score_missing(&recipe, |day, scored| report(&day.to_string(), scored))?;
             }
-            info!(day, name, ms = start.elapsed().as_millis(), "all scored");
             return Ok(Outcome::Same);
         }
         [command, store, archive, recipes, name, others] if command == "evening" => {
