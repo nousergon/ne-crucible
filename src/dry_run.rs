@@ -30,6 +30,7 @@ use crate::{
     session::{self, Session},
     settings,
     timing::{Moments, Time, Timing},
+    why::{Holding, Stock},
 };
 
 /// No broker has it, so nothing of a dry run passes for an order of a real account.
@@ -79,8 +80,8 @@ struct Done {
     run: String,
     notes: Notes,
     cash: f64,
-    /// What came in before the session: dividends, the worth of spin-offs and parts of shares.
-    paid_out: f64,
+    /// What came in from each stock before the session: dividends, the worth of spin-offs and parts of shares.
+    paid_out: ByName<f64>,
     held: ByName<Held>,
     rows: Vec<Row>,
     look: Look,
@@ -134,6 +135,8 @@ pub struct Ended {
     pub paid_out: f64,
     /// 1 if somebody should look at the day. The file of the day says at what.
     pub look: u8,
+    /// Each stock that was held, traded or paid on the day. What was held before isn't in the day's file.
+    pub(crate) stocks: ByName<Stock>,
 }
 
 /// Reads how `day` ended.
@@ -150,12 +153,38 @@ pub fn ended(path: &Path, day: Date) -> Result<Ended, Fault> {
         orders: total.orders,
         bought: total.bought,
         sold: total.sold,
-        paid_out: done.paid_out,
+        paid_out: done.paid(),
         look: u8::from(!done.look.fine()),
+        stocks: done.stocks(),
     })
 }
 
 impl Done {
+    /// The sum of nothing is -0 in Rust.
+    fn paid(&self) -> f64 {
+        self.paid_out.values().sum::<f64>() + 0.0
+    }
+
+    /// What the day did with each stock.
+    fn stocks(&self) -> ByName<Stock> {
+        let mut stocks: ByName<Stock> = ByName::new();
+        for (name, held) in &self.held {
+            let (shares, price) = (held.shares as f64, held.price);
+            stocks.entry(name.clone()).or_default().after = Holding { shares, price };
+        }
+        for row in &self.rows {
+            let stock = stocks.entry(row.name.clone()).or_default();
+            match row.side {
+                Side::Buy => stock.bought += row.money(),
+                Side::Sell => stock.sold += row.money(),
+            }
+        }
+        for (name, paid) in &self.paid_out {
+            stocks.entry(name.clone()).or_default().paid = *paid;
+        }
+        stocks
+    }
+
     fn warn(&self) {
         let look = &self.look;
         if look.fine() {
@@ -302,7 +331,7 @@ pub fn dry_run(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
         orders = total.orders,
         bought = total.bought,
         sold = total.sold,
-        paid_out = done.paid_out,
+        paid_out = done.paid(),
         worth_before = done.look.worth_before,
         "traded"
     );
@@ -369,7 +398,7 @@ fn trade(
         priced,
         traded,
     } = prices(of, last);
-    let mut paid_out = 0.0;
+    let mut paid_out: ByName<f64> = ByName::new();
     // Before the session a broker turns a holding and its stop into the new shares.
     let mut opening: ByName<Held> = ByName::new();
     for (name, held) in last.into_iter().flat_map(|last| &last.held) {
@@ -379,11 +408,14 @@ fn trade(
         let first = ways.get(name).map(|way| way.first);
         let first = first.ok_or_else(|| Fault::Input("a holding never had a price".into()))?;
         let old = held.shares as f64;
-        paid_out += old * held.price * night.paid();
+        let mut paid = old * held.price * night.paid();
         let all = old * night.shares;
         // A part of a share is paid out. If rounding made a share whole, what it lacked is paid in, so no worth comes from it.
         let whole = (all + 1e-6).floor();
-        paid_out += (all - whole) * first;
+        paid += (all - whole) * first;
+        if paid != 0.0 {
+            paid_out.insert(name.clone(), paid);
+        }
         if whole > 0.0 {
             let stop = held.stop.map(|stop| Stop {
                 price: price(stop.price),
@@ -405,7 +437,7 @@ fn trade(
     let paid = opening.iter().map(|(name, of)| (name.clone(), of.cost)).collect();
     let close = close(of.day)?;
     let clock = Clock::new(OPEN, close);
-    let cash = last.map_or(limits.cash, |last| last.cash) + paid_out;
+    let cash = last.map_or(limits.cash, |last| last.cash) + paid_out.values().sum::<f64>();
     let mut market = Market::new(ACCOUNT, cash, shares, ways, &clock)?.with_paid(paid);
     let mut old = BTreeSet::new();
     for (name, of) in &opening {
@@ -842,7 +874,7 @@ pub(crate) mod tests {
         let went = [("AAA", [20.0; 3]), ("BBB", [10.0; 3])];
         let less = traded_after(&[("AAA", rounded)], true, SECOND, Some(&first), &bars, &went)?;
         assert_eq!(less.held["AAA"].shares, 25);
-        assert!((less.paid_out + 50.0 * 1e-9 * 20.0).abs() < 1e-12);
+        assert!((less.paid_out["AAA"] + 50.0 * 1e-9 * 20.0).abs() < 1e-12);
 
         // One pays so much that its last price is under its stop. The other becomes two companies, and the broker counts what it cost and its stop anew. Neither
         // has a price on the day, so the book is worth as much as before.
@@ -857,7 +889,18 @@ pub(crate) mod tests {
         let went = [("AAA", [f64::NAN; 3]), ("BBB", [f64::NAN; 3])];
         let night = [("AAA", pays), ("BBB", spins)];
         let third = traded_after(&night, true, SECOND, Some(&first), &bars, &went)?;
-        assert!((third.paid_out - 75.0 - 100.0).abs() < 1e-9 && third.cash == first.cash + third.paid_out);
+        assert!((third.paid_out["AAA"] - 75.0).abs() < 1e-9 && (third.paid_out["BBB"] - 100.0).abs() < 1e-9);
+        assert_eq!(third.cash, first.cash + third.paid_out.values().sum::<f64>());
+        // What a split, a dividend or a sale did is in what the stocks made, so together that is what the book did.
+        let worth = |of: &Done| of.cash + of.held.values().map(|of| of.shares as f64 * of.price).sum::<f64>();
+        for later in [&second, &third] {
+            let mut stocks = later.stocks();
+            for (name, of) in first.stocks() {
+                stocks.entry(name).or_default().before = of.after;
+            }
+            let made: f64 = crate::why::made(&stocks)?.values().sum();
+            assert!((made - (worth(later) - worth(&first))).abs() < 1e-6);
+        }
         let of = |name: &str| {
             let of = third.held[name];
             (of.shares, of.cost, of.price, of.stop.unwrap().price)

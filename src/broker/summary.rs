@@ -20,6 +20,13 @@ pub struct Row {
     pub cost: Option<f64>,
 }
 
+impl Row {
+    /// What the filled shares were bought or sold for.
+    pub fn money(&self) -> f64 {
+        self.filled as f64 * self.average
+    }
+}
+
 /// The day's orders counted and added up.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Total {
@@ -73,7 +80,7 @@ pub fn total(rows: &[Row]) -> Total {
     };
     let mut costed = 0.0;
     for row in rows {
-        let money = row.filled as f64 * row.average;
+        let money = row.money();
         match row.side {
             Side::Buy => total.bought += money,
             Side::Sell => total.sold += money,
