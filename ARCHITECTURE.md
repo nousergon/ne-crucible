@@ -53,7 +53,7 @@ One row per module. A new module adds its row.
 | `src/learn.rs` | What a model may learn from: which days, stocks and results were known. Scores one day or, under the archive lock, fills missing days after checking existing scores and the recipes they need |
 | `src/evening.rs` | Each evening: which days the archive still lacks, and how alike its scores and another engine's rank the stocks |
 | `src/book.rs` | The book of the new engine itself: which days it still has to trade, how the newest ended and what the whole book earned |
-| `src/why.rs` | What each stock made for the book in a day, and the largest gains and losses. Nothing calls it yet. |
+| `src/why.rs` | What each stock made for the book in a day or in several, and the largest gains and losses |
 | `src/recipe.rs` | Reading what a model learns, from what and how often, with the recipes behind it |
 | `src/stops.rs` | Which stops at the broker to cancel and to place |
 | `src/recorded.rs` | Reading a recorded day of Crucible, sharing the Parquet price-row mapping, and comparing a book built here with its recorded one |

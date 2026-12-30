@@ -1,14 +1,14 @@
-//! Which stocks made the day's gain or loss, in dollars.
+//! Which stocks made the gain or loss of a day or of several, in dollars.
 
 use crate::{Fault, orders::ByName, ranked::finite};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Holding {
     pub shares: f64,
     pub price: f64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stock {
     pub before: Holding,
     pub after: Holding,
