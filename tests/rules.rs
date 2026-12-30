@@ -266,6 +266,26 @@ fn a_trade_too_small_to_be_worth_it() {
     for i in 0..4 {
         assert!((banded[i] - 0.20).abs() < 1e-9, "{banded:?}");
     }
+    // The one small order of a quiet day goes by what that left out.
+    let settings = base_settings("");
+    let day = |settings| Day {
+        stocks: &stocks,
+        settings,
+        cost: Cost::Flat(10.0),
+        notional: 1_000_000.0,
+        buying: 1.0,
+    };
+    let free = day(&settings).build(&risk()).unwrap();
+    assert_eq!(free.left_out, [0.0; CASH + 1]);
+    let banded = base_settings("  rebalance_band_pct: 0.5");
+    let left_out = day(&banded).build(&risk()).unwrap().left_out;
+    for i in 0..STOCKS {
+        assert!(
+            (left_out[i] - (free.weights[i] - stocks[i].held)).abs() < 1e-6,
+            "{left_out:?}"
+        );
+    }
+    assert_eq!(left_out[STOCKS..], [0.0; 2]);
 }
 
 #[test]

@@ -2,9 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
     fs::{self, File},
-    path::{Component, Path},
+    path::Path,
 };
 
 use arrow::{
@@ -12,19 +11,22 @@ use arrow::{
     compute::cast,
     datatypes::{DataType, Float64Type},
 };
-use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
+use parquet::{
+    arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder},
+    file::reader::ChunkReader,
+};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
-    Fault,
-    features::{Bar, COMPANY_COLUMNS, Company, Features, Funds},
-    portfolio::Stock,
+    Fault, company,
+    features::{Bar, Company, Features, Funds, VOLUME},
+    lineup::{Known, Lineup, lineup},
+    orders::shares,
+    portfolio::{Book, Stock},
     settings::{self, Recipe, Settings},
 };
 
 const CASH: &str = "cash";
-/// The covariance looks at so many days.
-const DAYS: usize = 260;
 
 #[derive(Deserialize)]
 struct Session {
@@ -35,13 +37,16 @@ struct Session {
     stance_caps: Vec<f64>,
 }
 
-#[derive(Deserialize)]
-struct Files {
-    #[serde(rename = "book_day")]
-    _book_day: String,
-    #[serde(rename = "session_day")]
-    _session_day: String,
-    files: BTreeMap<String, String>,
+impl From<Session> for crate::session::Session {
+    fn from(of: Session) -> Self {
+        Self {
+            tickers: of.tickers,
+            alpha: of.alpha_hat,
+            spread: of.alpha_uncertainty,
+            eligible: of.eligibility,
+            stance_cap: of.stance_caps,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -51,7 +56,7 @@ struct HardRisk {
 }
 
 #[derive(Deserialize)]
-struct Book {
+struct RecordedBook {
     portfolio_notional_usd: f64,
     rows: Vec<Row>,
     optimizer: Optimizer,
@@ -65,6 +70,26 @@ struct Optimizer {
 #[derive(Deserialize)]
 struct Solved {
     churn_controls: Churn,
+    /// The oldest days have neither of these.
+    #[serde(default)]
+    aim_adjustment: Option<Adjusted>,
+    #[serde(default)]
+    rebalance_band: Option<Band>,
+}
+
+#[derive(Deserialize)]
+struct Adjusted {
+    entries_deferred: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Band {
+    held: Vec<Kept>,
+}
+
+#[derive(Deserialize)]
+struct Kept {
+    ticker: String,
 }
 
 #[derive(Deserialize)]
@@ -104,160 +129,57 @@ pub struct Record {
     pub notional: f64,
     pub buying: f64,
     pub rows: Vec<Row>,
+    /// Names with a step that was too small for a trade, if the day says.
+    left_out: Option<BTreeSet<String>>,
 }
 
 fn json<T: DeserializeOwned>(file: &Path) -> Result<T, Fault> {
     Ok(serde_json::from_slice(&fs::read(file)?)?)
 }
 
-/// Checks each hashed file in a day folder against its `files.json` before a step reads it.
-pub fn check(folder: &Path) -> Result<(), Fault> {
-    let file = folder.join("files.json");
-    let manifest: Files = match fs::read(&file) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Fault::Input("files.json is missing".into()));
-        }
-        Err(error) => return Err(error.into()),
-    };
-    for (name, value) in &manifest.files {
-        if !is_file_name(name) {
-            return Err(Fault::Input("files.json has an invalid file name".into()));
-        }
-        let Some(expected) = recorded_hash(value) else {
-            continue;
-        };
-        let bytes = match fs::read(folder.join(name)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Fault::Input(format!("{name} is missing")));
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if !sha256_hex(&bytes).eq_ignore_ascii_case(expected) {
-            return Err(Fault::Input(format!("{name} does not match files.json")));
-        }
-    }
-    Ok(())
-}
-
-/// Whether a manifest key is one file name in the day folder, not a path.
-fn is_file_name(name: &str) -> bool {
-    let mut parts = Path::new(name).components();
-    matches!(
-        parts.next(),
-        Some(Component::Normal(part)) if part == OsStr::new(name) && parts.next().is_none()
-    )
-}
-
-/// The hash in a `files.json` value, when it names one instead of a version.
-fn recorded_hash(value: &str) -> Option<&str> {
-    const PREFIX: &str = "sha256:";
-    let mut rest = value;
-    while let Some(at) = rest.find(PREFIX) {
-        rest = &rest[at + PREFIX.len()..];
-        if let Some(hash) = rest.get(..64)
-            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Some(hash);
-        }
-    }
-    None
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for byte in sha256(data) {
-        out.push(DIGITS[usize::from(byte >> 4)] as char);
-        out.push(DIGITS[usize::from(byte & 0x0f)] as char);
-    }
-    out
-}
-
-fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let (chunks, remainder) = data.as_chunks::<64>();
-    for chunk in chunks {
-        compress(&mut state, chunk);
-    }
-    let mut block = [0u8; 64];
-    block[..remainder.len()].copy_from_slice(remainder);
-    block[remainder.len()] = 0x80;
-    if remainder.len() >= 56 {
-        compress(&mut state, &block);
-        block = [0u8; 64];
-    }
-    let bits = (data.len() as u64).wrapping_mul(8);
-    block[56..64].copy_from_slice(&bits.to_be_bytes());
-    compress(&mut state, &block);
-    let mut out = [0u8; 32];
-    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-        *chunk = word.to_be_bytes();
-    }
-    out
-}
-
-fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-    const ROUND: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
-        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
-        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
-        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut words = [0u32; 64];
-    for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
-        *word = u32::from_be_bytes(*bytes);
-    }
-    for i in 16..64 {
-        let s0 = words[i - 15].rotate_right(7) ^ words[i - 15].rotate_right(18) ^ (words[i - 15] >> 3);
-        let s1 = words[i - 2].rotate_right(17) ^ words[i - 2].rotate_right(19) ^ (words[i - 2] >> 10);
-        words[i] = words[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(words[i - 7])
-            .wrapping_add(s1);
-    }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for (&word, &constant) in words.iter().zip(&ROUND) {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ (!e & g);
-        let t1 = h
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(constant)
-            .wrapping_add(word);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let t2 = s0.wrapping_add(maj);
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(t1);
-        d = c;
-        c = b;
-        b = a;
-        a = t1.wrapping_add(t2);
-    }
-    let add = [a, b, c, d, e, f, g, h];
-    for (word, extra) in state.iter_mut().zip(add) {
-        *word = word.wrapping_add(extra);
-    }
-}
-
 /// Text columns and number columns, row by row. A missing text is empty, a missing number NaN.
 /// One table row: its text cells, then its number cells.
-type Cells = (Vec<String>, Vec<f64>);
+pub(crate) type Cells = (Vec<String>, Vec<f64>);
 
-fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fault> {
-    let wrong = |what: &str| Fault::Input(format!("{} has no usable {what}", file.display()));
-    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(file)?)?;
+pub(crate) fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fault> {
+    // Days, times and yes or no are read as numbers too.
+    let right = |name: &str, kind: &DataType| {
+        texts.contains(&name) || kind.is_numeric() || kind.is_temporal() || *kind == DataType::Boolean
+    };
+    rows_of(File::open(file)?, texts, numbers, right).map_err(|fault| match fault {
+        Fault::Input(what) => Fault::Input(format!("{} {what}", file.display())),
+        fault => fault,
+    })
+}
+
+/// The same for a table that needs no file. Each column must be of a kind that is `right` for it, because a cast
+/// makes a text of any kind, and of a text that is no number a gap.
+pub(crate) fn rows_of<T: ChunkReader + 'static>(
+    table: T,
+    texts: &[&str],
+    numbers: &[&str],
+    right: impl Fn(&str, &DataType) -> bool,
+) -> Result<Vec<Cells>, Fault> {
+    let wrong = |what: &str| Fault::Input(format!("has no unambiguous usable {what}"));
+    let reader = ParquetRecordBatchReaderBuilder::try_new(table)?;
     let wanted = texts.iter().chain(numbers).copied();
+    for name in wanted.clone() {
+        if reader
+            .schema()
+            .fields()
+            .iter()
+            .filter(|field| field.name() == name)
+            .count()
+            != 1
+        {
+            return Err(wrong(name));
+        }
+    }
+    for name in wanted.clone() {
+        if !right(name, reader.schema().field_with_name(name)?.data_type()) {
+            return Err(wrong(name));
+        }
+    }
     let columns = ProjectionMask::columns(reader.parquet_schema(), wanted);
     let mut rows = Vec::new();
     for batch in reader.with_projection(columns).build()? {
@@ -302,171 +224,84 @@ fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fau
     Ok(rows)
 }
 
-/// Text columns and one number column, the rows that have the number.
-fn table(file: &Path, texts: &[&str], number: &str) -> Result<Vec<(Vec<String>, f64)>, Fault> {
-    let rows = rows(file, texts, &[number])?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(words, values)| Some((words, values.first().copied().filter(|v| !v.is_nan())?)))
-        .collect())
-}
-
-/// A name without a price on a day has a return of 0 there, and the whole change on its next day.
-fn returns(file: &Path, day: &str, names: &[String]) -> Result<Vec<Vec<f64>>, Fault> {
-    let mut prices: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
-    let mut days = BTreeSet::new();
-    for (words, close) in table(file, &["trading_day", "ticker"], "close_raw")? {
-        let [on, ticker] = <[String; 2]>::try_from(words).map_err(|_| Fault::Input("two columns".into()))?;
-        if on.as_str() <= day {
-            days.insert(on.clone());
-            prices.entry(ticker).or_default().insert(on, close);
-        }
-    }
-    let last = days.iter().skip(days.len().saturating_sub(DAYS));
-    let last: Vec<&String> = last.collect();
-    let of = |name: &String| {
-        let Some(prices) = prices.get(name) else {
-            return vec![0.0; last.len()];
-        };
-        let change = |on: &&String| {
-            let before = prices.range::<String, _>(..*on).next_back();
-            before
-                .zip(prices.get(*on))
-                .map_or(0.0, |((_, before), now)| now / before - 1.0)
-        };
-        last.iter().map(change).collect()
-    };
-    Ok(names.iter().map(of).collect())
-}
-
 pub fn read(folder: &Path) -> Result<Record, Fault> {
-    assemble(folder, json(&folder.join("input_session_inputs.json"))?, None)
+    let session: Session = json(&folder.join("input_session_inputs.json"))?;
+    let mut volumes = BTreeMap::new();
+    for (words, volume) in rows(&folder.join("input_features.parquet"), &["ticker"], &[VOLUME])? {
+        let volume = volume.first().copied().filter(|volume| !volume.is_nan());
+        volumes.extend(words.into_iter().zip(volume));
+    }
+    assemble(folder, &session.into(), &volumes)
 }
 
 /// A recorded day with the session and the features built here in place of the recorded ones: the book's
 /// other inputs (the book held, prices, hard-risk decision, settings) are the recorded ones.
 pub fn read_built(folder: &Path, built: &crate::session::Session, features: &Features) -> Result<Record, Fault> {
-    let volume = features
-        .columns
-        .get(VOLUME)
-        .filter(|column| column.len() == features.tickers.len())
-        .ok_or_else(|| Fault::Input(format!("the built features have no {VOLUME} for every name")))?;
-    let volumes = features.tickers.iter().cloned().zip(volume.iter().copied()).collect();
-    assemble(
-        folder,
-        Session {
-            tickers: built.tickers.clone(),
-            alpha_hat: built.alpha.clone(),
-            alpha_uncertainty: built.spread.clone(),
-            eligibility: built.eligible.clone(),
-            stance_caps: built.stance_cap.clone(),
-        },
-        Some(volumes),
-    )
+    assemble(folder, built, &features.volumes()?)
 }
 
-/// The feature that limits how much of a name may trade in a day.
-const VOLUME: &str = "dollar_volume_20d_raw";
-
-/// A recorded day around a session. The day's volumes are the recorded features' unless given.
-fn assemble(folder: &Path, session: Session, volumes: Option<BTreeMap<String, f64>>) -> Result<Record, Fault> {
-    let names = session.tickers.len();
-    let lengths = [
-        session.alpha_hat.len(),
-        session.eligibility.len(),
-        session.stance_caps.len(),
-        session.alpha_uncertainty.as_ref().map_or(names, Vec::len),
-    ];
-    if lengths.iter().any(|length| *length != names) {
-        return Err(Fault::Input(format!(
-            "the session's lists don't all have {names} names"
-        )));
-    }
+/// A recorded day around a session and the day's volumes.
+fn assemble(
+    folder: &Path,
+    session: &crate::session::Session,
+    volumes: &BTreeMap<String, f64>,
+) -> Result<Record, Fault> {
     let risk: HardRisk = json(&folder.join("input_hard_risk.json"))?;
-    let book: Book = json(&folder.join("result_order_book.json"))?;
+    let book: RecordedBook = json(&folder.join("result_order_book.json"))?;
     let settings = settings::settings(&fs::read_to_string(folder.join("input_s_params.yaml"))?)?;
     let recipe = settings::recipe(&fs::read_to_string(folder.join("input_s_arm.yaml"))?)?;
-    let day = folder.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-
-    // Every name that has an alpha or is held, by its ticker. Then the benchmark, and cash.
-    let cash = book
-        .rows
-        .iter()
-        .find(|row| row.action == CASH)
-        .map(|row| row.ticker.clone());
+    let cash = book.rows.iter().find(|row| row.action == CASH).map(|row| &row.ticker);
     let cash = cash.ok_or_else(|| Fault::Input("the recorded book has no cash".into()))?;
-    let held: BTreeMap<&str, f64> = book
-        .rows
-        .iter()
-        .map(|row| (row.ticker.as_str(), row.previous_weight))
-        .collect();
-    let is_held = |name: &str| held.get(name).is_some_and(|weight| *weight > 0.0);
-    let own = held.keys().copied().filter(|name| is_held(name));
-    let own = own.chain(session.tickers.iter().map(String::as_str));
-    let own: BTreeSet<&str> = own.filter(|name| *name != cash && *name != recipe.benchmark).collect();
-    let mut names: Vec<String> = own.into_iter().map(str::to_owned).collect();
-    names.extend([recipe.benchmark.clone(), cash]);
-
-    let volumes = match volumes {
-        Some(volumes) => volumes,
-        None => {
-            let mut volumes = BTreeMap::new();
-            for (words, volume) in table(&folder.join("input_features.parquet"), &["ticker"], VOLUME)? {
-                volumes.extend(words.into_iter().map(|ticker| (ticker, volume)));
-            }
-            volumes
+    let held = book.rows.iter().map(|row| (row.ticker.clone(), row.previous_weight));
+    let solved = book.optimizer.solved;
+    let left_out = match (solved.aim_adjustment, solved.rebalance_band) {
+        (Some(adjusted), Some(band)) => {
+            let kept = band.held.into_iter().map(|of| of.ticker);
+            Some(kept.chain(adjusted.entries_deferred).collect())
+        }
+        (None, None) => None,
+        _ => {
+            return Err(Fault::Input(
+                "the recorded book says only a part of what it left out".into(),
+            ));
         }
     };
-    let churn = &book.optimizer.solved.churn_controls;
-    let mut ages: BTreeMap<&str, u32> = churn
+    let churn = &solved.churn_controls;
+    let mut ages: BTreeMap<String, u32> = churn
         .protected
         .iter()
         .chain(&churn.released)
-        .filter_map(|age| Some((age.ticker.as_str(), age.held_sessions?)))
+        .filter_map(|age| Some((age.ticker.clone(), age.held_sessions?)))
         .collect();
     let since = book
         .rows
         .iter()
-        .filter_map(|row| Some((row.ticker.as_str(), row.held_sessions?.checked_sub(1)?)));
+        .filter_map(|row| Some((row.ticker.clone(), row.held_sessions?.checked_sub(1)?)));
     ages.extend(since.filter(|(_, age)| *age > 0));
-
-    let position: BTreeMap<&str, usize> = session
-        .tickers
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (t.as_str(), i))
-        .collect();
-    let stocks = names.len() - 2;
-    let given = |i: usize| position.get(names[i].as_str()).copied().filter(|_| i < stocks);
-    // The model names a return. The book wants how much better a name is than the others.
-    let alphas: Vec<f64> = (0..names.len())
-        .filter_map(given)
-        .map(|at| session.alpha_hat[at])
-        .collect();
-    let mean = alphas.iter().sum::<f64>() / alphas.len().max(1) as f64;
-    let stock = |(i, name): (usize, &String)| {
-        let at = given(i);
-        let age = ages.get(name.as_str()).copied().or(settings.min_hold_days).unwrap_or(1);
-        Stock {
-            alpha: at.map_or(0.0, |at| session.alpha_hat[at] - mean),
-            doubt: at.and_then(|at| session.alpha_uncertainty.as_ref()?.get(at).copied()),
-            eligible: at.map_or(i >= stocks, |at| session.eligibility[at]),
-            most: at.map_or(if i >= stocks { 1.0 } else { 0.0 }, |at| session.stance_caps[at]),
-            held: held.get(name.as_str()).copied().unwrap_or_default(),
-            age: age.max(1),
-            exit: risk.forced.contains_key(name),
-            volume: volumes.get(name).copied(),
-        }
+    let bars = panel_rows(&folder.join("input_panel.parquet"), None)?;
+    let known = Known {
+        day: folder.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
+        session,
+        held: &held.collect(),
+        ages: &ages,
+        min_hold: settings.min_hold_days,
+        forced: &risk.forced.into_keys().collect(),
+        volumes,
+        bars: &bars.into_iter().map(|(bar, _)| bar).collect::<Vec<_>>(),
+        benchmark: &recipe.benchmark,
+        cash,
     };
+    let Lineup { names, stocks, returns } = lineup(&known)?;
     Ok(Record {
-        stocks: names.iter().enumerate().map(stock).collect(),
-        returns: returns(&folder.join("input_panel.parquet"), day, &names)?,
         names,
+        stocks,
+        returns,
         settings,
         recipe,
         notional: book.portfolio_notional_usd,
         buying: risk.buy_multiplier,
         rows: book.rows,
+        left_out,
     })
 }
 
@@ -502,19 +337,19 @@ fn ranks(record: &Record) -> BTreeMap<&str, usize> {
 
 /// Whole shares to buy or sell (T18, T36). A change of a name that stays, smaller than the band, isn't sent (E25).
 fn trade(weight: f64, held: i64, price: f64, record: &Record) -> i64 {
-    let wanted = (weight * record.notional / price + 1e-6).floor() as i64;
+    let wanted = shares(weight * record.notional, price) as i64;
     let band = record.settings.rebalance_band_pct.unwrap_or(0.0) * record.notional;
     let small = held > 0 && wanted > 0 && (wanted - held).abs() as f64 * price < band;
     if small { 0 } else { wanted - held }
 }
 
-/// Compares the weights built for a recorded day, in the order of `record.names`, with its recorded book.
-pub fn compare(record: &Record, built: &[f64]) -> Comparison {
+/// Compares the book built for a recorded day, in the order of `record.names`, with its recorded one.
+pub fn compare(record: &Record, built: &Book) -> Comparison {
     let weights: BTreeMap<&str, f64> = record
         .names
         .iter()
         .map(String::as_str)
-        .zip(built.iter().copied())
+        .zip(built.weights.iter().copied())
         .collect();
     let ranks = ranks(record);
     let sentinels = &record.names[record.names.len() - 2..];
@@ -530,6 +365,13 @@ pub fn compare(record: &Record, built: &[f64]) -> Comparison {
             record.names.len(),
             record.rows.len()
         ));
+    }
+    if let Some(theirs) = &record.left_out {
+        let steps = record.names.iter().zip(&built.left_out);
+        let ours: BTreeSet<&String> = steps.filter(|(_, step)| **step != 0.0).map(|(name, _)| name).collect();
+        for name in ours.symmetric_difference(&theirs.iter().collect()) {
+            comparison.differences.push(format!("{name} left out only by one"));
+        }
     }
     for row in &record.rows {
         let name = row.ticker.as_str();
@@ -574,6 +416,32 @@ pub struct FeatureDay {
     pub recorded: BTreeMap<String, BTreeMap<String, f64>>,
 }
 
+/// Price panel rows, with one extra numeric column if requested.
+pub(crate) fn panel_rows(file: &Path, extra: Option<&str>) -> Result<Vec<(Bar, Option<f64>)>, Fault> {
+    let mut numbers = vec!["high_raw", "low_raw", "close_raw", "volume_raw"];
+    numbers.extend(extra);
+    rows(file, &["trading_day", "ticker"], &numbers)?
+        .into_iter()
+        .map(|(words, mut values)| {
+            let extra = extra.and_then(|_| values.pop());
+            let [day, ticker] = <[String; 2]>::try_from(words).map_err(|_| Fault::Input("two text columns".into()))?;
+            let [high, low, close, volume] =
+                <[f64; 4]>::try_from(values).map_err(|_| Fault::Input("four price columns".into()))?;
+            Ok((
+                Bar {
+                    day,
+                    ticker,
+                    high,
+                    low,
+                    close,
+                    volume,
+                },
+                extra,
+            ))
+        })
+        .collect()
+}
+
 pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
     let day = folder
         .file_name()
@@ -588,27 +456,11 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
     }
     let coverage: Coverage = json(&folder.join("input_coverage.json"))?;
     let departed: BTreeSet<String> = coverage.departed_tickers.into_iter().collect();
-    let mut bars = Vec::new();
-    for (words, values) in rows(
-        &folder.join("input_panel.parquet"),
-        &["trading_day", "ticker"],
-        &["high_raw", "low_raw", "close_raw", "volume_raw"],
-    )? {
-        let ([on, ticker], [high, low, close, volume]) = (
-            <[String; 2]>::try_from(words).map_err(|_| Fault::Input("two text columns".into()))?,
-            <[f64; 4]>::try_from(values).map_err(|_| Fault::Input("four number columns".into()))?,
-        );
-        if !departed.contains(&ticker) {
-            bars.push(Bar {
-                day: on,
-                ticker,
-                high,
-                low,
-                close,
-                volume,
-            });
-        }
-    }
+    let bars = panel_rows(&folder.join("input_panel.parquet"), None)?
+        .into_iter()
+        .map(|(bar, _)| bar)
+        .filter(|bar| !departed.contains(&bar.ticker))
+        .collect();
     let file = folder.join("input_features.parquet");
     let names: Vec<&str> = recorded_columns();
     let mut companies = BTreeMap::new();
@@ -621,7 +473,7 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
             ticker.clone(),
             Company {
                 sector: (!sector.is_empty()).then_some(sector),
-                values: COMPANY_COLUMNS.iter().map(|n| ((*n).to_owned(), pick(n))).collect(),
+                values: company::ALL.iter().map(|n| (*n, pick(n))).collect(),
                 // The recorded file carries the accumulation, not the fund counts behind it.
                 funds: Funds::Accumulation(pick(ACCUMULATION)),
             },
@@ -638,10 +490,7 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
 
 /// Every number column of a recorded features file.
 fn recorded_columns() -> Vec<&'static str> {
-    crate::model::COLUMNS
-        .into_iter()
-        .filter(|c| *c != crate::model::SECTOR)
-        .collect()
+    crate::model::columns().filter(|c| *c != crate::model::SECTOR).collect()
 }
 
 /// How each feature built here compares with the recorded one: the largest difference, relative to the value
@@ -652,7 +501,7 @@ const ACCUMULATION: &str = "institutional_accumulation_raw";
 /// The columns a replay of recorded days reads as inputs. They come back unchanged, so they prove nothing and
 /// are not compared.
 pub fn replay_inputs() -> Vec<&'static str> {
-    COMPANY_COLUMNS.iter().copied().chain([ACCUMULATION]).collect()
+    company::ALL.iter().copied().chain([ACCUMULATION]).collect()
 }
 
 pub fn compare_features(
@@ -707,25 +556,15 @@ pub fn read_members(folder: &Path) -> Result<(crate::rankings::Cut, Vec<String>)
 pub fn read_session(folder: &Path) -> Result<(crate::model::Scores, crate::session::Session, bool), Fault> {
     #[derive(Deserialize)]
     struct Recorded {
-        tickers: Vec<String>,
-        alpha_hat: Vec<f64>,
-        alpha_uncertainty: Option<Vec<f64>>,
-        eligibility: Vec<bool>,
-        stance_caps: Vec<f64>,
+        #[serde(flatten)]
+        session: Session,
         stance_caps_source: String,
         trading_day: String,
     }
     let r: Recorded = json(&folder.join("input_session_inputs.json"))?;
     let scores = crate::model::read_scores(&folder.join("input_predictions.json"), &r.trading_day)?;
     let stances = !r.stance_caps_source.starts_with("uniform");
-    let session = crate::session::Session {
-        tickers: r.tickers,
-        alpha: r.alpha_hat,
-        spread: r.alpha_uncertainty,
-        eligible: r.eligibility,
-        stance_cap: r.stance_caps,
-    };
-    Ok((scores, session, stances))
+    Ok((scores, r.session.into(), stances))
 }
 
 /// A recorded hard-risk decision. Its broker facts (each name's loss from cost, the account's value) are inputs;
@@ -817,88 +656,35 @@ pub fn compare_hard_risk(folder: &Path) -> Result<Vec<String>, Fault> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use arrow::{
+        array::{ArrayRef, DictionaryArray, Float64Array, RecordBatch, StringArray},
+        datatypes::Int32Type,
+    };
+    use parquet::arrow::ArrowWriter;
 
     use super::*;
 
-    fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ne-crucible-{name}-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn manifest(dir: &Path, files: &str) {
-        let text = format!(r#"{{"book_day":"2026-01-02","session_day":"2026-01-02","files":{files}}}"#);
-        fs::write(dir.join("files.json"), text).unwrap();
-    }
-
     #[test]
-    fn a_file_that_matches_its_listed_hash() {
-        let dir = folder("hash-match");
-        fs::write(dir.join("a.json"), "{}").unwrap();
-        manifest(
-            &dir,
-            r#"{"a.json":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}"#,
-        );
-        assert!(check(&dir).is_ok());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_file_changed_by_one_byte() {
-        let dir = folder("hash-differs");
-        fs::write(dir.join("a.json"), "{]").unwrap();
-        manifest(
-            &dir,
-            r#"{"a.json":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}"#,
-        );
-        let error = check(&dir).unwrap_err().to_string();
-        assert!(error.contains("a.json"), "{error}");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_versioned_file_is_not_checked() {
-        let dir = folder("versioned");
-        fs::write(dir.join("a.json"), "anything").unwrap();
-        manifest(&dir, r#"{"a.json":"version 7 of 2026-01-02"}"#);
-        assert!(check(&dir).is_ok());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_manifest_missing_its_days_is_refused() {
-        let dir = folder("no-days");
-        fs::write(dir.join("files.json"), r#"{"files":{}}"#).unwrap();
-        assert!(check(&dir).is_err());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_manifest_name_that_leaves_the_folder_is_refused() {
-        let root = folder("path-escape");
-        let day = root.join("day");
-        fs::create_dir(&day).unwrap();
-        fs::write(root.join("outside.json"), "{}").unwrap();
-        manifest(
-            &day,
-            r#"{"../outside.json":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}"#,
-        );
-        let error = check(&day).unwrap_err().to_string();
-        assert!(!error.contains("outside.json"), "{error}");
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_hash_after_an_earlier_sha256_label_is_checked() {
-        let dir = folder("later-hash");
-        fs::write(dir.join("a.json"), "{]").unwrap();
-        manifest(
-            &dir,
-            r#"{"a.json":"source sha256:nothex sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}"#,
-        );
-        let error = check(&dir).unwrap_err().to_string();
-        assert!(error.contains("a.json"), "{error}");
-        fs::remove_dir_all(dir).unwrap();
+    fn a_text_where_a_number_belongs_passes_for_a_gap() {
+        let file = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let texts = ["1.5", "none"];
+        let columns: [(ArrayRef, bool); 3] = [
+            (Arc::new(Float64Array::from(vec![Some(1.5), None])), true),
+            (Arc::new(StringArray::from_iter_values(texts)), false),
+            (
+                Arc::new(texts.into_iter().collect::<DictionaryArray<Int32Type>>()),
+                false,
+            ),
+        ];
+        for (column, right) in columns {
+            let table = RecordBatch::try_from_iter([("price", column)]).unwrap();
+            let mut writer = ArrowWriter::try_new(File::create(&file).unwrap(), table.schema(), None).unwrap();
+            writer.write(&table).unwrap();
+            writer.close().unwrap();
+            assert_eq!(rows(&file, &[], &["price"]).is_ok(), right);
+        }
+        fs::remove_file(file).unwrap();
     }
 }

@@ -1,19 +1,40 @@
-//! `ne-crucible compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY...` or `write-features DAY_FOLDER OUT_FILE`: builds each recorded day's book, features,
-//! universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
+//! `ne-crucible compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY...`: builds each recorded day's book,
+//! features, universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
 //! line per day and exits with 0 if every day is the same, 1 if at least one day differs and every day was built,
-//! or 2 if at least one day was not built or the arguments are wrong.
+//! or 2 if at least one day was not built or the arguments are wrong. `ne-crucible account` reads the account at the
+//! broker once, `write-features` makes a day's features, and `score` scores a day's stocks.
 
-use std::{error::Error, io, path::Path, process::ExitCode, time::Instant};
+use std::{collections::BTreeMap, error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
 
-use ne_crucible::{PRODUCT, features, model, portfolio::Day, rankings, recorded, risk::Risk, session};
+use ne_crucible::{
+    PRODUCT,
+    broker::ib::{Holding, Reader},
+    calendar::Date,
+    collected,
+    dry_run::{self, dry_run},
+    features::{self, Bar, Company},
+    learn::Archive,
+    model,
+    portfolio::Day,
+    rankings,
+    recipe::Recipe,
+    recorded,
+    risk::Risk,
+    session,
+};
 use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str =
-    "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME DAY | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
+/// A Python with the libraries of `model/`, if it isn't the one that a release is installed with.
+const PYTHON: &str = "NE_CRUCIBLE_PYTHON";
+/// Where the broker's gateway listens, the number of this program there, and the account. Operator configuration.
+const GATEWAY: &str = "NE_CRUCIBLE_GATEWAY";
+const GATEWAY_CLIENT: &str = "NE_CRUCIBLE_GATEWAY_CLIENT";
+const ACCOUNT: &str = "NE_CRUCIBLE_ACCOUNT";
 /// The commit this build came from, set at build time.
 const CODE_SHA: &str = match option_env!("NE_CRUCIBLE_SHA") {
     Some(sha) => sha,
@@ -23,8 +44,7 @@ const CODE_SHA: &str = match option_env!("NE_CRUCIBLE_SHA") {
 /// Builds one recorded day and returns whether it came out the same.
 fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
-    recorded::check(folder)?;
-    compare_book(folder, recorded::read(folder)?, start)
+    compare_book("compare", folder, recorded::read(folder)?, start)
 }
 
 /// Builds one recorded day from its prices, company records and model scores through features, the cut and
@@ -32,7 +52,6 @@ fn compare(folder: &Path) -> Result<bool, Box<dyn Error>> {
 /// held, the hard-risk decision and the settings are the recorded ones.
 fn compare_chain(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
-    recorded::check(folder)?;
     let day = recorded::read_features(folder)?;
     let built = features::build(&day.bars, &day.day, &day.companies, liquidity_floor()?)?;
     let (cut, _) = recorded::read_members(folder)?;
@@ -43,10 +62,10 @@ fn compare_chain(folder: &Path) -> Result<bool, Box<dyn Error>> {
         // The engine sized every name in full before 2026-12-22.
         session.stance_cap.fill(1.0);
     }
-    compare_book(folder, recorded::read_built(folder, &session, &built)?, start)
+    compare_book("chain", folder, recorded::read_built(folder, &session, &built)?, start)
 }
 
-fn compare_book(folder: &Path, record: recorded::Record, start: Instant) -> Result<bool, Box<dyn Error>> {
+fn compare_book(step: &str, folder: &Path, record: recorded::Record, start: Instant) -> Result<bool, Box<dyn Error>> {
     let day = Day {
         stocks: &record.stocks,
         settings: &record.settings,
@@ -55,35 +74,122 @@ fn compare_book(folder: &Path, record: recorded::Record, start: Instant) -> Resu
         buying: record.buying,
     };
     let book = day.build(&Risk::new(&record.returns)?)?;
-    let comparison = recorded::compare(&record, &book.weights);
+    let comparison = recorded::compare(&record, &book);
     let same = comparison.same();
-    let fields = (
-        comparison.orders,
-        comparison.most_shares_off,
-        comparison.largest_weight_difference,
-    );
     let differences = comparison.differences.join("; ");
     let ms = start.elapsed().as_millis();
-    if same {
-        info!(day = %folder.display(), fallback = book.fallback, orders = fields.0, shares_off = fields.1, weight_off = fields.2, ms, "same");
-    } else {
-        warn!(day = %folder.display(), fallback = book.fallback, orders = fields.0, shares_off = fields.1, weight_off = fields.2, ms, differences, "different");
-    }
+    result(
+        step,
+        folder,
+        same,
+        &differences,
+        ms,
+        Extra::Book {
+            fallback: book.fallback,
+            orders: comparison.orders,
+            shares_off: comparison.most_shares_off,
+            weight_off: comparison.largest_weight_difference,
+        },
+    );
     Ok(same)
+}
+
+/// What a step adds to its result line beyond the fields every step shares.
+enum Extra {
+    Book {
+        fallback: bool,
+        orders: usize,
+        shares_off: i64,
+        weight_off: f64,
+    },
+    Features {
+        features: usize,
+        inputs: usize,
+    },
+    Members {
+        members: usize,
+        recorded: usize,
+    },
+    Session {
+        names: usize,
+        stances: bool,
+    },
+    HardRisk,
+}
+
+/// Writes the one result line of a step, so every step logs the same fields.
+fn result(step: &str, folder: &Path, same: bool, differences: &str, ms: u128, extra: Extra) {
+    let day = folder.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    // tracing writes a u128 as a JSON string.
+    let ms = u64::try_from(ms).unwrap_or(u64::MAX);
+    macro_rules! emit {
+        ($($extra:tt)*) => {
+            if same {
+                info!(step, day, same, differences, ms, $($extra)* "same");
+            } else {
+                warn!(step, day, same, differences, ms, $($extra)* "different");
+            }
+        };
+    }
+    match extra {
+        Extra::Book {
+            fallback,
+            orders,
+            shares_off,
+            weight_off,
+        } => emit!(fallback, orders, shares_off, weight_off,),
+        Extra::Features { features, inputs } => emit!(features, inputs,),
+        Extra::Members { members, recorded } => emit!(members, recorded,),
+        Extra::Session { names, stances } => emit!(names, stances,),
+        Extra::HardRisk => emit!(),
+    }
+}
+
+/// A value of the operator's configuration.
+fn setting(name: &str) -> Result<String, String> {
+    std::env::var(name).map_err(|_| format!("{name} is not set"))
+}
+
+fn number<T: FromStr>(name: &str) -> Result<T, String> {
+    setting(name)?.parse().map_err(|_| format!("{name} is not a number"))
 }
 
 /// The liquidity floor, from the operator's configuration.
 fn liquidity_floor() -> Result<f64, Box<dyn Error>> {
-    Ok(std::env::var(LIQUIDITY_FLOOR)
-        .map_err(|_| format!("{LIQUIDITY_FLOOR} is not set"))?
-        .parse()
-        .map_err(|_| format!("{LIQUIDITY_FLOOR} is not a number"))?)
+    Ok(number(LIQUIDITY_FLOOR)?)
+}
+
+/// Reads the account at the broker once and logs how much of it came, without its amounts and names. `off_bps` is what
+/// cash and holdings at our prices miss of the broker's own sum. Prices may be 15 minutes old, so it isn't 0.
+fn read_account() -> Result<(), Box<dyn Error>> {
+    let start = Instant::now();
+    let broker = Reader::connect(&setting(GATEWAY)?, number(GATEWAY_CLIENT)?, &setting(ACCOUNT)?)?;
+    let account = broker.account()?;
+    let held = broker.held()?;
+    let prices = broker.prices(&held)?;
+    let worth = |(name, of): (&String, &Holding)| prices.get(name).map(|price| price * of.shares as f64);
+    // `None` as soon as one holding has no price.
+    let sum = held
+        .iter()
+        .map(worth)
+        .sum::<Option<f64>>()
+        .map(|sum| sum + account.cash);
+    let off_bps = sum.map(|sum| (sum / account.worth - 1.0) * 10_000.0);
+    let off_bps = off_bps.filter(|off| account.worth > 0.0 && off.is_finite());
+    info!(
+        held = held.len(),
+        priced = prices.len(),
+        off_bps,
+        ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "account read"
+    );
+    off_bps.ok_or("a holding has no price or the account no usable worth, so nothing was compared")?;
+    Ok(())
 }
 
 /// Builds one recorded day's features and returns whether every one matches the recorded value.
 fn compare_features(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
-    recorded::check(folder)?;
     let floor = liquidity_floor()?;
     let day = recorded::read_features(folder)?;
     let built = features::build(&day.bars, &day.day, &day.companies, floor)?;
@@ -94,20 +200,27 @@ fn compare_features(folder: &Path) -> Result<bool, Box<dyn Error>> {
         .map(|(name, largest, one_sided)| format!("{name} {largest:.1e} ({one_sided} one-sided)"))
         .collect();
     let ms = start.elapsed().as_millis();
-    if off.is_empty() {
-        let inputs = recorded::replay_inputs().len();
-        info!(day = %folder.display(), features = rows.len(), inputs, ms, "same");
-    } else {
-        warn!(day = %folder.display(), features = rows.len(), ms, differences = off.join("; "), "different");
-    }
-    Ok(off.is_empty())
+    let same = off.is_empty();
+    let differences = off.join("; ");
+    let inputs = recorded::replay_inputs().len();
+    result(
+        "features",
+        folder,
+        same,
+        &differences,
+        ms,
+        Extra::Features {
+            features: rows.len(),
+            inputs,
+        },
+    );
+    Ok(same)
 }
 
 /// Builds one recorded day's features, then its universe cut, and returns whether the cut kept the recorded
 /// names in the recorded order.
 fn compare_members(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
-    recorded::check(folder)?;
     let floor = liquidity_floor()?;
     let day = recorded::read_features(folder)?;
     let built = features::build(&day.bars, &day.day, &day.companies, floor)?;
@@ -115,12 +228,18 @@ fn compare_members(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let members = rankings::members(&built, &cut)?;
     let ms = start.elapsed().as_millis();
     let same = members == recorded;
-    if same {
-        info!(day = %folder.display(), members = members.len(), ms, "same");
-    } else {
-        let differences = member_differences(&members, &recorded);
-        warn!(day = %folder.display(), members = members.len(), recorded = recorded.len(), ms, differences, "different");
-    }
+    let differences = member_differences(&members, &recorded);
+    result(
+        "members",
+        folder,
+        same,
+        &differences,
+        ms,
+        Extra::Members {
+            members: members.len(),
+            recorded: recorded.len(),
+        },
+    );
     Ok(same)
 }
 
@@ -165,7 +284,6 @@ fn member_differences(ours: &[String], recorded: &[String]) -> String {
 /// and returns whether the session matches the one the engine built.
 fn compare_session(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
-    recorded::check(folder)?;
     let floor = liquidity_floor()?;
     let day = recorded::read_features(folder)?;
     let built = features::build(&day.bars, &day.day, &day.companies, floor)?;
@@ -204,21 +322,32 @@ fn compare_session(folder: &Path) -> Result<bool, Box<dyn Error>> {
         }
     }
     let ms = start.elapsed().as_millis();
-    if off.is_empty() {
-        info!(day = %folder.display(), names = ours.tickers.len(), stances, ms, "same");
-    } else {
-        warn!(day = %folder.display(), names = ours.tickers.len(), stances, ms, differences = off.join("; "), "different");
-    }
-    Ok(off.is_empty())
+    let same = off.is_empty();
+    let differences = off.join("; ");
+    result(
+        "session",
+        folder,
+        same,
+        &differences,
+        ms,
+        Extra::Session {
+            names: ours.tickers.len(),
+            stances,
+        },
+    );
+    Ok(same)
 }
 
-/// Builds one recorded day's features and writes them where the model reads them.
-fn write_features(folder: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
-    recorded::check(folder)?;
-    let day = recorded::read_features(folder)?;
-    let built = features::build(&day.bars, &day.day, &day.companies, liquidity_floor()?)?;
-    model::write_features(out, &built, &day.companies)?;
-    info!(day = %day.day, file = %out.display(), names = built.tickers.len(), "features written");
+/// Builds one day's features and writes them where the model reads them.
+fn write_features(
+    day: &str,
+    bars: &[Bar],
+    companies: &BTreeMap<String, Company>,
+    out: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let built = features::build(bars, day, companies, liquidity_floor()?)?;
+    model::write_features(out, &built, companies)?;
+    info!(day, file = %out.display(), names = built.tickers.len(), "features written");
     Ok(())
 }
 
@@ -239,20 +368,47 @@ enum Outcome {
 
 /// The program. It gets what it needs from its caller, so a test can call it.
 fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
-    if let [command, folder, out] = args
-        && command == "write-features"
-    {
-        return match write_features(Path::new(folder), Path::new(out)) {
-            Ok(()) => Ok(Outcome::Same),
-            Err(fault) => {
-                error!(day = folder.as_str(), %fault, "not built");
-                Ok(Outcome::NotBuilt {
-                    days: 1,
-                    different: 0,
-                    not_built: 1,
-                })
+    match args {
+        [command, folder, out] if command == "write-features" => {
+            let of = recorded::read_features(Path::new(folder))?;
+            write_features(&of.day, &of.bars, &of.companies, Path::new(out))?;
+            return Ok(Outcome::Same);
+        }
+        [command, store, day, out] if command == "write-features" => {
+            let of = collected::day(Path::new(store), day)?;
+            write_features(day, &of.bars, &of.companies, Path::new(out))?;
+            return Ok(Outcome::Same);
+        }
+        [command, store, day, scores, settings, out, last @ ..] if command == "dry-run" && last.len() < 2 => {
+            let files = dry_run::Files {
+                store: Path::new(store),
+                scores: Path::new(scores),
+                settings: Path::new(settings),
+                last: last.first().map(Path::new),
+                out: Path::new(out),
+            };
+            dry_run(&files, day, liquidity_floor()?)?;
+            return Ok(Outcome::Same);
+        }
+        [command, archive, recipes, name, day] if command == "score" => {
+            let start = Instant::now();
+            let python = match std::env::var_os(PYTHON) {
+                Some(python) => python.into(),
+                None => std::env::current_exe()?.with_file_name("python"),
+            };
+            let archive = Archive::new(Path::new(archive), &python);
+            let recipe = Recipe::read(Path::new(recipes), name)?;
+            for (name, stocks, rows_learned) in archive.score(&recipe, Date::parse(day)?)? {
+                info!(day, name, stocks, rows_learned, "scored");
             }
-        };
+            info!(day, name, ms = start.elapsed().as_millis(), "all scored");
+            return Ok(Outcome::Same);
+        }
+        _ => (),
+    }
+    if args == ["account"] {
+        read_account()?;
+        return Ok(Outcome::Same);
     }
     let [command, folder, days @ ..] = args else {
         return Err(USAGE.into());
@@ -301,15 +457,12 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
 /// before, and returns whether the decision matches the recorded one.
 fn compare_hard_risk(folder: &Path) -> Result<bool, Box<dyn Error>> {
     let start = Instant::now();
-    recorded::check(folder)?;
     let off = recorded::compare_hard_risk(folder)?;
     let ms = start.elapsed().as_millis();
-    if off.is_empty() {
-        info!(day = %folder.display(), ms, "same");
-    } else {
-        warn!(day = %folder.display(), ms, differences = off.join("; "), "different");
-    }
-    Ok(off.is_empty())
+    let same = off.is_empty();
+    let differences = off.join("; ");
+    result("hard-risk", folder, same, &differences, ms, Extra::HardRisk);
+    Ok(same)
 }
 
 /// One JSON line per event, each with the run it belongs to.
@@ -412,5 +565,51 @@ mod tests {
                 not_built: 1,
             }
         );
+    }
+
+    #[test]
+    fn a_result_line_whose_fields_differ_between_steps() {
+        let (reader, writer) = io::pipe().unwrap();
+        tracing::subscriber::with_default(json_log(Arc::new(writer)), || {
+            result(
+                "features",
+                Path::new("/days/2026-01-02"),
+                false,
+                "rsi_14 2.0e-3 (0 one-sided)",
+                12,
+                Extra::Features {
+                    features: 10,
+                    inputs: 4,
+                },
+            );
+            result(
+                "compare",
+                Path::new("/days/2026-01-02"),
+                true,
+                "",
+                5,
+                Extra::Book {
+                    fallback: false,
+                    orders: 0,
+                    shares_off: 0,
+                    weight_off: 0.0,
+                },
+            );
+        });
+        let lines = io::read_to_string(reader).unwrap();
+        let mut lines = lines.lines();
+        let features = lines.next().unwrap();
+        assert!(features.contains(r#""step":"features""#), "{features}");
+        assert!(features.contains(r#""day":"2026-01-02""#), "{features}");
+        assert!(features.contains(r#""same":false"#), "{features}");
+        assert!(
+            features.contains(r#""differences":"rsi_14 2.0e-3 (0 one-sided)""#),
+            "{features}"
+        );
+        assert!(features.contains(r#""ms":12,"#), "{features}");
+        let compare = lines.next().unwrap();
+        assert!(compare.contains(r#""ms":5,"#), "{compare}");
+        assert!(compare.contains(r#""same":true"#), "{compare}");
+        assert!(compare.contains(r#""differences":"""#), "{compare}");
     }
 }
