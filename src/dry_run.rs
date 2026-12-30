@@ -325,11 +325,7 @@ fn text(done: &Done) -> Result<Vec<u8>, Fault> {
 /// How `day` ended.
 fn read(path: &Path, day: Date) -> Result<Done, Fault> {
     let sealed: Option<Sealed> = journal::text(path).and_then(|text| journal::whole(&text));
-    let other = || {
-        Fault::Input(format!(
-            "the last file doesn't say how {day} ended, or somebody changed it"
-        ))
-    };
+    let other = || Fault::Input("the file doesn't say how the expected day ended, or somebody changed it".into());
     let Sealed { check: sum, done } = sealed.ok_or_else(other)?;
     if done.notes.day != day || check(&done)? != sum {
         return Err(other());

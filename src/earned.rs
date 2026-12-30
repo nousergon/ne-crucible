@@ -2,6 +2,7 @@
 
 use crate::Fault;
 
+pub(crate) const MIN_DAYS: usize = 3;
 const SESSIONS: f64 = 252.0;
 
 /// All amounts in dollars.
@@ -27,7 +28,7 @@ pub struct Earned {
 
 /// The first close sets the starting high and has no return or turnover.
 pub fn of(days: &[Day]) -> Result<Earned, Fault> {
-    if days.len() < 3 {
+    if days.len() < MIN_DAYS {
         return Err(Fault::Input("earnings need at least three closes".into()));
     }
     for day in days {
