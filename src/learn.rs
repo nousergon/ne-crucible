@@ -204,6 +204,46 @@ impl Archive {
         files(&self.folder.join("book"), ".json")
     }
 
+    /// The days that the new engine's own book has tried a recipe on.
+    pub fn tried(&self) -> Result<BTreeSet<Date>, Fault> {
+        self.traded()
+    }
+
+    /// Each day's result for every stock whose result is there: what the recipe's target measures from that day's
+    /// close to the close `ahead` sessions later. A day without enough later sessions has no result yet.
+    pub fn results(&self, target: &Target, ahead: usize) -> Result<BTreeMap<Date, BTreeMap<String, f64>>, Fault> {
+        if ahead == 0 {
+            return Err(fault("a result needs a horizon above zero"));
+        }
+        let listed = self.featured()?;
+        let Some(last) = listed.last().copied() else {
+            return Ok(BTreeMap::new());
+        };
+        let days = unbroken(&listed, last.next())?;
+        let moved = [MOVED.to_owned()];
+        let tables = days
+            .iter()
+            .map(|day| self.features(*day, &moved))
+            .collect::<Result<Vec<_>, Fault>>()?;
+        let mut results = BTreeMap::new();
+        for at in 0..days.len() {
+            if at + ahead >= days.len() {
+                break;
+            }
+            let mut row = BTreeMap::new();
+            for name in tables[at].keys() {
+                let earned = outcome(target, earned(&tables, at, ahead, name, 0));
+                if earned.is_finite() {
+                    row.insert(name.clone(), earned);
+                }
+            }
+            if !row.is_empty() {
+                results.insert(days[at], row);
+            }
+        }
+        Ok(results)
+    }
+
     pub(crate) fn book_of(&self, day: Date) -> PathBuf {
         self.folder.join("book").join(format!("{day}.json"))
     }
@@ -380,15 +420,7 @@ impl Past {
             for name in self.tables[today].keys() {
                 let Some(values) = rows.get(name) else { continue };
                 // From the close of the session to the one `ahead` sessions later. A split doesn't show in it.
-                let sum: f64 = self.tables[at + 1..=at + recipe.ahead]
-                    .iter()
-                    .map(|table| table.get(name).map_or(f64::NAN, |values| values[moved]))
-                    .sum();
-                let earned = sum.exp_m1();
-                let label = match recipe.target {
-                    Target::ForwardReturn => earned,
-                    Target::AbsForwardReturn => earned.abs(),
-                };
+                let label = outcome(&recipe.target, earned(&self.tables, at, recipe.ahead, name, moved));
                 if label.is_finite() && values.iter().all(|value| value.is_finite()) {
                     for (column, value) in known.columns.iter_mut().zip(values) {
                         column.push(*value);
@@ -502,6 +534,23 @@ fn table(recipe: &Recipe, said: &str, known: &Known, rows: &Rows) -> Result<Vec<
 
 pub(crate) fn unusable(fault: &std::io::Error) -> Fault {
     Fault::Input(format!("the archive can't be used: {:?}", fault.kind()))
+}
+
+/// What a holder earned from the close of session `at` to the close `ahead` sessions later.
+fn earned(tables: &[Rows], at: usize, ahead: usize, name: &str, moved: usize) -> f64 {
+    let sum: f64 = tables[at + 1..=at + ahead]
+        .iter()
+        .map(|table| table.get(name).map_or(f64::NAN, |values| values[moved]))
+        .sum();
+    sum.exp_m1()
+}
+
+/// What a recipe's target measures from what a holder earned.
+fn outcome(target: &Target, earned: f64) -> f64 {
+    match target {
+        Target::ForwardReturn => earned,
+        Target::AbsForwardReturn => earned.abs(),
+    }
 }
 
 fn enough(gaps: usize, all: usize, recipe: &Recipe) -> Result<(), Fault> {

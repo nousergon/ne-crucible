@@ -8,12 +8,14 @@ One row per module. A new module adds its row.
 | `src/lib.rs` | The program's name, its error type and the lock that keeps two runs out of one folder |
 | `src/portfolio.rs` | The rules that turn alphas and the book held into the next book |
 | `src/rankings.rs` | The universe cut: which names the book may hold, ranked from the features |
-| `src/ranked.rs` | How well scores ranked returns each day, and the mean and standard error across days. The monthly choice between models will use the second |
+| `src/ranked.rs` | How well scores ranked returns each day, and the mean and standard error across days. The monthly choice between models uses the second |
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
 | `src/lineup.rs` | From what is known at the end of a day to the names that its book is made of, for recorded and real days alike |
 | `model/model.py` | Learning from one table and scoring another. It keeps no model. The only Python here |
 | `src/model.rs` | The files that go from one step to the next: a day's features and its scores |
-| `src/folds.rs` | Combinatorial purged cross-validation of sessions (López de Prado, *Advances in Financial Machine Learning*, chapters 7 and 12). Nothing calls it yet; the monthly choice between models will |
+| `src/folds.rs` | Combinatorial purged cross-validation of sessions (López de Prado, *Advances in Financial Machine Learning*, chapters 7 and 12). Nothing calls it yet |
+| `src/graded.rs` | How a model's daily scores ranked what happened, and the paired difference between two models on the days both have |
+| `src/better.rs` | The confidence sequence for a paired mean difference, so the monthly choice can be looked at every week |
 | `src/collected.rs` | Reading a day from a local copy of ne-data's store: its publication, listed price history and company figures |
 | `src/company.rs` | The company inputs: their names, and what the filings say about each |
 | `src/features.rs` | The day's feature table, built from prices and company records exactly as Crucible builds it |
@@ -41,6 +43,7 @@ One row per module. A new module adds its row.
 | `src/broker/run.rs` | A whole trading day: which order goes when, and what is there at the end |
 | `src/broker/summary.rs` | What each of the day's orders became, and what waiting for a good moment cost or saved |
 | `src/learn.rs` | What a model may learn from: which days, stocks and results were known. Then the day's scores |
+| `src/choice.rs` | The monthly choice between the model in use and others, better only when better in both the lived and tried ways |
 | `src/evening.rs` | Each evening: which days the archive still lacks, and how alike its scores and another engine's rank the stocks |
 | `src/book.rs` | The book of the new engine itself: which days it still has to trade, and how the newest ended |
 | `src/recipe.rs` | Reading what a model learns, from what and how often, with the recipes behind it |

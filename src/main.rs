@@ -12,7 +12,7 @@ use ne_crucible::{
     book::book,
     broker::ib::{Holding, Reader},
     calendar::Date,
-    collected,
+    choice, collected,
     dry_run::{self, dry_run},
     evening::evening,
     features::{self, Bar, Company},
@@ -29,7 +29,7 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME DAY | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | book STORE ARCHIVE RECIPES NAME SETTINGS | account";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME DAY | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | book STORE ARCHIVE RECIPES NAME SETTINGS | choose ARCHIVE RECIPES NAME OTHER... | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// A Python with the libraries of `model/`, if it isn't the one that a release is installed with.
@@ -422,6 +422,16 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
                 let built = features::build(&of.bars, &day, &of.companies, floor)?;
                 model::features_table(&built, &of.companies)
             })?;
+            return Ok(Outcome::Same);
+        }
+        [command, archive, recipes, name, others @ ..] if command == "choose" && !others.is_empty() => {
+            let archive = open(archive)?;
+            let recipe = Recipe::read(Path::new(recipes), name)?;
+            let others = others
+                .iter()
+                .map(|other| Recipe::read(Path::new(recipes), other))
+                .collect::<Result<Vec<_>, _>>()?;
+            choice::choose(&archive, &recipe, &others)?;
             return Ok(Outcome::Same);
         }
         [command, store, archive, recipes, name, settings] if command == "book" => {
