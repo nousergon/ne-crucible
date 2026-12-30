@@ -3,7 +3,8 @@
 //! line per day and exits with 0 if every day is the same, 1 if at least one day differs and every day was built,
 //! or 2 if at least one day was not built or the arguments are wrong. `ne-crucible account` reads the account at the
 //! broker once, `write-features` makes a day's features, `score` scores one day or fills missing scores, `evening`
-//! makes both features and scores for days that are still missing, and `book` trades them in the new engine's own book.
+//! makes both features and scores for days that are still missing, and `book` trades them in the new engine's own book
+//! and reports how it has done.
 
 use std::{collections::BTreeMap, error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
 
