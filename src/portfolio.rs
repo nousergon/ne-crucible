@@ -23,6 +23,7 @@ pub struct Stock {
     /// How far off the alpha may be.
     pub doubt: Option<f64>,
     pub eligible: bool,
+    /// The share of a full position that it may have.
     pub most: f64,
     /// Its weight in the book held.
     pub held: f64,
@@ -165,11 +166,7 @@ impl Day<'_> {
         };
         for (i, stock) in self.stocks.iter().enumerate() {
             let out = self.is_stock(i) && (stock.exit || very_negative(stock.alpha));
-            let cap = set
-                .max_position_pct
-                .filter(|_| self.is_stock(i))
-                .unwrap_or(1.0)
-                .min(stock.most);
+            let cap = set.max_position_pct.filter(|_| self.is_stock(i)).unwrap_or(1.0) * stock.most;
             // A held name that isn't eligible any more is sold down inside the budget, and never bought.
             let most = match (out, stock.eligible) {
                 (true, _) => 0.0,
