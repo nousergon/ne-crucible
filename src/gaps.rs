@@ -12,27 +12,34 @@ const MORE_GAPS: f64 = 0.02;
 /// Compares what the recipe takes of each of the newest days in the archive with the latest day before it there, and logs
 /// it. A day that can't be compared is an error of its own, and the fault comes once all others are said.
 pub fn inputs(archive: &Archive, recipe: &Recipe) -> Result<(), Fault> {
-    let days: Vec<_> = archive.featured()?.into_iter().rev().take(SHOWN + 1).collect();
+    let days: Vec<_> = archive.featured()?.into_iter().rev().collect();
     let mut failed = 0;
-    for [day, since] in days.array_windows() {
-        match Broken::of(archive, recipe, *since, *day) {
+    for (at, day) in days.iter().take(SHOWN).enumerate() {
+        let since = days.get(at + 1);
+        let broken = match since {
+            Some(since) => Broken::of(archive, recipe, *since, *day),
+            None => Err(Fault::Input("the archive begins with this day".into())),
+        };
+        let since = since.map(Date::to_string);
+        match broken {
             Ok(Broken { worse, stuck, all }) => {
                 for Worse { column, before, today } in &worse {
-                    warn!(%day, %since, column, before, today, "an input has more gaps");
+                    warn!(%day, since, column, before, today, "an input has more gaps");
                 }
                 for column in &stuck {
-                    warn!(%day, %since, column, "an input has one value for all stocks");
+                    warn!(%day, since, column, "an input has one value for all stocks");
                 }
                 let (more_gaps, stuck) = (worse.len(), stuck.len());
-                info!(%day, %since, inputs = all, more_gaps, stuck, "the inputs of a day");
+                info!(%day, since, inputs = all, more_gaps, stuck, "the inputs of a day");
             }
             Err(fault) => {
                 failed += 1;
-                error!(%day, %since, %fault, "the inputs of a day can't be compared");
+                error!(%day, since, %fault, "the inputs of a day can't be compared");
             }
         }
     }
     match failed {
+        _ if days.is_empty() => Err(Fault::Input("the archive has no features to compare".into())),
         0 => Ok(()),
         _ => Err(Fault::Input(format!("the inputs of {failed} days can't be compared"))),
     }
@@ -106,7 +113,8 @@ fn worse(before: &BTreeMap<String, f64>, today: &BTreeMap<String, f64>, more: f6
         if !rise.is_finite() {
             return Err(Fault::Input("the change in gap shares isn't finite".into()));
         }
-        if rise > more {
+        // A share is rounded. A rise by one stock more is far above that.
+        if rise > more + 1e-9 {
             rises.push(change);
         }
     }
@@ -169,14 +177,24 @@ mod tests {
         let (gap, still) = (look(1)?, look(2)?);
         assert!(gap.stuck.is_empty() && worse(&gap) == both.map(String::from).into());
         assert!(still.worse.is_empty() && still.stuck == both);
-        inputs(&archive, &second)?;
+        // Only the archive's first day has none to compare with, and that isn't passed over.
+        assert!(inputs(&archive, &second).unwrap_err().to_string().contains("of 1 days"));
         // The evening failed before the first recipe scored the day.
         fs::remove_file(archive.scores_of(&second.others[0], day(2)))?;
         assert_eq!(worse(&look(2)?), ["predictions[first]".to_string()].into());
-        // A day that can't be read is a fault, but hides no other: day 1 comes after it.
+        // A day that can't be read is a fault, but hides no other.
         fs::write(archive.features_of(day(2)), "not a table")?;
         files.features(3, &[1, 2, 3], |n| n as f64);
-        assert!(inputs(&archive, &second).unwrap_err().to_string().contains("of 2 days"));
+        assert!(inputs(&archive, &second).unwrap_err().to_string().contains("of 3 days"));
+        for at in 0..=3 {
+            fs::remove_file(archive.features_of(day(at)))?;
+        }
+        assert!(
+            inputs(&archive, &second)
+                .unwrap_err()
+                .to_string()
+                .contains("no features")
+        );
         Ok(())
     }
 
@@ -203,6 +221,10 @@ mod tests {
         let before = BTreeMap::from([("a".into(), 0.25)]);
         let today = BTreeMap::from([("a".into(), 0.5), ("new".into(), 0.25)]);
         assert!(worse(&before, &today, 0.25).unwrap().is_empty());
+        // As floats, 0.05 - 0.03 is above 0.02.
+        let share = |gaps| BTreeMap::from([("a".into(), gaps as f64 / 100.0)]);
+        assert!(worse(&share(3), &share(5), 0.02).unwrap().is_empty());
+        assert_eq!(worse(&share(3), &share(6), 0.02).unwrap().len(), 1);
     }
 
     #[test]
