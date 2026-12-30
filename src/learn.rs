@@ -51,7 +51,7 @@ fn fault(text: &str) -> Fault {
 }
 
 pub struct Archive {
-    folder: PathBuf,
+    pub(crate) folder: PathBuf,
     /// A Python with the libraries of `model/`.
     python: PathBuf,
 }
@@ -72,6 +72,11 @@ impl Archive {
     pub fn score(&self, recipe: &Recipe, day: Date) -> Result<Vec<Scored>, Fault> {
         // Two runs at once would each miss what the other writes.
         let _alone = alone(&self.folder)?;
+        self.score_alone(recipe, day)
+    }
+
+    /// The same for one that already has the archive alone.
+    pub(crate) fn score_alone(&self, recipe: &Recipe, day: Date) -> Result<Vec<Scored>, Fault> {
         let mut recipes = Vec::new();
         in_order(recipe, &mut recipes);
         let mut past = self.past(&recipes, day)?;
@@ -117,9 +122,9 @@ impl Archive {
         // Those of the last recipe aren't learned from.
         let others = &recipes[..recipes.len() - 1];
         let listed = || {
-            let of = |recipe: &&Recipe| files(&self.folder.join("scores").join(&recipe.name), ".json");
+            let of = |recipe: &&Recipe| self.scored(recipe);
             let scores = others.iter().map(of).collect::<Result<Vec<_>, Fault>>()?;
-            Ok::<_, Fault>((files(&self.folder.join("features"), ".parquet")?, scores))
+            Ok::<_, Fault>((self.featured()?, scores))
         };
         steady(listed, |(features, given)| {
             let days = unbroken(features, day.next())?;
@@ -163,21 +168,70 @@ impl Archive {
         })
     }
 
-    fn scores_of(&self, recipe: &Recipe, day: Date) -> PathBuf {
+    /// The days that this recipe has scored.
+    pub(crate) fn scored(&self, recipe: &Recipe) -> Result<BTreeSet<Date>, Fault> {
+        files(&self.folder.join("scores").join(&recipe.name), ".json")
+    }
+
+    /// What this recipe has scored of each day, after a look at the whole archive up to the newest of them. From the first to
+    /// the newest day that it scored no trading day may lack its features or its scores by any of these recipes.
+    pub(crate) fn whole(&self, recipe: &Recipe) -> Result<BTreeMap<Date, Scores>, Fault> {
+        let scored = self.scored(recipe)?;
+        let (Some(first), Some(last)) = (scored.first(), scored.last()) else {
+            return Ok(BTreeMap::new());
+        };
+        let whole = |mut days: BTreeSet<Date>| {
+            let days = unbroken(&days.split_off(first), last.next())?;
+            (days.first() == Some(first))
+                .then_some(days)
+                .ok_or_else(|| missing(*first))
+        };
+        whole(self.featured()?)?;
+        let mut recipes = Vec::new();
+        in_order(recipe, &mut recipes);
+        self.past(&recipes, *last)?;
+        let mut all = BTreeMap::new();
+        for recipe in recipes {
+            let days = whole(self.scored(recipe)?)?.into_iter();
+            let read = days.map(|day| Ok((day, self.scores(recipe, day)?)));
+            all = read.collect::<Result<_, Fault>>()?;
+        }
+        Ok(all)
+    }
+
+    /// The days that the new engine's own book has traded.
+    pub(crate) fn traded(&self) -> Result<BTreeSet<Date>, Fault> {
+        files(&self.folder.join("book"), ".json")
+    }
+
+    pub(crate) fn book_of(&self, day: Date) -> PathBuf {
+        self.folder.join("book").join(format!("{day}.json"))
+    }
+
+    /// The days that have features.
+    pub(crate) fn featured(&self) -> Result<BTreeSet<Date>, Fault> {
+        files(&self.folder.join("features"), ".parquet")
+    }
+
+    pub(crate) fn features_of(&self, day: Date) -> PathBuf {
+        self.folder.join("features").join(format!("{day}.parquet"))
+    }
+
+    pub(crate) fn scores_of(&self, recipe: &Recipe, day: Date) -> PathBuf {
         self.folder
             .join("scores")
             .join(&recipe.name)
             .join(format!("{day}.json"))
     }
 
-    fn scores(&self, recipe: &Recipe, day: Date) -> Result<Scores, Fault> {
+    pub fn scores(&self, recipe: &Recipe, day: Date) -> Result<Scores, Fault> {
         let scores = model::read_scores_by(&recipe.said, &self.scores_of(recipe, day), &day.to_string());
         scores.map_err(|_| Fault::Input(format!("the scores of {day} can't be used, or are from another recipe")))
     }
 
     /// These columns of the day's features for each stock.
     fn features(&self, day: Date, columns: &[String]) -> Result<Rows, Fault> {
-        let file = self.folder.join("features").join(format!("{day}.parquet"));
+        let file = self.features_of(day);
         let wrong = |what: &str| Fault::Input(format!("the features of {day} {what}"));
         let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
         let table = fs::File::open(&file).map_err(|fault| unusable(&fault))?;
@@ -446,7 +500,7 @@ fn table(recipe: &Recipe, said: &str, known: &Known, rows: &Rows) -> Result<Vec<
     writer.into_inner()
 }
 
-fn unusable(fault: &std::io::Error) -> Fault {
+pub(crate) fn unusable(fault: &std::io::Error) -> Fault {
     Fault::Input(format!("the archive can't be used: {:?}", fault.kind()))
 }
 
@@ -459,7 +513,7 @@ fn enough(gaps: usize, all: usize, recipe: &Recipe) -> Result<(), Fault> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
 
     use arrow::array::{Date32Array, StringArray};
@@ -481,11 +535,17 @@ mod tests {
     ];
     const LINE: &str = "{features: [size], estimator: {kind: ols}, label_horizon_trading_days: 2, \
          refit_cadence_trading_days: 1, training_window: {kind: expanding, min_trading_days: 3}}";
-    const FORMULA: &str = "{features: [size], estimator: {kind: fixed_linear, weights: {size: 2.0}, intercept: 1.0}, \
+    pub(crate) const FORMULA: &str = "{features: [size], estimator: {kind: fixed_linear, weights: {size: 2.0}, intercept: 1.0}, \
          label_horizon_trading_days: 2, refit_cadence_trading_days: 2, \
          training_window: {kind: expanding, min_trading_days: 1}}";
 
-    fn day(at: usize) -> Date {
+    /// The same formula of the scores by `first`.
+    pub(crate) fn behind_first() -> String {
+        let text = FORMULA.replace("features: [size]", "inputs: ['predictions[first]']");
+        text.replace("{size:", "{'predictions[first]':")
+    }
+
+    pub(crate) fn day(at: usize) -> Date {
         Date::parse(DAYS[at]).unwrap()
     }
 
@@ -499,7 +559,7 @@ mod tests {
     }
 
     /// An archive that is gone after the test.
-    struct Files(PathBuf);
+    pub(crate) struct Files(pub(crate) PathBuf);
 
     impl Drop for Files {
         fn drop(&mut self) {
@@ -508,7 +568,7 @@ mod tests {
     }
 
     impl Files {
-        fn new(last: usize) -> Self {
+        pub(crate) fn new(last: usize) -> Self {
             let files = Self(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
             fs::create_dir_all(files.0.join("features")).unwrap();
             for at in 0..=last {
@@ -521,7 +581,11 @@ mod tests {
             self.0.join("features").join(format!("{}.parquet", DAYS[at]))
         }
 
-        fn features(&self, at: usize, stocks: &[usize], moved: impl Fn(usize) -> f64) {
+        pub(crate) fn features(&self, at: usize, stocks: &[usize], moved: impl Fn(usize) -> f64) {
+            fs::write(self.features_of(at), self.table(at, stocks, moved)).unwrap();
+        }
+
+        pub(crate) fn table(&self, at: usize, stocks: &[usize], moved: impl Fn(usize) -> f64) -> Vec<u8> {
             let tickers = stocks.iter().map(|n| Some(format!("S{n}"))).collect::<StringArray>();
             let days = Date32Array::from(vec![day(at).since_1970().unwrap(); stocks.len()]);
             let sizes = Float64Array::from_iter_values(stocks.iter().map(|n| *n as f64));
@@ -533,13 +597,12 @@ mod tests {
                 (MOVED, Arc::new(moves)),
             ]);
             let table = table.unwrap();
-            let file = fs::File::create(self.features_of(at)).unwrap();
-            let mut writer = ArrowWriter::try_new(file, table.schema(), None).unwrap();
+            let mut writer = ArrowWriter::try_new(Vec::new(), table.schema(), None).unwrap();
             writer.write(&table).unwrap();
-            writer.close().unwrap();
+            writer.into_inner().unwrap()
         }
 
-        fn archive(&self) -> Archive {
+        pub(crate) fn archive(&self) -> Archive {
             let python = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/.venv/bin/python");
             Archive::new(&self.0, &python)
         }
@@ -554,7 +617,7 @@ mod tests {
     }
 
     /// The first of these recipes: each its name and its `spec`.
-    fn recipe(files: &[(&str, &str)]) -> Recipe {
+    pub(crate) fn recipe(files: &[(&str, &str)]) -> Recipe {
         let folder = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&folder).unwrap();
         for (name, spec) in files {
@@ -634,8 +697,7 @@ mod tests {
     #[test]
     fn a_recipe_is_scored_before_the_one_it_learns_from_or_twice_at_once_or_differently_the_second_time() {
         let files = Files::new(1);
-        let second = FORMULA.replace("features: [size]", "inputs: ['predictions[first]']");
-        let second = second.replace("{size:", "{'predictions[first]':");
+        let second = behind_first();
         let endless = second.replace("2.0", "1.0e+308");
         let second = recipe(&[("second", &second), ("first", FORMULA)]);
         let score = || files.archive().score(&second, day(1));

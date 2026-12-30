@@ -2,16 +2,19 @@
 //! features, universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
 //! line per day and exits with 0 if every day is the same, 1 if at least one day differs and every day was built,
 //! or 2 if at least one day was not built or the arguments are wrong. `ne-crucible account` reads the account at the
-//! broker once, `write-features` makes a day's features, and `score` scores a day's stocks.
+//! broker once, `write-features` makes a day's features, `score` scores a day's stocks, `evening` does both for each
+//! day that is still missing, and `book` trades them in the new engine's own book.
 
 use std::{collections::BTreeMap, error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
 
 use ne_crucible::{
     PRODUCT,
+    book::book,
     broker::ib::{Holding, Reader},
     calendar::Date,
     collected,
     dry_run::{self, dry_run},
+    evening::evening,
     features::{self, Bar, Company},
     learn::Archive,
     model,
@@ -26,7 +29,7 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME DAY | account | report FILE...";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME DAY | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | book STORE ARCHIVE RECIPES NAME SETTINGS | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// A Python with the libraries of `model/`, if it isn't the one that a release is installed with.
@@ -346,9 +349,17 @@ fn write_features(
     out: &Path,
 ) -> Result<(), Box<dyn Error>> {
     let built = features::build(bars, day, companies, liquidity_floor()?)?;
-    model::write_features(out, &built, companies)?;
+    model::save(out, &model::features_table(&built, companies)?)?;
     info!(day, file = %out.display(), names = built.tickers.len(), "features written");
     Ok(())
+}
+
+fn open(archive: &str) -> Result<Archive, Box<dyn Error>> {
+    let python = match std::env::var_os(PYTHON) {
+        Some(python) => python.into(),
+        None => std::env::current_exe()?.with_file_name("python"),
+    };
+    Ok(Archive::new(Path::new(archive), &python))
 }
 
 /// Which of the three outcomes a run had.
@@ -392,16 +403,41 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
         }
         [command, archive, recipes, name, day] if command == "score" => {
             let start = Instant::now();
-            let python = match std::env::var_os(PYTHON) {
-                Some(python) => python.into(),
-                None => std::env::current_exe()?.with_file_name("python"),
-            };
-            let archive = Archive::new(Path::new(archive), &python);
+            let archive = open(archive)?;
             let recipe = Recipe::read(Path::new(recipes), name)?;
             for (name, stocks, rows_learned) in archive.score(&recipe, Date::parse(day)?)? {
                 info!(day, name, stocks, rows_learned, "scored");
             }
             info!(day, name, ms = start.elapsed().as_millis(), "all scored");
+            return Ok(Outcome::Same);
+        }
+        [command, store, archive, recipes, name, others] if command == "evening" => {
+            let (store, floor) = (Path::new(store), liquidity_floor()?);
+            let archive = open(archive)?;
+            let recipe = Recipe::read(Path::new(recipes), name)?;
+            let days = || collected::days(store);
+            evening(days, &archive, &recipe, Path::new(others), |day| {
+                let day = day.to_string();
+                let of = collected::day(store, &day)?;
+                let built = features::build(&of.bars, &day, &of.companies, floor)?;
+                model::features_table(&built, &of.companies)
+            })?;
+            return Ok(Outcome::Same);
+        }
+        [command, store, archive, recipes, name, settings] if command == "book" => {
+            let floor = liquidity_floor()?;
+            let archive = open(archive)?;
+            let recipe = Recipe::read(Path::new(recipes), name)?;
+            book(&archive, &recipe, |scores, day, last, out| {
+                let files = dry_run::Files {
+                    store: Path::new(store),
+                    scores,
+                    settings: Path::new(settings),
+                    last,
+                    out,
+                };
+                dry_run(&files, &day.to_string(), floor)
+            })?;
             return Ok(Outcome::Same);
         }
         _ => (),
@@ -432,7 +468,7 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
             Ok(true) => {}
             Ok(false) => different += 1,
             Err(fault) => {
-                error!(step = command.as_str(), day, %fault, "not built");
+                error!(day, %fault, "not built");
                 not_built += 1;
             }
         }
@@ -507,23 +543,6 @@ fn main() -> ExitCode {
     if args == ["--version"] {
         println!("{PRODUCT} {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
-    }
-    if let [command, files @ ..] = args.as_slice()
-        && command == "report"
-        && !files.is_empty()
-    {
-        return match ne_crucible::report::report(files, io::stdout().lock()) {
-            Ok(true) => ExitCode::SUCCESS,
-            Ok(false) => ExitCode::FAILURE,
-            Err(ne_crucible::Fault::File(error)) => {
-                eprintln!("report I/O failed: {:?}", error.kind());
-                ExitCode::FAILURE
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        };
     }
     tracing::subscriber::with_default(json_log(io::stdout), || start(&args))
 }

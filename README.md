@@ -27,11 +27,6 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 `features` adds `features` and `inputs`, `members` adds `members` and `recorded`, and `session` adds `names` and
 `stances`.
 
-`ne-crucible report FILE...` reads JSON lines in file order, keeping the last result for each day and step.
-It prints counts for compare, features, members, session and chain, then differences and build faults by day
-and step. It exits 0 if all reported days match and 1 for differences, build failures or unreadable results.
-A `not built` line needs a `step` field.
-
 | Step | What it builds and compares |
 | --- | --- |
 | `features` | The day's feature table from its prices, against the recorded features |
@@ -44,6 +39,8 @@ A `not built` line needs a `step` field.
 | `write-features STORE DAY OUT_FILE` | The same for the stocks that are in an index on the day, from a copy of ne-data's store and nothing else |
 | `dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE]` | Trades a day that is over at a pretended broker, from what was known before it. See below |
 | `score ARCHIVE RECIPES NAME DAY` | Scores a day's stocks. [Scores](#scores) says how |
+| `evening STORE ARCHIVE RECIPES NAME OTHER_SCORES` | Makes the features and scores of each published day that isn't scored by `NAME` in the archive, the oldest first. It goes on from the first day that `score` has scored by `NAME`: what is before that is the past, and must be there. Then it logs a line `in the archive` for each of the newest ten days: how many stocks, how alike another engine's `OTHER_SCORES/DAY.json` rank them (`alike`, `stocks_in_both`), and of a day that it made `rows_learned` and `ms`. Run again after a failure, it goes on where it stopped |
+| `book STORE ARCHIVE RECIPES NAME SETTINGS` | After `evening`, trades each day that is scored and later than the book, in a `dry-run` that goes on from the day before. The book is in `ARCHIVE/book/` and begins with cash alone on the newest day. Then it logs a line `in the book` for each of its newest ten days: worth, holdings, orders, and `look`, which is 1 if somebody should look at the day |
 | `account` | Reads the account at Interactive Brokers once and logs how much of it came. It never sends an order |
 
 `ne-crucible --version` names the release. `make check` runs format, lint and tests, as CI does.
