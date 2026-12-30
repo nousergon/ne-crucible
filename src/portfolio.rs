@@ -8,7 +8,7 @@ use crate::{
 };
 
 /// Weights this close count as equal.
-const DUST: f64 = 1e-6;
+pub const DUST: f64 = 1e-6;
 const FORCED: f64 = 1e-9;
 /// The budget always leaves a bit more than the trades that must happen.
 const ROOM: f64 = 1e-6;
@@ -38,6 +38,9 @@ pub struct Stock {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Book {
     pub weights: Vec<f64>,
+    /// By how much each name would have changed if its step weren't too small for a trade. For a new name that is its
+    /// whole weight in the best book. 0 for all that did change, or had nowhere to go.
+    pub left_out: Vec<f64>,
     pub fallback: bool,
 }
 
@@ -101,6 +104,7 @@ impl Day<'_> {
         let Some(best) = self.solve(&limits, risk)? else {
             return Ok(Book {
                 weights: self.nearest_to_held(&limits),
+                left_out: vec![0.0; self.stocks.len()],
                 fallback: true,
             });
         };
@@ -112,8 +116,16 @@ impl Day<'_> {
                 "it trades {traded:.6} of the book, over the budget"
             )));
         }
+        let weights = self.without_small_trades(step.weights.clone(), &limits);
+        let left_out = |i: usize| {
+            let held = self.stocks[i].held;
+            let change = if held <= 0.0 { aim[i] } else { step.weights[i] - held };
+            let stays = self.is_stock(i) && (weights[i] - held).abs() < DUST;
+            if stays && change.abs() >= DUST { change } else { 0.0 }
+        };
         Ok(Book {
-            weights: self.without_small_trades(step.weights, &limits),
+            left_out: (0..weights.len()).map(left_out).collect(),
+            weights,
             fallback: false,
         })
     }

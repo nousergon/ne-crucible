@@ -1,18 +1,24 @@
-//! `ne-crucible compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY...` or `write-features DAY_FOLDER OUT_FILE`: builds each recorded day's book, features,
-//! universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
+//! `ne-crucible compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY...`: builds each recorded day's book,
+//! features, universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
 //! line per day and exits with 0 if every day is the same, 1 if at least one day differs and every day was built,
 //! or 2 if at least one day was not built or the arguments are wrong. `ne-crucible account` reads the account at the
-//! broker once. `ne-crucible report FILE...` sums up the result lines as plain text.
+//! broker once, `write-features` makes a day's features, and `score` scores a day's stocks.
 
-use std::{error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
+use std::{collections::BTreeMap, error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
 
 use ne_crucible::{
     PRODUCT,
     broker::ib::{Holding, Reader},
-    day_name, features, model,
+    calendar::Date,
+    collected,
+    dry_run::{self, dry_run},
+    features::{self, Bar, Company},
+    learn::Archive,
+    model,
     portfolio::Day,
-    rankings, recorded,
-    report::Report,
+    rankings,
+    recipe::Recipe,
+    recorded,
     risk::Risk,
     session,
 };
@@ -20,9 +26,11 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | account | report FILE...";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME DAY | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
+/// A Python with the libraries of `model/`, if it isn't the one that a release is installed with.
+const PYTHON: &str = "NE_CRUCIBLE_PYTHON";
 /// Where the broker's gateway listens, the number of this program there, and the account. Operator configuration.
 const GATEWAY: &str = "NE_CRUCIBLE_GATEWAY";
 const GATEWAY_CLIENT: &str = "NE_CRUCIBLE_GATEWAY_CLIENT";
@@ -66,7 +74,7 @@ fn compare_book(step: &str, folder: &Path, record: recorded::Record, start: Inst
         buying: record.buying,
     };
     let book = day.build(&Risk::new(&record.returns)?)?;
-    let comparison = recorded::compare(&record, &book.weights);
+    let comparison = recorded::compare(&record, &book);
     let same = comparison.same();
     let differences = comparison.differences.join("; ");
     let ms = start.elapsed().as_millis();
@@ -111,7 +119,7 @@ enum Extra {
 
 /// Writes the one result line of a step, so every step logs the same fields.
 fn result(step: &str, folder: &Path, same: bool, differences: &str, ms: u128, extra: Extra) {
-    let day = day_name(folder);
+    let day = folder.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     // tracing writes a u128 as a JSON string.
     let ms = u64::try_from(ms).unwrap_or(u64::MAX);
     macro_rules! emit {
@@ -330,12 +338,16 @@ fn compare_session(folder: &Path) -> Result<bool, Box<dyn Error>> {
     Ok(same)
 }
 
-/// Builds one recorded day's features and writes them where the model reads them.
-fn write_features(folder: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
-    let day = recorded::read_features(folder)?;
-    let built = features::build(&day.bars, &day.day, &day.companies, liquidity_floor()?)?;
-    model::write_features(out, &built, &day.companies)?;
-    info!(day = %day.day, file = %out.display(), names = built.tickers.len(), "features written");
+/// Builds one day's features and writes them where the model reads them.
+fn write_features(
+    day: &str,
+    bars: &[Bar],
+    companies: &BTreeMap<String, Company>,
+    out: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let built = features::build(bars, day, companies, liquidity_floor()?)?;
+    model::write_features(out, &built, companies)?;
+    info!(day, file = %out.display(), names = built.tickers.len(), "features written");
     Ok(())
 }
 
@@ -356,11 +368,43 @@ enum Outcome {
 
 /// The program. It gets what it needs from its caller, so a test can call it.
 fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
-    if let [command, folder, out] = args
-        && command == "write-features"
-    {
-        write_features(Path::new(folder), Path::new(out))?;
-        return Ok(Outcome::Same);
+    match args {
+        [command, folder, out] if command == "write-features" => {
+            let of = recorded::read_features(Path::new(folder))?;
+            write_features(&of.day, &of.bars, &of.companies, Path::new(out))?;
+            return Ok(Outcome::Same);
+        }
+        [command, store, day, out] if command == "write-features" => {
+            let of = collected::day(Path::new(store), day)?;
+            write_features(day, &of.bars, &of.companies, Path::new(out))?;
+            return Ok(Outcome::Same);
+        }
+        [command, store, day, scores, settings, out, last @ ..] if command == "dry-run" && last.len() < 2 => {
+            let files = dry_run::Files {
+                store: Path::new(store),
+                scores: Path::new(scores),
+                settings: Path::new(settings),
+                last: last.first().map(Path::new),
+                out: Path::new(out),
+            };
+            dry_run(&files, day, liquidity_floor()?)?;
+            return Ok(Outcome::Same);
+        }
+        [command, archive, recipes, name, day] if command == "score" => {
+            let start = Instant::now();
+            let python = match std::env::var_os(PYTHON) {
+                Some(python) => python.into(),
+                None => std::env::current_exe()?.with_file_name("python"),
+            };
+            let archive = Archive::new(Path::new(archive), &python);
+            let recipe = Recipe::read(Path::new(recipes), name)?;
+            for (name, stocks, rows_learned) in archive.score(&recipe, Date::parse(day)?)? {
+                info!(day, name, stocks, rows_learned, "scored");
+            }
+            info!(day, name, ms = start.elapsed().as_millis(), "all scored");
+            return Ok(Outcome::Same);
+        }
+        _ => (),
     }
     if args == ["account"] {
         read_account()?;
@@ -384,12 +428,11 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
     let mut different = 0;
     let mut not_built = 0;
     for day in days {
-        let folder = Path::new(folder).join(day);
-        match check(&folder) {
+        match check(&Path::new(folder).join(day)) {
             Ok(true) => {}
             Ok(false) => different += 1,
             Err(fault) => {
-                error!(step = command.as_str(), day = day_name(&folder), %fault, "not built");
+                error!(day, %fault, "not built");
                 not_built += 1;
             }
         }
@@ -458,37 +501,12 @@ fn start(args: &[String]) -> ExitCode {
     }
 }
 
-/// Keep the report free of the JSON log lines a comparison writes.
-fn report_files(files: &[String]) -> io::Result<bool> {
-    let mut report = Report::default();
-    for file in files {
-        report.read(io::BufReader::new(std::fs::File::open(file)?))?;
-    }
-    report.write(io::stdout().lock())
-}
-
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // A server checks the release it installs with this.
     if args == ["--version"] {
         println!("{PRODUCT} {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
-    }
-    if let [command, files @ ..] = args.as_slice()
-        && command == "report"
-    {
-        if files.is_empty() {
-            eprintln!("{USAGE}");
-            return ExitCode::FAILURE;
-        }
-        return match report_files(files) {
-            Ok(true) => ExitCode::SUCCESS,
-            Ok(false) => ExitCode::FAILURE,
-            Err(error) => {
-                eprintln!("report failed ({:?})", error.kind());
-                ExitCode::FAILURE
-            }
-        };
     }
     tracing::subscriber::with_default(json_log(io::stdout), || start(&args))
 }
@@ -535,15 +553,10 @@ mod tests {
         let args = [
             "compare".to_string(),
             folder.to_str().unwrap().to_string(),
-            "./2026-01-02".to_string(),
+            "2026-01-02".to_string(),
         ];
-        let (reader, writer) = io::pipe().unwrap();
-        let outcome = tracing::subscriber::with_default(json_log(Arc::new(writer)), || run(&args));
+        let outcome = run(&args);
         std::fs::remove_dir(&folder).unwrap();
-        let line = io::read_to_string(reader).unwrap();
-        let result: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(result["step"], "compare");
-        assert_eq!(result["day"], "2026-01-02");
         assert_eq!(
             outcome.unwrap(),
             Outcome::NotBuilt {

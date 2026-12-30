@@ -27,6 +27,8 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: make check
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: make check-model
       - name: No secrets or deployment facts
         uses: nousergon/nousergon-lib/.github/actions/gitleaks@025333371d7599361da65e36d4bbf7e12b989432 # v0.124.524
         with:

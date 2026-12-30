@@ -5,30 +5,42 @@ One row per module. A new module adds its row.
 | Module | The one thing it owns |
 | --- | --- |
 | `src/main.rs` | Start the program, log one JSON line per key step with the run id, and exit 1 on failure |
-| `src/lib.rs` | The program's name and its error type |
+| `src/lib.rs` | The program's name, its error type and the lock that keeps two runs out of one folder |
 | `src/portfolio.rs` | The rules that turn alphas and the book held into the next book |
 | `src/rankings.rs` | The universe cut: which names the book may hold, ranked from the features |
+| `src/ranked.rs` | How well scores ranked returns each day, and the mean and standard error across days. Nothing calls it yet; the monthly choice between models will |
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
-| `src/model.rs` | The two files shared with the Python model: the features it reads and the scores it writes back |
-| `src/collected.rs` | Selecting a day's publication and reading its listed price history from a local copy of ne-data's store |
+| `src/lineup.rs` | From what is known at the end of a day to the names that its book is made of, for recorded and real days alike |
+| `model/model.py` | Learning from one table and scoring another. It keeps no model. The only Python here |
+| `src/model.rs` | The files that go from one step to the next: a day's features and its scores |
+| `src/folds.rs` | Combinatorial purged cross-validation of sessions (López de Prado, *Advances in Financial Machine Learning*, chapters 7 and 12). Nothing calls it yet; the monthly choice between models will |
+| `src/collected.rs` | Reading a day from a local copy of ne-data's store: its publication, listed price history and company figures |
+| `src/company.rs` | The company inputs: their names, and what the filings say about each |
 | `src/features.rs` | The day's feature table, built from prices and company records exactly as Crucible builds it |
-| `src/funds.rs` | Counting, from the 13F reports, the funds that raised and cut their holding of each CUSIP |
+| `src/funds.rs` | Counting, from the 13F reports, the funds that raised and cut their holding of each stock |
 | `src/solve.rs` | The one call to the optimizer: the best weights inside the limits |
 | `src/hard_risk.rs` | The hard-risk rules: loss floor, drawdown ladder and re-entry lockout, from the broker's facts |
 | `src/calendar.rs` | NYSE trading days, from a fixed table of holidays |
 | `src/risk.rs` | How the names' returns move together (Ledoit-Wolf shrunk covariance) |
 | `src/settings.rs` | Reading the strategy's settings and cost model; refusing a value that isn't built |
+| `src/opening.rs` | From the account before a session and the notes of the last one to what the day's book is made from |
+| `src/morning.rs` | From what is known before a session to the orders of the day |
+| `src/dry_run.rs` | A whole trading day that is over, from ne-data and the model's scores to the account after it, at the pretended broker |
 | `src/orders.rs` | From weights to whole shares: what to sell and buy, in which order, and when to refuse |
 | `src/small_order.rs` | The one small order on a day without any |
 | `src/timing.rs` | Whether now is a good moment for an order, and why |
 | `src/trading_day.rs` | The orders of a day, minute by minute, and the money that buys may spend |
 | `src/broker/mod.rs` | What a trading day needs of a broker, and the key that tells our orders apart |
 | `src/broker/ib.rs` | An account at Interactive Brokers, read through its gateway |
+| `src/broker/journal.rs` | What a day begins with, then each order written down before it goes, and which of them the broker doesn't know. One run at a time |
+| `src/broker/logged.rs` | A broker that writes each order down first, and counts one that may have gone as open |
+| `src/broker/look.rs` | Cash, holdings and orders of one moment, and what the orders take of the money and of the day's limit |
 | `src/broker/pretend.rs` | A broker that is only pretended, for tests and for days on which nothing may be sent |
+| `src/broker/market.rs` | Plays a trading day that is over once more: its clock, and the pretended broker at the prices of each minute |
+| `src/broker/protect.rs` | Ending the stops of a holding before it is sold, and keeping one on what is held |
+| `src/broker/run.rs` | A whole trading day: which order goes when, and what is there at the end |
 | `src/broker/summary.rs` | What each of the day's orders became, and what waiting for a good moment cost or saved |
+| `src/learn.rs` | What a model may learn from: which days, stocks and results were known. Then the day's scores |
+| `src/recipe.rs` | Reading what a model learns, from what and how often, with the recipes behind it |
 | `src/stops.rs` | Which stops at the broker to cancel and to place |
 | `src/recorded.rs` | Reading a recorded day of Crucible, sharing the Parquet price-row mapping, and comparing a book built here with its recorded one |
-| `src/report.rs` | Summing up the result lines of runs by step and listing differing or unbuilt days |
-
-The next collected-input change will wire `collected::newest` and `collected::bars` into the feature builder once
-company inputs from ne-data are available. The recorded-day commands still use recorded inputs.

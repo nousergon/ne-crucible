@@ -3,10 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Account, Broker, Key, Kind, Known, Ticket};
+use super::{Account, Broker, Key, Known, Ticket};
 use crate::{
     Fault,
-    orders::{ByName, Order, Side},
+    orders::{ByName, Order, Side, is_price},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -14,6 +14,8 @@ pub struct Pretend {
     pub id: String,
     pub cash: f64,
     pub held: ByName<u64>,
+    /// The mean price that was paid for a share of what is held, where that is known. A sale doesn't change it.
+    pub paid: ByName<f64>,
     /// Read only. `price` changes them, because stops look at them.
     prices: ByName<f64>,
     /// Orders for these names stay open until `fill`.
@@ -39,7 +41,9 @@ impl Pretend {
 
     /// A new price. Stops that it reaches are filled at it, as at a real broker, where a stop promises no price.
     pub fn price(&mut self, name: &str, at: f64) -> Result<(), Fault> {
-        usable(name, at)?;
+        if !is_price(at) {
+            return Err(Fault::Input("nothing can cost this".into()));
+        }
         self.prices.insert(name.to_owned(), at);
         for i in 0..self.orders.len() {
             let of = &self.orders[i];
@@ -54,7 +58,7 @@ impl Pretend {
     pub fn fill(&mut self, name: &str, shares: u64) -> Result<(), Fault> {
         let waits = |of: &Known| of.open && of.stop.is_none() && of.order.name == name;
         let i = self.orders.iter().position(waits);
-        let i = i.ok_or_else(|| Fault::Input(format!("no order of {name} is open")))?;
+        let i = i.ok_or_else(|| Fault::Input("no order of this name is open".into()))?;
         let at = self.last(name)?;
         self.filled(i, shares, at)
     }
@@ -66,12 +70,12 @@ impl Pretend {
 
     fn last(&self, name: &str) -> Result<f64, Fault> {
         let last = self.prices.get(name).copied();
-        last.ok_or_else(|| Fault::Input(format!("{name} has no price")))
+        last.ok_or_else(|| Fault::Input("a name has no price".into()))
     }
 
     fn filled(&mut self, i: usize, shares: u64, at: f64) -> Result<(), Fault> {
         let of = &mut self.orders[i];
-        let wrong = |what: &str| Fault::Input(format!("{}: {what}", of.key));
+        let wrong = |what: &str| Fault::Input(what.into());
         if shares > of.order.shares - of.filled {
             return Err(wrong("more is filled than ordered"));
         }
@@ -90,9 +94,19 @@ impl Pretend {
             Side::Buy => -paid,
             Side::Sell => paid,
         };
+        let mean = self.paid.get(&of.order.name).copied().filter(|_| held > 0);
+        let mean = match of.order.side {
+            Side::Buy if held == 0 => Some(at),
+            Side::Buy => mean.map(|mean| (mean * held as f64 + paid) / left as f64),
+            Side::Sell => mean,
+        };
         self.held.insert(of.order.name.clone(), left);
+        if let Some(mean) = mean {
+            self.paid.insert(of.order.name.clone(), mean);
+        }
         if left == 0 {
             self.held.remove(&of.order.name);
+            self.paid.remove(&of.order.name);
         }
         if shares > 0 {
             let before = of.average * of.filled as f64;
@@ -109,13 +123,6 @@ impl Pretend {
         }
         Ok(())
     }
-}
-
-fn usable(name: &str, at: f64) -> Result<(), Fault> {
-    if at.is_finite() && at > 0.0 {
-        return Ok(());
-    }
-    Err(Fault::Input(format!("{name} can't cost {at}")))
 }
 
 impl Broker for Pretend {
@@ -153,28 +160,25 @@ impl Broker for Pretend {
         let key = ticket.key.text();
         // A real broker would take it. Here it shows the mistake.
         if self.came.contains(&key) {
-            return Err(Fault::Input(format!("{key} went twice")));
+            return Err(Fault::Input("an order went twice".into()));
         }
-        if matches!(ticket.key.kind, Kind::Stop(_)) != ticket.stop.is_some() || ticket.shares == 0 {
-            return Err(Fault::Input(format!("{key} is no order")));
-        }
+        ticket.check()?;
         let name = ticket.key.name.clone();
-        if let Some(stop) = ticket.stop {
-            usable(&name, stop)?;
-        }
         let refused = self.refused.contains(&name);
         self.came.insert(key.clone());
         self.orders.push(Known {
             key: key.clone(),
             order: Order {
                 name: name.clone(),
-                side: ticket.side(),
+                side: ticket.key.kind.side(),
                 shares: ticket.shares,
             },
             stop: ticket.stop,
             filled: 0,
             average: 0.0,
             open: !refused,
+            confirmed: true,
+            ending: false,
         });
         let at = match ticket.stop {
             _ if refused => return Ok(()),
@@ -199,7 +203,7 @@ impl Broker for Pretend {
         self.up()?;
         let key = key.text();
         let known = self.orders.iter_mut().find(|known| known.key == key);
-        known.ok_or_else(|| Fault::Input(format!("{key} is unknown")))?.open = false;
+        known.ok_or_else(|| Fault::Input("the order is unknown".into()))?.open = false;
         Ok(())
     }
 }
@@ -207,6 +211,7 @@ impl Broker for Pretend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::Kind;
 
     fn ticket(name: &str, kind: Kind, shares: u64, stop: Option<f64>) -> Ticket {
         Ticket {
@@ -217,7 +222,31 @@ mod tests {
             },
             shares,
             stop,
+            sized: 100.0,
         }
+    }
+
+    #[test]
+    fn a_share_has_the_price_of_one_that_was_sold_before_it() -> Result<(), Fault> {
+        let mut broker = Pretend::new("PAPER", 1000.0, [("OLD".to_owned(), 10)].into());
+        broker.paid.insert("OLD".into(), 8.0);
+        broker.price("OLD", 12.0)?;
+        broker.place(&ticket("OLD", Kind::Buy, 30, None))?;
+        assert_eq!(broker.paid["OLD"], 11.0);
+        // A stop sells all of it, and then some are bought again.
+        broker.place(&ticket("OLD", Kind::Stop(1), 40, Some(9.0)))?;
+        broker.price("OLD", 9.0)?;
+        assert!(broker.held.is_empty() && broker.paid.is_empty());
+        let again = Ticket {
+            key: Key {
+                day: "2026-03-09".into(),
+                ..ticket("OLD", Kind::Buy, 5, None).key
+            },
+            ..ticket("OLD", Kind::Buy, 5, None)
+        };
+        broker.place(&again)?;
+        assert_eq!(broker.paid["OLD"], 9.0);
+        Ok(())
     }
 
     #[test]
@@ -302,6 +331,27 @@ mod tests {
         broker.place(&ticket("OLD", Kind::Stop(1), 10, Some(45.0)))?;
         assert_eq!(broker.held()?, [].into());
         assert_eq!(broker.account()?.cash, 440.0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_order_that_is_not_whole_is_not_taken_and_not_repeated_in_the_error() -> Result<(), Fault> {
+        let mut broker = Pretend::new("PAPER", 1000.0, ByName::new());
+        broker.price("AAA", 10.0)?;
+        let whole = ticket("AAA", Kind::Buy, 5, None);
+        whole.check()?;
+        for bad in [
+            ticket("", Kind::Buy, 5, None),
+            ticket("AAA", Kind::Buy, 0, None),
+            ticket("AAA", Kind::Buy, 5, Some(9.0)),
+            ticket("AAA", Kind::Stop(1), 5, None),
+            ticket("AAA", Kind::Stop(1), 5, Some(f64::NAN)),
+            ticket("AAA", Kind::Stop(1), 5, Some(0.0)),
+        ] {
+            let fault = broker.place(&bad).unwrap_err().to_string();
+            assert!(!fault.contains("AAA"), "{fault}");
+        }
+        assert!(broker.orders()?.is_empty());
         Ok(())
     }
 }

@@ -1,0 +1,17 @@
+# The one part of Crucible in Python: fitting a model and asking it for scores. Rust decides everything else.
+[project]
+name = "ne-crucible-model"
+version = "0"
+requires-python = ">=3.12"
+dependencies = ["lightgbm>=4.7,<5", "numpy>=2.4,<3", "pyarrow>=22", "scikit-learn>=1.8,<2"]
+
+[dependency-groups]
+dev = ["pytest>=9,<10", "ruff>=0.14"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 120
+lint.select = ["ALL"]
+lint.ignore = ["D203", "D213", "COM812", "EM", "TRY003", "PLR2004", "S101", "D103", "D100", "INP001", "ANN401", "CPY001", "N818"]

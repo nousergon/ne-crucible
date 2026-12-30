@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::Fault;
+use crate::{Fault, company};
 
 const BETA: usize = 60;
 const RESIDUAL_WINDOW: usize = 252;
@@ -27,6 +27,12 @@ const EPS: f64 = 1e-8;
 /// Fewer funds moving than this is noise: the accumulation is 0.
 const MOVING_FUNDS: f64 = 3.0;
 
+/// Dollars traded in a day, over the last 20 days. It limits how much of a name may trade.
+pub const VOLUME: &str = "dollar_volume_20d_raw";
+
+/// How each stock moved in a session, in logarithms, with splits and dividends taken out.
+pub const MOVED: &str = "return_1d_log_return";
+
 /// One row of the daily price panel.
 #[derive(Clone, Debug)]
 pub struct Bar {
@@ -42,8 +48,8 @@ pub struct Bar {
 #[derive(Clone, Debug, Default)]
 pub struct Company {
     pub sector: Option<String>,
-    /// The other inputs read as they are, by their feature names (roe_ratio, payout_ratio, ...).
-    pub values: BTreeMap<String, f64>,
+    /// The other inputs read as they are, by the names in `company::ALL`.
+    pub values: BTreeMap<&'static str, f64>,
     pub funds: Funds,
 }
 
@@ -90,6 +96,16 @@ pub struct Features {
     pub columns: BTreeMap<&'static str, Vec<f64>>,
 }
 
+impl Features {
+    /// The dollars traded in a day of each name.
+    pub fn volumes(&self) -> Result<BTreeMap<String, f64>, Fault> {
+        let of = self.columns.get(VOLUME);
+        let of = of.filter(|column| column.len() == self.tickers.len());
+        let of = of.ok_or_else(|| Fault::Input(format!("the built features have no {VOLUME} for every name")))?;
+        Ok(self.tickers.iter().cloned().zip(of.iter().copied()).collect())
+    }
+}
+
 /// The pillars, as weighted within-sector percentiles of their components. `true` ranks low as better.
 /// One pillar component: its column, its weight, and whether a higher value is better.
 pub type Component = (&'static str, f64, bool);
@@ -98,18 +114,18 @@ pub const PILLARS: [(&str, &[Component]); 7] = [
     (
         "quality_pillar_pct",
         &[
-            ("roe_ratio", 0.30, false),
-            ("debt_to_equity_div2_ratio", 0.25, true),
-            ("gross_margin_ratio", 0.25, false),
-            ("current_ratio_div3_ratio", 0.20, false),
+            (company::RETURN_ON_EQUITY, 0.30, false),
+            (company::DEBT_TO_EQUITY, 0.25, true),
+            (company::GROSS_MARGIN, 0.25, false),
+            (company::CURRENT_RATIO, 0.20, false),
         ],
     ),
     (
         "value_pillar_pct",
         &[
-            ("pe_div30_ratio", 0.40, true),
-            ("pb_div5_ratio", 0.30, true),
-            ("fcf_yield_ratio", 0.30, false),
+            (company::PRICE_TO_EARNINGS, 0.40, true),
+            (company::PRICE_TO_BOOK, 0.30, true),
+            (company::FREE_CASH_YIELD, 0.30, false),
         ],
     ),
     (
@@ -125,17 +141,17 @@ pub const PILLARS: [(&str, &[Component]); 7] = [
     (
         "growth_pillar_pct",
         &[
-            ("revenue_growth_3y_ratio", 0.30, false),
-            ("eps_growth_3y_ratio", 0.30, false),
+            (company::REVENUE_GROWTH, 0.30, false),
+            (company::EARNINGS_GROWTH, 0.30, false),
             ("sustainable_growth_rate_ratio", 0.25, false),
-            ("capex_growth_5y_ratio", 0.15, false),
+            (company::INVESTMENT_GROWTH, 0.15, false),
         ],
     ),
     (
         "stewardship_pillar_pct",
         &[
-            ("payout_ratio", 0.35, true),
-            ("capex_growth_5y_ratio", 0.35, false),
+            (company::PAYOUT, 0.35, true),
+            (company::INVESTMENT_GROWTH, 0.35, false),
             ("institutional_accumulation_raw", 0.30, false),
         ],
     ),
@@ -156,22 +172,6 @@ pub const PILLARS: [(&str, &[Component]); 7] = [
             ("return_60d_log_return", 0.15, false),
         ],
     ),
-];
-
-/// The company inputs passed through as they are.
-pub const COMPANY_COLUMNS: [&str; 12] = [
-    "roe_ratio",
-    "debt_to_equity_div2_ratio",
-    "gross_margin_ratio",
-    "current_ratio_div3_ratio",
-    "pe_div30_ratio",
-    "pb_div5_ratio",
-    "fcf_yield_ratio",
-    "revenue_growth_3y_ratio",
-    "eps_growth_3y_ratio",
-    "capex_growth_5y_ratio",
-    "payout_ratio",
-    "sector_earliest_snapshot_backfill_raw",
 ];
 
 const NAN: f64 = f64::NAN;
@@ -385,7 +385,7 @@ fn price_series(bars: &[&Bar]) -> Series {
     );
     columns.insert("dist_from_52w_high_ratio", distance(&high));
     columns.insert("dist_from_52w_low_ratio", distance(&low));
-    columns.insert("dollar_volume_20d_raw", rolling(&notional, 20, mean));
+    columns.insert(VOLUME, rolling(&notional, 20, mean));
     columns.insert(
         "momentum_change_21d_log_return",
         recent
@@ -394,13 +394,13 @@ fn price_series(bars: &[&Bar]) -> Series {
             .map(|(a, b)| a - b)
             .collect(),
     );
-    columns.insert("return_1d_log_return", r);
+    columns.insert(MOVED, r);
     Series { columns }
 }
 
 /// Beta to the market over the last rows before each row, and what is left of the return without it.
 fn residual(series: &mut Series, market: &[f64]) {
-    let r = &series.columns["return_1d_log_return"];
+    let r = &series.columns[MOVED];
     let product: Vec<f64> = r.iter().zip(market).map(|(a, b)| a * b).collect();
     let square: Vec<f64> = market.iter().map(|m| m * m).collect();
     let (mr, mm) = (rolling(r, BETA, mean), rolling(market, BETA, mean));
@@ -471,7 +471,7 @@ pub fn build(
     // The market: the plain mean of every name's return that day.
     let mut sums: BTreeMap<&str, (f64, usize)> = BTreeMap::new();
     for (ticker, rows) in &by_name {
-        for (bar, r) in rows.iter().zip(&series[ticker].columns["return_1d_log_return"]) {
+        for (bar, r) in rows.iter().zip(&series[ticker].columns[MOVED]) {
             let sum = sums.entry(&bar.day).or_insert((0.0, 0));
             if !r.is_nan() {
                 sum.0 += r;
@@ -510,7 +510,7 @@ pub fn build(
                 .push(values.last().copied().unwrap_or(NAN));
         }
     }
-    let liquidity: Vec<f64> = columns["dollar_volume_20d_raw"]
+    let liquidity: Vec<f64> = columns[VOLUME]
         .iter()
         .map(|d| {
             if d.is_nan() {
@@ -550,16 +550,16 @@ pub fn build(
     );
 
     let company = |t: &str| companies.get(t);
-    for name in COMPANY_COLUMNS {
+    for name in company::ALL {
         let values = traded
             .iter()
             .map(|t| company(t).and_then(|c| c.values.get(name).copied()).unwrap_or(NAN))
             .collect();
         columns.insert(name, values);
     }
-    let sgr = columns["roe_ratio"]
+    let sgr = columns[company::RETURN_ON_EQUITY]
         .iter()
-        .zip(&columns["payout_ratio"])
+        .zip(&columns[company::PAYOUT])
         .map(|(r, p)| r * (1.0 - p))
         .collect();
     columns.insert("sustainable_growth_rate_ratio", sgr);
