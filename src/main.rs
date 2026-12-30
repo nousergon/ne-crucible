@@ -456,8 +456,8 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
                 dry_run(&files, &day.to_string(), floor)
             };
             let benchmark = dry_run::benchmark(Path::new(settings))?;
-            let market = |day| collected::closes(Path::new(store), day, &benchmark);
-            book(&archive, &recipe, trade, market)?;
+            let known = |day| collected::known(Path::new(store), day);
+            book(&archive, &recipe, &benchmark, trade, known)?;
             return Ok(Outcome::Same);
         }
         _ => (),

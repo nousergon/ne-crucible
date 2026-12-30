@@ -93,7 +93,7 @@ pub fn lineup(of: &Known) -> Result<Lineup, Fault> {
 }
 
 /// A name without a price on a day has a return of 0 there, and the whole change on its next day.
-fn returns(bars: &[Bar], day: &str, names: &[String]) -> Vec<Vec<f64>> {
+pub(crate) fn returns(bars: &[Bar], day: &str, names: &[String]) -> Vec<Vec<f64>> {
     let mut prices: BTreeMap<&str, BTreeMap<&str, f64>> = BTreeMap::new();
     let mut days = BTreeSet::new();
     for bar in bars.iter().filter(|bar| bar.day.as_str() <= day && !bar.close.is_nan()) {

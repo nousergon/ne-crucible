@@ -144,6 +144,10 @@ what is left of a share after a split.
 How the day ended is in `OUT_FILE`: the account with the cost and the stop of each holding, the notes for the next session,
 each order, and what somebody must look at. The log repeats that with `look at this day`.
 The next session takes that file as its `LAST_FILE`, and no other day does. Without one the book begins with cash alone.
+
+At last `book` says how the book is spread at the end of its newest day. `how the book is spread` has the invested part, the
+largest holding, how many equal holdings would spread it as much (`effective`), and how much it may swing in a year, by the
+covariance that the orders go by. `in a sector` has each sector's part. The parts are of the book's worth.
 The stops go on over night. What they sell at the next open is gone before that day's orders are planned. If a name that is held or wanted has no price on the
 day, nothing is bought or sold for the book, and the stops stay as they were. A day without an `OUT_FILE` can be run again,
 and one that is there is never replaced.

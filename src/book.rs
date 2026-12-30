@@ -14,12 +14,17 @@ use tracing::info;
 use crate::{
     Fault, alone, beside,
     calendar::Date,
+    collected::Known,
     dry_run::{self, Ended},
     earned,
     evening::SHOWN,
+    exposure::{self, Exposure},
+    features::Bar,
     learn::{Archive, unusable},
-    orders::ByName,
+    lineup::returns,
+    orders::{ByName, is_price},
     recipe::Recipe,
+    risk::Risk,
     why::{self, Most, Stock},
 };
 
@@ -28,18 +33,21 @@ const NAMED: usize = 5;
 
 /// Trades each day that is scored and later than the newest one in the book, the oldest first, and logs how the newest days
 /// of the book ended. If it has enough closes, it then says what the book earned since it began, and how that compares with
-/// the market, whose closes until a day `market` gives. `trade` gets the scores of the day before,
+/// `benchmark`. Then come the stocks that made most of it, and how the book is spread. `known` says what the end of a day
+/// knew of the stocks. `trade` gets the scores of the day before,
 /// the day, the file of the day before if the book had begun, and the file for how the day ends. It is a fault if the book
 /// doesn't end on the newest day that is scored.
 pub fn book(
     archive: &Archive,
     recipe: &Recipe,
+    benchmark: &str,
     trade: impl Fn(&Path, Date, Option<&Path>, &Path) -> Result<(), Fault>,
-    market: impl FnOnce(Date) -> Result<BTreeMap<Date, f64>, Fault>,
+    known: impl FnOnce(Date) -> Result<Known, Fault>,
 ) -> Result<(), Fault> {
     // Until the last line is said, nobody else changes what it is about.
     let _alone = alone(&archive.folder)?;
     let rows = catch_up(archive, recipe, trade)?;
+    let known = known(rows[rows.len() - 1].day)?;
     let so_far = if rows.len() >= earned::MIN_DAYS {
         let days: Vec<_> = rows
             .iter()
@@ -50,7 +58,7 @@ pub fn book(
             })
             .collect();
         let earned = earned::of(&days)?;
-        let pairs = pairs(&rows, &earned.returns, &market(rows[rows.len() - 1].day)?);
+        let pairs = pairs(&rows, &earned.returns, &closes(&known.bars, benchmark)?);
         let beside = beside::market(&pairs)?;
         Some((earned, pairs, beside))
     } else {
@@ -61,6 +69,7 @@ pub fn book(
     if let newest @ 1.. = rows.len() - 1 {
         made.push((rows[newest].day, most(&rows, newest)?));
     }
+    let spread = spread(&rows[rows.len() - 1], &known)?;
     for row in rows.iter().rev().take(SHOWN) {
         info!(
             day = %row.day,
@@ -109,7 +118,40 @@ pub fn book(
         }
         info!(%since, dollars = most.rest, "made by all others");
     }
+    for (sector, weight) in &spread.sectors {
+        info!(sector, weight, "in a sector");
+    }
+    info!(
+        invested = spread.invested,
+        largest = spread.largest,
+        effective = spread.effective,
+        swing_yearly = spread.swing_yearly,
+        "how the book is spread"
+    );
     Ok(())
+}
+
+/// What a stock closed at on each day that has a price of it.
+fn closes(bars: &[Bar], ticker: &str) -> Result<BTreeMap<Date, f64>, Fault> {
+    let bars = bars.iter().filter(|bar| bar.ticker == ticker && is_price(bar.close));
+    bars.map(|bar| Ok((Date::parse(&bar.day)?, bar.close))).collect()
+}
+
+/// How what is held at the end of the day is spread, as parts of the book's worth.
+fn spread(row: &Ended, known: &Known) -> Result<Exposure, Fault> {
+    let worth = |of: &Stock| of.after.shares * of.after.price;
+    let held = row.stocks.iter().filter(|(_, of)| worth(of) > 0.0);
+    let (names, weights): (Vec<String>, Vec<f64>) =
+        held.map(|(name, of)| (name.clone(), worth(of) / row.worth)).unzip();
+    if names.is_empty() {
+        return Ok(Exposure::default());
+    }
+    let risk = Risk::new(&returns(&known.bars, &row.day.to_string(), &names))?;
+    let sectors: Vec<_> = names
+        .iter()
+        .map(|name| known.sectors.get(name).map(String::as_str))
+        .collect();
+    exposure::of(&weights, &sectors, |a, b| risk.of(a, b))
 }
 
 /// What the book and the market earned on each day of the book that the market has a return for. `returns` are the book's,
@@ -247,6 +289,43 @@ mod tests {
         Ok(())
     }
 
+    fn bar(on: Date, ticker: &str, close: f64) -> Bar {
+        Bar {
+            day: on.to_string(),
+            ticker: ticker.into(),
+            high: close,
+            low: close,
+            close,
+            volume: 1.0,
+        }
+    }
+
+    fn stock(shares: f64, price: f64, bought: f64, sold: f64, paid: f64) -> Stock {
+        Stock {
+            after: Holding { shares, price },
+            bought,
+            sold,
+            paid,
+            ..Stock::default()
+        }
+    }
+
+    fn row(at: usize, stocks: &[(&str, Stock)]) -> Ended {
+        Ended {
+            day: day(at),
+            worth: 1000.0,
+            cash: 0.0,
+            holdings: 0,
+            planned: 0,
+            orders: 0,
+            bought: 0.0,
+            sold: 0.0,
+            paid_out: 0.0,
+            look: 0,
+            stocks: stocks.iter().map(|(name, of)| (name.to_string(), *of)).collect(),
+        }
+    }
+
     /// The log of a book of so many days, beside a market with these closes.
     fn report(days: usize, market: &[(usize, f64)]) -> Result<Vec<Value>, Fault> {
         let files = Files::new(days);
@@ -259,20 +338,27 @@ mod tests {
             let cash_change = if at == 1 { 100.0 } else { 0.0 };
             end(&archive.book_of(day(at)), day(at), cash_change)?;
         }
+        let said = ["in the book", "the book so far", "beside the market"];
         let (reader, writer) = io::pipe()?;
         let log = tracing_subscriber::fmt().json().with_writer(Arc::new(writer)).finish();
         tracing::subscriber::with_default(log, || {
             let trade = |_: &Path, _, _: Option<&Path>, _: &Path| panic!("the book already has this day");
-            book(&archive, &recipe, trade, |last| {
+            book(&archive, &recipe, "MARKET", trade, |last| {
                 assert_eq!(last, day(days));
-                Ok(market.iter().map(|&(at, close)| (day(at), close)).collect())
+                // The covariance needs some days of prices, though not of what is held.
+                let past = (0..40).map(|ago| bar(last.days_later(-ago), "CCC", 1.0));
+                let market = market.iter().map(|&(at, close)| bar(day(at), "MARKET", close));
+                Ok(Known {
+                    bars: past.chain(market).collect(),
+                    sectors: BTreeMap::new(),
+                })
             })
         })?;
         Ok(io::read_to_string(reader)?
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
-            // What each stock made has a test of its own.
-            .filter(|row| !row["message"].as_str().unwrap().starts_with("made by"))
+            // What each stock made and how the book is spread have tests of their own.
+            .filter(|row| said.contains(&row["message"].as_str().unwrap()))
             .collect())
     }
 
@@ -316,26 +402,6 @@ mod tests {
 
     #[test]
     fn a_sale_or_a_dividend_is_left_out_of_what_a_stock_made() -> Result<(), Fault> {
-        let stock = |shares, price, bought, sold, paid| Stock {
-            after: Holding { shares, price },
-            bought,
-            sold,
-            paid,
-            ..Stock::default()
-        };
-        let row = |at, stocks: &[(&str, Stock)]| Ended {
-            day: day(at),
-            worth: 1000.0,
-            cash: 0.0,
-            holdings: 0,
-            planned: 0,
-            orders: 0,
-            bought: 0.0,
-            sold: 0.0,
-            paid_out: 0.0,
-            look: 0,
-            stocks: stocks.iter().map(|(name, of)| (name.to_string(), *of)).collect(),
-        };
         let rows = [
             row(1, &[("AAA", stock(10.0, 10.0, 100.0, 0.0, 0.0))]),
             row(
@@ -357,6 +423,27 @@ mod tests {
         let made = |a, b| (vec![("AAA".into(), a)], vec![("BBB".into(), b)]);
         assert_eq!(best_and_worst(0)?, made(35.0, -10.0));
         assert_eq!(best_and_worst(2)?, made(15.0, -10.0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_holding_without_a_sector_or_a_price_is_missing_in_the_spread() -> Result<(), Fault> {
+        // AAA goes up or down by a tenth each day. Of BBB nobody knows a price or a sector.
+        let bars = (0..40).map(|ago| bar(day(1).days_later(-ago), "AAA", 10.0 + (ago % 2) as f64));
+        let known = Known {
+            bars: bars.collect(),
+            sectors: [("AAA".into(), "Energy".into())].into(),
+        };
+        let held = |shares| stock(shares, 10.0, 0.0, 0.0, 0.0);
+        let both = spread(
+            &row(1, &[("AAA", held(30.0)), ("BBB", held(10.0)), ("CCC", held(0.0))]),
+            &known,
+        )?;
+        assert!((both.invested - 0.4).abs() < 1e-12 && (both.effective - 1.6).abs() < 1e-12);
+        assert_eq!(both.sectors, [("Energy".into(), 0.3), ("unknown".into(), 0.1)].into());
+        assert!(both.swing_yearly > 0.3 * 0.09 * 252_f64.sqrt());
+        // Cash alone.
+        assert_eq!(spread(&row(1, &[]), &known)?.invested, 0.0);
         Ok(())
     }
 

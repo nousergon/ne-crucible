@@ -28,7 +28,7 @@ One row per module. A new module adds its row.
 | `src/hard_risk.rs` | The hard-risk rules: loss floor, drawdown ladder and re-entry lockout, from the broker's facts |
 | `src/calendar.rs` | NYSE trading days, from a fixed table of holidays |
 | `src/risk.rs` | How the names' returns move together (Ledoit-Wolf shrunk covariance) |
-| `src/exposure.rs` | How the book is spread across names and sectors and how much it may swing in a year. Nothing calls it yet. The book report will |
+| `src/exposure.rs` | How the book is spread across names and sectors and how much it may swing in a year |
 | `src/settings.rs` | Reading the strategy's settings and cost model; refusing a value that isn't built |
 | `src/opening.rs` | From the account before a session and the notes of the last one to what the day's book is made from |
 | `src/morning.rs` | From what is known before a session to the orders of the day |
