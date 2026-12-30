@@ -18,8 +18,13 @@ use crate::{
     earned,
     evening::SHOWN,
     learn::{Archive, unusable},
+    orders::ByName,
     recipe::Recipe,
+    why::{self, Most, Stock},
 };
+
+/// Of so many stocks each that gained and that lost the most it is said how much.
+const NAMED: usize = 5;
 
 /// Trades each day that is scored and later than the newest one in the book, the oldest first, and logs how the newest days
 /// of the book ended. If it has enough closes, it then says what the book earned since it began, and how that compares with
@@ -51,6 +56,11 @@ pub fn book(
     } else {
         None
     };
+    // Since the book began, and on the newest day if there is one before it.
+    let mut made = vec![(rows[0].day, most(&rows, 0)?)];
+    if let newest @ 1.. = rows.len() - 1 {
+        made.push((rows[newest].day, most(&rows, newest)?));
+    }
     for row in rows.iter().rev().take(SHOWN) {
         info!(
             day = %row.day,
@@ -93,6 +103,12 @@ pub fn book(
             "beside the market"
         );
     }
+    for (since, most) in made {
+        for (stock, dollars) in most.best.iter().chain(&most.worst) {
+            info!(%since, stock, dollars, "made by a stock");
+        }
+        info!(%since, dollars = most.rest, "made by all others");
+    }
     Ok(())
 }
 
@@ -105,6 +121,34 @@ fn pairs(rows: &[Ended], returns: &[f64], market: &BTreeMap<Date, f64>) -> Vec<(
         Some((*ours, theirs))
     };
     days.filter_map(pair).collect()
+}
+
+/// What the stocks made from the day at `since` until the newest one.
+fn most(rows: &[Ended], since: usize) -> Result<Most, Fault> {
+    let mut stocks: ByName<Stock> = ByName::new();
+    // The book began with cash alone, so before its first day it held nothing.
+    for row in &rows[since.saturating_sub(1)..since] {
+        for (name, of) in &row.stocks {
+            stocks.entry(name.clone()).or_default().before = of.after;
+        }
+    }
+    for row in &rows[since..] {
+        for (name, day) in &row.stocks {
+            let stock = stocks.entry(name.clone()).or_default();
+            stock.bought += day.bought;
+            stock.sold += day.sold;
+            stock.paid += day.paid;
+        }
+    }
+    let end = |name: &String| rows.last()?.stocks.get(name).map(|of| of.after);
+    for (name, stock) in &mut stocks {
+        stock.after = end(name).unwrap_or_default();
+    }
+    let most = why::most(&why::made(&stocks)?, NAMED);
+    match most.fault {
+        Some(fault) => Err(fault),
+        None => Ok(most),
+    }
 }
 
 fn catch_up(
@@ -143,6 +187,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::why::Holding;
     use crate::{
         dry_run::tests::end,
         learn::tests::{FORMULA, Files, day, recipe},
@@ -226,6 +271,8 @@ mod tests {
         Ok(io::read_to_string(reader)?
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
+            // What each stock made has a test of its own.
+            .filter(|row| !row["message"].as_str().unwrap().starts_with("made by"))
             .collect())
     }
 
@@ -264,6 +311,52 @@ mod tests {
         assert_eq!(beside["days"], 4);
         assert!((beside["market_total"].as_f64().unwrap() - 0.089).abs() < 1e-9);
         assert!(beside["beta"].as_f64().unwrap() > 0.0 && beside["correlation"].as_f64().unwrap() > 0.5);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sale_or_a_dividend_is_left_out_of_what_a_stock_made() -> Result<(), Fault> {
+        let stock = |shares, price, bought, sold, paid| Stock {
+            after: Holding { shares, price },
+            bought,
+            sold,
+            paid,
+            ..Stock::default()
+        };
+        let row = |at, stocks: &[(&str, Stock)]| Ended {
+            day: day(at),
+            worth: 1000.0,
+            cash: 0.0,
+            holdings: 0,
+            planned: 0,
+            orders: 0,
+            bought: 0.0,
+            sold: 0.0,
+            paid_out: 0.0,
+            look: 0,
+            stocks: stocks.iter().map(|(name, of)| (name.to_string(), *of)).collect(),
+        };
+        let rows = [
+            row(1, &[("AAA", stock(10.0, 10.0, 100.0, 0.0, 0.0))]),
+            row(
+                2,
+                &[
+                    ("AAA", stock(10.0, 12.0, 0.0, 0.0, 0.0)),
+                    ("BBB", stock(5.0, 20.0, 100.0, 0.0, 0.0)),
+                ],
+            ),
+            row(
+                3,
+                &[
+                    ("AAA", stock(0.0, 0.0, 0.0, 130.0, 5.0)),
+                    ("BBB", stock(5.0, 18.0, 0.0, 0.0, 0.0)),
+                ],
+            ),
+        ];
+        let best_and_worst = |since| most(&rows, since).map(|of| (of.best, of.worst));
+        let made = |a, b| (vec![("AAA".into(), a)], vec![("BBB".into(), b)]);
+        assert_eq!(best_and_worst(0)?, made(35.0, -10.0));
+        assert_eq!(best_and_worst(2)?, made(15.0, -10.0));
         Ok(())
     }
 
