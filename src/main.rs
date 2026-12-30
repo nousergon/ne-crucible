@@ -26,7 +26,7 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME DAY | account";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME DAY | account | report FILE...";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// A Python with the libraries of `model/`, if it isn't the one that a release is installed with.
@@ -432,7 +432,7 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
             Ok(true) => {}
             Ok(false) => different += 1,
             Err(fault) => {
-                error!(day, %fault, "not built");
+                error!(step = command.as_str(), day, %fault, "not built");
                 not_built += 1;
             }
         }
@@ -507,6 +507,23 @@ fn main() -> ExitCode {
     if args == ["--version"] {
         println!("{PRODUCT} {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    if let [command, files @ ..] = args.as_slice()
+        && command == "report"
+        && !files.is_empty()
+    {
+        return match ne_crucible::report::report(files, io::stdout().lock()) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(ne_crucible::Fault::File(error)) => {
+                eprintln!("report I/O failed: {:?}", error.kind());
+                ExitCode::FAILURE
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
     }
     tracing::subscriber::with_default(json_log(io::stdout), || start(&args))
 }

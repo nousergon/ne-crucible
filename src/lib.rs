@@ -21,6 +21,7 @@ pub mod ranked;
 pub mod rankings;
 pub mod recipe;
 pub mod recorded;
+pub mod report;
 pub mod risk;
 pub mod session;
 pub mod settings;
