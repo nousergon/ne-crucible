@@ -40,7 +40,7 @@ One row per module. A new module adds its row.
 | `src/broker/protect.rs` | Ending the stops of a holding before it is sold, and keeping one on what is held |
 | `src/broker/run.rs` | A whole trading day: which order goes when, and what is there at the end |
 | `src/broker/summary.rs` | What each of the day's orders became, and what waiting for a good moment cost or saved |
-| `src/learn.rs` | What a model may learn from: which days, stocks and results were known. Then the scores for one day or each day the recipe still lacks |
+| `src/learn.rs` | What a model may learn from: which days, stocks and results were known. Then the scores for one day or, under the archive lock, for the days the recipe still lacks. The latter checks all existing scores for the recipe and its dependencies before writing |
 | `src/evening.rs` | Each evening: which days the archive still lacks, and how alike its scores and another engine's rank the stocks |
 | `src/book.rs` | The book of the new engine itself: which days it still has to trade, and how the newest ended |
 | `src/recipe.rs` | Reading what a model learns, from what and how often, with the recipes behind it |
