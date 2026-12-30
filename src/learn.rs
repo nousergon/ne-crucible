@@ -236,14 +236,8 @@ impl Archive {
     }
 
     /// The days that the new engine's own book has traded.
-    pub(crate) fn traded(&self) -> Result<Vec<Date>, Fault> {
-        let days = files(&self.folder.join("book"), ".json")?;
-        match days.last() {
-            Some(last) => {
-                unbroken(&days, last.next()).map_err(|_| fault("the book's days are not consecutive trading days"))
-            }
-            None => Ok(Vec::new()),
-        }
+    pub(crate) fn traded(&self) -> Result<BTreeSet<Date>, Fault> {
+        files(&self.folder.join("book"), ".json")
     }
 
     pub(crate) fn book_of(&self, day: Date) -> PathBuf {

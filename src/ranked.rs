@@ -51,11 +51,19 @@ fn centred_ranks(values: &[f64]) -> Vec<f64> {
     ranks
 }
 
+pub(crate) fn enough(days: usize, lags: usize) -> bool {
+    days.checked_sub(2).is_some_and(|limit| lags <= limit)
+}
+
+pub(crate) fn finite(days: &[f64]) -> bool {
+    days.iter().all(|x| x.is_finite())
+}
+
 /// The mean of consecutive daily correlations and its Newey-West standard error, with Bartlett
 /// weights and the number of days as the divisor for every autocovariance.
 /// An insufficient or non-finite series gives no estimate.
 pub fn mean(days: &[f64], lags: usize) -> Option<(f64, f64)> {
-    if lags > days.len().checked_sub(2)? || days.iter().any(|x| !x.is_finite()) {
+    if !enough(days.len(), lags) || !finite(days) {
         return None;
     }
     let n = days.len() as f64;
