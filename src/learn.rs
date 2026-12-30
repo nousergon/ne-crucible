@@ -34,12 +34,15 @@ use crate::{
     Fault, alone,
     calendar::Date,
     features::MOVED,
+    folds,
     model::{self, Scores},
-    recipe::{Estimator, Recipe, Target},
+    ranked,
+    recipe::{Estimator, Folds, Recipe, Target},
     recorded,
 };
 
 const LABEL: &str = "label";
+const TOO_FEW: &str = "the archive has too few days whose result is there";
 /// The model program is part of this one, so both are always of one release.
 const PROGRAM: &str = include_str!("../model/model.py");
 
@@ -75,52 +78,7 @@ impl Archive {
         self.score_alone(recipe, day)
     }
 
-    /// Scores the days this recipe still lacks, oldest first, reporting its own score for each day.
-    pub fn score_missing(&self, recipe: &Recipe, mut report: impl FnMut(Date, Scored)) -> Result<(), Fault> {
-        let _alone = alone(&self.folder)?;
-        for day in self.to_score(recipe)? {
-            let mut scored = self.score_alone(recipe, day)?;
-            report(day, scored.pop().ok_or_else(|| fault("no recipe was scored"))?);
-        }
-        Ok(())
-    }
-
-    fn to_score(&self, recipe: &Recipe) -> Result<Vec<Date>, Fault> {
-        let features = self.featured()?;
-        let last = features.last().ok_or_else(|| fault("the archive has no features"))?;
-        let days = unbroken(&features, last.next())?;
-
-        // Even the last day's inputs must be there before the first day is written.
-        let checked = |recipe| {
-            let scored = self.scored(recipe)?;
-            for &day in &scored {
-                self.scores(recipe, day)?;
-            }
-            Ok::<_, Fault>(scored)
-        };
-        let scored = checked(recipe)?;
-        let mut starts = Vec::new();
-        let mut recipes = Vec::new();
-        in_order(recipe, &mut recipes);
-        recipes.pop();
-        for other in recipes {
-            let given = unbroken(&checked(other)?, last.next())?;
-            starts.push(*given.first().ok_or_else(|| missing(days[0]))?);
-        }
-        let first = first_day(&days, starts.into_iter());
-        let wait = match recipe.estimator {
-            Estimator::Formula(..) => 0,
-            Estimator::Learned { .. } => recipe.days.saturating_add(recipe.ahead).saturating_add(recipe.anew),
-        };
-        Ok(days
-            .into_iter()
-            .skip(first)
-            .skip(wait)
-            .filter(|day| !scored.contains(day))
-            .collect())
-    }
-
-    /// Scores one day for a caller that already has the archive lock.
+    /// The same for one that already has the archive alone.
     pub(crate) fn score_alone(&self, recipe: &Recipe, day: Date) -> Result<Vec<Scored>, Fault> {
         let mut recipes = Vec::new();
         in_order(recipe, &mut recipes);
@@ -151,6 +109,18 @@ impl Archive {
         Ok(done)
     }
 
+    /// Mean rank agreement on each settled day across the folds that held it out.
+    pub fn tried(&self, recipe: &Recipe) -> Result<BTreeMap<Date, f64>, Fault> {
+        let Estimator::Learned { kind, params } = &recipe.estimator else {
+            return Err(fault("a formula cannot be tried by cross-validation"));
+        };
+        let folds = recipe.folds.as_ref().ok_or_else(|| fault("the recipe has no cpcv"))?;
+        let mut recipes = Vec::new();
+        in_order(recipe, &mut recipes);
+        let past = self.past(&recipes, None)?;
+        past.tried(recipe, folds, |known, rows| self.ask(recipe, kind, params, known, rows))
+    }
+
     /// What each day's stocks earned, for every day whose result is there.
     pub fn results(&self, recipe: &Recipe) -> Result<BTreeMap<Date, BTreeMap<String, f64>>, Fault> {
         let listed = || self.featured();
@@ -171,7 +141,8 @@ impl Archive {
 
     /// Reads all that these recipes may need, once and before anything is made of it, so nothing in it that is wrong stays
     /// unseen. If a file came or went meanwhile, nobody knows which archive that was, and it is a fault.
-    fn past(&self, recipes: &[&Recipe], day: Date) -> Result<Past, Fault> {
+    fn past(&self, recipes: &[&Recipe], day: impl Into<Option<Date>>) -> Result<Past, Fault> {
+        let day = day.into();
         let mut columns: Vec<String> = Vec::new();
         for recipe in recipes {
             // A result is made of the daily moves. A formula needs none.
@@ -190,6 +161,9 @@ impl Archive {
             Ok::<_, Fault>((self.featured()?, scores))
         };
         steady(listed, |(features, given)| {
+            let day = day
+                .or_else(|| features.last().copied())
+                .ok_or_else(|| fault("the archive has no features"))?;
             let days = unbroken(features, day.next())?;
             if days.last() != Some(&day) {
                 return Err(missing(day));
@@ -428,44 +402,131 @@ impl Past {
     /// until the next time sees nothing newer.
     fn known(&self, recipe: &Recipe) -> Result<Known, Fault> {
         let today = self.days.len() - 1;
-        let since = |other: &Recipe| *self.scores[&other.name].keys().next().unwrap_or(&self.days[today]);
-        let first = first_day(&self.days, recipe.others.iter().map(since));
         let end = (today + 1).saturating_sub(self.days[today].sessions()? % recipe.anew);
-        let settled = first..end.saturating_sub(recipe.ahead);
+        self.learn(recipe, self.settled(recipe, end), recipe.days)
+    }
+
+    fn settled(&self, recipe: &Recipe, end: usize) -> std::ops::Range<usize> {
+        let today = self.days.len() - 1;
+        let since = |other: &Recipe| *self.scores[&other.name].keys().next().unwrap_or(&self.days[today]);
+        let since = recipe.others.iter().map(since).max().unwrap_or(self.days[0]);
+        let first = self.days.partition_point(|day| *day < since);
+        first..end.saturating_sub(recipe.ahead)
+    }
+
+    /// Both sides of a fold use today's stocks and count the same gaps, including missing results.
+    /// Returns the number of days with a complete row and the number of rows before gaps were removed.
+    fn examples(
+        &self,
+        recipe: &Recipe,
+        settled: impl ExactSizeIterator<Item = usize>,
+        mut take: impl FnMut(usize, String, Vec<f64>, f64),
+    ) -> Result<(usize, usize), Fault> {
+        let today = self.days.len() - 1;
         let moved = self.columns.iter().position(|column| column == MOVED);
         let moved = moved.ok_or_else(|| fault("the features lack a column"))?;
+        let all = settled.len() * self.tables[today].len();
+        let mut days = 0;
+        for at in settled {
+            let mut used = false;
+            for (name, values) in self.rows(recipe, at)? {
+                if !self.tables[today].contains_key(&name) {
+                    continue;
+                }
+                let Some(label) = result(recipe, &self.tables[at..], moved, &name) else {
+                    continue;
+                };
+                if values.iter().all(|value| value.is_finite()) {
+                    take(at, name, values, label);
+                    used = true;
+                }
+            }
+            days += usize::from(used);
+        }
+        Ok((days, all))
+    }
+
+    fn learn(
+        &self,
+        recipe: &Recipe,
+        settled: impl ExactSizeIterator<Item = usize>,
+        least: usize,
+    ) -> Result<Known, Fault> {
         let mut known = Known {
             columns: vec![Vec::new(); recipe.columns.len()],
             labels: Vec::new(),
         };
-        let mut days = 0;
-        for at in settled.clone() {
-            let rows = self.rows(recipe, at)?;
-            let before = known.labels.len();
-            for name in self.tables[today].keys() {
-                let Some(values) = rows.get(name) else { continue };
-                let Some(label) = result(recipe, &self.tables[at..], moved, name) else {
-                    continue;
-                };
-                if values.iter().all(|value| value.is_finite()) {
-                    for (column, value) in known.columns.iter_mut().zip(values) {
-                        column.push(*value);
-                    }
-                    known.labels.push(label);
-                }
+        let (days, all) = self.examples(recipe, settled, |_, _, values, label| {
+            for (column, value) in known.columns.iter_mut().zip(values) {
+                column.push(value);
             }
-            days += usize::from(known.labels.len() > before);
+            known.labels.push(label);
+        })?;
+        if days < least {
+            return Err(fault(TOO_FEW));
         }
-        if days < recipe.days {
-            return Err(fault("the archive has too few days whose result is there"));
-        }
-        let all = settled.len() * self.tables[today].len();
         enough(all - known.labels.len(), all, recipe)?;
         let same = |column: &Vec<f64>| column.iter().all(|value| *value == column[0]);
         if known.columns.iter().any(same) || same(&known.labels) {
             return Err(fault("a column is the same in every row, so nothing can be learned"));
         }
         Ok(known)
+    }
+
+    fn tried(
+        &self,
+        recipe: &Recipe,
+        folds: &Folds,
+        mut ask: impl FnMut(&Known, &Rows) -> Result<Scores, Fault>,
+    ) -> Result<BTreeMap<Date, f64>, Fault> {
+        let settled = self.settled(recipe, self.days.len());
+        // A fold learns from only a part of the days, so the recipe's least number is asked of all of them.
+        if settled.len() < recipe.days {
+            return Err(fault(TOO_FEW));
+        }
+        let choices = folds::purged(settled.len(), folds.groups, folds.tested, recipe.ahead, folds.embargo)?;
+        let at = |i: &usize| settled.start + i;
+        let mut totals = vec![(0.0, 0usize); settled.len()];
+        let missing = |day: Date| Fault::Input(format!("no rank agreement for {day}"));
+        for fold in choices {
+            let known = self.learn(recipe, fold.learn.iter().map(at), 1)?;
+            let mut rows = Rows::new();
+            let mut results = BTreeMap::<usize, BTreeMap<String, f64>>::new();
+            let (_, all) = self.examples(recipe, fold.test.iter().map(at), |i, name, values, label| {
+                // A stock can occur on several tested days in the one table.
+                let key = format!("{i}:{name}");
+                rows.insert(key.clone(), values);
+                results.entry(i).or_default().insert(key, label);
+            })?;
+            if let Some(i) = fold.test.iter().map(at).find(|i| !results.contains_key(i)) {
+                return Err(missing(self.days[i]));
+            }
+            enough(all - rows.len(), all, recipe)?;
+            let mut scores = ask(&known, &rows)?;
+            scores.check()?;
+            for (index, labels) in results {
+                let i = index - settled.start;
+                let day = self.days[index];
+                let alpha = labels
+                    .keys()
+                    .map(|key| scores.alpha.remove_entry(key))
+                    .collect::<Option<_>>();
+                let alpha = alpha.ok_or_else(|| missing(day))?;
+                let agreement = ranked::agreement(&alpha, &labels)?.ok_or_else(|| missing(day))?;
+                totals[i].0 += agreement;
+                totals[i].1 += 1;
+            }
+        }
+        settled
+            .zip(totals)
+            .map(|(i, (sum, count))| {
+                let day = self.days[i];
+                if count == 0 {
+                    return Err(missing(day));
+                }
+                Ok((day, sum / count as f64))
+            })
+            .collect()
     }
 }
 
@@ -481,12 +542,6 @@ fn result(recipe: &Recipe, tables: &[Rows], moved: usize, name: &str) -> Option<
         Target::AbsForwardReturn => earned.abs(),
     };
     label.is_finite().then_some(label)
-}
-
-/// The first day with features and scores by every recipe this one learns from.
-fn first_day(days: &[Date], starts: impl Iterator<Item = Date>) -> usize {
-    let since = starts.max().unwrap_or(days[0]);
-    days.partition_point(|day| *day < since)
 }
 
 /// The recipes that this one learns from, each after those behind it, and then itself.
@@ -598,8 +653,8 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Ten trading days in a row, without a holiday between them.
-    const DAYS: [&str; 10] = [
+    /// Thirteen trading days in a row, without a holiday between them.
+    const DAYS: [&str; 13] = [
         "2026-03-02",
         "2026-03-03",
         "2026-03-04",
@@ -610,6 +665,9 @@ pub(crate) mod tests {
         "2026-03-11",
         "2026-03-12",
         "2026-03-13",
+        "2026-03-16",
+        "2026-03-17",
+        "2026-03-18",
     ];
     const LINE: &str = "{features: [size], estimator: {kind: ols}, label_horizon_trading_days: 2, \
          refit_cadence_trading_days: 1, training_window: {kind: expanding, min_trading_days: 3}}";
@@ -711,92 +769,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_formula_skips_a_day_or_scores_it_twice() {
-        let files = Files::new(5);
-        let archive = files.archive();
-        let first = recipe(&[("first", FORMULA)]);
-        let run = || {
-            let mut made = Vec::new();
-            archive.score_missing(&first, |day, _| made.push(day)).unwrap();
-            made
-        };
-        assert_eq!(run(), (0..=5).map(day).collect::<Vec<_>>());
-        assert_eq!(archive.scored(&first).unwrap(), archive.featured().unwrap());
-        assert!(run().is_empty());
-    }
-
-    #[test]
-    fn an_overlapping_run_can_score_while_the_archive_is_locked() {
-        let files = Files::new(1);
-        let archive = files.archive();
-        let first = recipe(&[("first", FORMULA)]);
-        archive
-            .score_missing(&first, |_, _| {
-                let fault = archive.score_missing(&first, |_, _| unreachable!()).unwrap_err();
-                assert!(fault.to_string().contains("another run"));
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn a_run_starts_after_a_hole_or_scores_the_days_around_it_again() {
-        let files = Files::new(2);
-        let archive = files.archive();
-        let first = recipe(&[("first", FORMULA)]);
-        archive.score_missing(&first, |_, _| {}).unwrap();
-        fs::remove_file(archive.scores_of(&first, day(1))).unwrap();
-        let mut made = Vec::new();
-        archive.score_missing(&first, |day, _| made.push(day)).unwrap();
-        assert_eq!(made, [day(1)]);
-        assert!(archive.scores(&first, day(1)).is_ok());
-    }
-
-    #[test]
-    fn a_model_is_asked_to_score_before_it_can_have_learned() {
-        let files = Files::new(6);
-        let line = LINE
-            .replace("min_trading_days: 3", "min_trading_days: 1")
-            .replace("cadence_trading_days: 1", "cadence_trading_days: 2");
-        let line = recipe(&[("line", &line)]);
-        assert_eq!(files.archive().to_score(&line).unwrap(), [day(5), day(6)]);
-    }
-
-    #[test]
-    fn a_score_from_an_old_recipe_passes_for_a_finished_day_before_the_learned_start() {
-        let files = Files::new(6);
-        let archive = files.archive();
-        archive.score(&recipe(&[("line", FORMULA)]), day(0)).unwrap();
-        let line = recipe(&[("line", LINE)]);
-        let fault = archive.score_missing(&line, |_, _| unreachable!()).unwrap_err();
-        assert!(fault.to_string().contains(DAYS[0]));
-        assert_eq!(archive.scored(&line).unwrap(), BTreeSet::from([day(0)]));
-    }
-
-    #[test]
-    fn a_run_writes_before_it_finds_a_day_without_usable_input_scores() {
-        let files = Files::new(3);
-        let archive = files.archive();
-        let second = recipe(&[("second", &behind_first()), ("first", FORMULA)]);
-        let first = &second.others[0];
-        for at in 1..=2 {
-            archive.score(first, day(at)).unwrap();
-        }
-        let reject = || {
-            let fault = archive.score_missing(&second, |_, _| unreachable!()).unwrap_err();
-            assert!(fault.to_string().contains(DAYS[3]));
-            assert!(archive.scored(&second).unwrap().is_empty());
-        };
-        reject();
-        let last = archive.scores_of(first, day(3));
-        fs::write(&last, "{}").unwrap();
-        reject();
-        fs::remove_file(last).unwrap();
-        archive.score(first, day(3)).unwrap();
-        archive.score_missing(&second, |_, _| {}).unwrap();
-        assert_eq!(archive.scored(&second).unwrap(), (1..=3).map(day).collect());
-    }
-
-    #[test]
     fn a_result_uses_the_wrong_closes_or_is_given_before_the_last_close() {
         let files = Files::new(2);
         for at in 1..=2 {
@@ -827,6 +799,106 @@ pub(crate) mod tests {
         fs::remove_file(files.features_of(1)).unwrap();
         let fault = files.archive().results(&recipe(&[("line", LINE)])).unwrap_err();
         assert!(fault.to_string().contains(DAYS[1]));
+    }
+
+    fn compared(groups: usize, tested: usize) -> Recipe {
+        let folds = format!("cpcv: {{n_groups: {groups}, k_test: {tested}, embargo_trading_days: 0}}");
+        let line = LINE
+            .replace("{features", &format!("{{{folds}, features"))
+            .replace("horizon_trading_days: 2", "horizon_trading_days: 1");
+        recipe(&[("line", &line)])
+    }
+
+    fn by_size(rows: &Rows) -> Scores {
+        let alpha = rows.iter().map(|(key, values)| (key.clone(), values[0])).collect();
+        Scores { alpha, spread: None }
+    }
+
+    #[test]
+    fn a_fold_learns_from_a_test_day_or_its_neighbours() {
+        let files = Files::new(12);
+        let line = compared(4, 1);
+        let all = files.known(&line, 12).unwrap();
+        let past = files.archive().past(&[&line], None).unwrap();
+        let mut calls = 0;
+        past.tried(&line, line.folds.as_ref().unwrap(), |known, rows| {
+            calls += 1;
+            assert_eq!(rows.len(), 3 * 3);
+            if calls == 2 {
+                // Days 1, 2 and 8 through 12, three stocks each. Each day's labels differ.
+                assert_eq!(known.labels, [&all.labels[..6], &all.labels[21..]].concat());
+            }
+            Ok(by_size(rows))
+        })
+        .unwrap();
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn a_day_is_not_tested_five_times_or_only_its_last_ranking_counts() {
+        let files = Files::new(12);
+        let mut line = compared(6, 2);
+        line.anew = 1000;
+        let past = files.archive().past(&[&line], None).unwrap();
+        let mut times = [0; 12];
+        let means = past
+            .tried(&line, line.folds.as_ref().unwrap(), |_, rows| {
+                assert_eq!(rows.len(), 4 * 3);
+                let mut alpha = BTreeMap::new();
+                for (key, values) in rows {
+                    let (at, _) = key.split_once(':').unwrap();
+                    let count = &mut times[at.parse::<usize>().unwrap()];
+                    // Reverse the ranking the first time this day is tested.
+                    alpha.insert(key.clone(), if *count < 3 { -values[0] } else { values[0] });
+                    *count += 1;
+                }
+                Ok(Scores { alpha, spread: None })
+            })
+            .unwrap();
+        assert_eq!(times, [5 * 3; 12]);
+        assert_eq!(means, (0..12).map(|at| (day(at), 0.6)).collect());
+    }
+
+    #[test]
+    fn a_recipe_waits_until_even_a_fold_has_its_least_number_of_days_or_is_tried_on_fewer() {
+        let files = Files::new(12);
+        let mut line = compared(4, 1);
+        let past = files.archive().past(&[&line], None).unwrap();
+        for (least, enough) in [(12, true), (13, false)] {
+            line.days = least;
+            let tried = past.tried(&line, line.folds.as_ref().unwrap(), |_, rows| Ok(by_size(rows)));
+            assert_eq!(tried.is_ok(), enough);
+        }
+    }
+
+    #[test]
+    fn a_gap_in_a_test_fold_is_not_counted_or_a_day_without_agreement_is_skipped() {
+        let files = Files::new(12);
+        let mut line = compared(4, 1);
+        // One result missing out of nine in the first test fold.
+        files.features(2, &[1, 2, 3], |n| if n == 2 { f64::NAN } else { moved(n, 2) });
+        let archive = files.archive();
+        assert!(archive.tried(&line).unwrap_err().to_string().contains("gap"));
+        line.gaps = 0.2;
+        let past = archive.past(&[&line], None).unwrap();
+        let failure = past
+            .tried(&line, line.folds.as_ref().unwrap(), |_, rows| {
+                assert_eq!(rows.len(), 8);
+                Ok(by_size(rows))
+            })
+            .unwrap_err();
+        assert!(failure.to_string().contains(DAYS[1]));
+    }
+
+    #[test]
+    fn a_recipe_without_cpcv_or_a_formula_is_tried() {
+        let files = Files::new(0);
+        for (spec, why) in [(LINE, "cpcv"), (FORMULA, "formula")] {
+            let line = recipe(&[("line", spec)]);
+            assert!(line.folds.is_none());
+            assert!(files.archive().tried(&line).unwrap_err().to_string().contains(why));
+        }
+        assert!(!files.0.join("scores").exists());
     }
 
     #[test]
