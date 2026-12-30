@@ -42,6 +42,7 @@ One row per module. A new module adds its row.
 | `src/broker/summary.rs` | What each of the day's orders became, and what waiting for a good moment cost or saved |
 | `src/learn.rs` | What a model may learn from: which days, stocks and results were known. Then the day's scores |
 | `src/evening.rs` | Each evening: which days the archive still lacks, and how alike its scores and another engine's rank the stocks |
+| `src/book.rs` | The book of the new engine itself: which days it still has to trade, and how the newest ended |
 | `src/recipe.rs` | Reading what a model learns, from what and how often, with the recipes behind it |
 | `src/stops.rs` | Which stops at the broker to cancel and to place |
 | `src/recorded.rs` | Reading a recorded day of Crucible, sharing the Parquet price-row mapping, and comparing a book built here with its recorded one |

@@ -15,8 +15,8 @@ use tracing::info;
 
 use crate::{Fault, alone, calendar::Date, learn::Archive, model, ranked, recipe::Recipe};
 
-/// So many days are in what an evening says, so one that was made up for later is still seen.
-const SHOWN: usize = 10;
+/// So many days are in what a run says, so one that was made up for later is still seen.
+pub(crate) const SHOWN: usize = 10;
 
 /// What an evening says of a day.
 #[derive(Debug, PartialEq)]

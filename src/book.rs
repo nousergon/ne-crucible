@@ -1,0 +1,108 @@
+//! The new engine's own book: trades each day that is scored in the archive in a dry run, and says how the newest of them ended.
+//!
+//! `book/DAY.json` in the archive is the file of a dry run, and the next day goes on from it. The book begins with cash alone
+//! on the newest day, because it is to be compared with others from now on, not to make up a past.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use crate::{
+    Fault, alone,
+    calendar::Date,
+    dry_run::{self, Ended},
+    evening::SHOWN,
+    learn::{Archive, unusable},
+    recipe::Recipe,
+};
+
+/// Trades each day that is scored and later than the newest one in the book, the oldest first. `trade` gets the scores of the
+/// day before, the day, the file of the day before if the book had begun, and the file for how the day ends. It is a
+/// fault if the book doesn't end on the newest day that is scored.
+pub fn book(
+    archive: &Archive,
+    recipe: &Recipe,
+    trade: impl Fn(&Path, Date, Option<&Path>, &Path) -> Result<(), Fault>,
+) -> Result<Vec<Ended>, Fault> {
+    let _alone = alone(&archive.folder)?;
+    let of = |day: Date| archive.book_of(day);
+    let days: Vec<Date> = archive.scored(recipe)?.into_iter().collect();
+    let pairs: Vec<(Date, Date)> = days.iter().copied().zip(days.iter().skip(1).copied()).collect();
+    let mut last = archive.traded()?.last().copied();
+    let new = match last {
+        Some(last) => pairs.partition_point(|(_, day)| *day <= last),
+        None => pairs.len().saturating_sub(1),
+    };
+    for (before, day) in &pairs[new..] {
+        let made = of(*day).parent().map_or(Ok(()), fs::create_dir_all);
+        made.map_err(|fault| unusable(&fault))?;
+        let ended: Option<PathBuf> = last.map(of);
+        trade(&archive.scores_of(recipe, *before), *day, ended.as_deref(), &of(*day))?;
+        last = Some(*day);
+    }
+    if last.is_none() || last != days.last().copied() {
+        return Err(Fault::Input(
+            "the book doesn't end on the newest day that is scored".into(),
+        ));
+    }
+    let newest = archive.traded()?.into_iter().rev().take(SHOWN);
+    newest.map(|day| dry_run::ended(&of(day), day)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::{
+        dry_run::tests::end,
+        learn::tests::{FORMULA, Files, day, recipe},
+    };
+
+    #[test]
+    fn the_book_skips_a_day_or_trades_one_twice() -> Result<(), Fault> {
+        let files = Files::new(0);
+        let (archive, recipe) = (files.archive(), recipe(&[("first", FORMULA)]));
+        let score = |days: &[usize]| -> Result<(), Fault> {
+            for at in days {
+                files.features(*at, &[1, 2, 3], |n| n as f64);
+                archive.score(&recipe, day(*at))?;
+            }
+            Ok(())
+        };
+        let traded = RefCell::new(Vec::new());
+        let named = |path: &Path| path.strip_prefix(&files.0).unwrap().display().to_string();
+        let trade = |scores: &Path, on: Date, last: Option<&Path>, out: &Path| {
+            assert!(scores.exists() && named(out) == format!("book/{on}.json"));
+            traded.borrow_mut().push((named(scores), on, last.map(named)));
+            end(out, on)
+        };
+        let book = || book(&archive, &recipe, trade);
+
+        score(&[0])?;
+        assert!(book().is_err());
+        // It begins on the newest day.
+        score(&[1, 2])?;
+        assert_eq!(book()?.len(), 1);
+        score(&[3, 4])?;
+        let rows = book()?;
+        assert_eq!(rows, book()?);
+        let file = |at: usize| format!("book/{}.json", day(at));
+        let scores = |at: usize| format!("scores/first/{}.json", day(at));
+        assert_eq!(
+            *traded.borrow(),
+            [
+                (scores(1), day(2), None),
+                (scores(2), day(3), Some(file(2))),
+                (scores(3), day(4), Some(file(3))),
+            ]
+        );
+        assert!(rows.len() == 3 && rows[0].day == day(4) && rows[0].holdings == 2);
+        assert!((rows[0].worth - 1000.0).abs() < 20.0);
+        // The scores that the newest day of the book was to be traded by are gone.
+        fs::remove_file(files.0.join(scores(4)))?;
+        assert!(book().is_err());
+        Ok(())
+    }
+}
