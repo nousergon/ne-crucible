@@ -2,7 +2,16 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Fault, better, calendar::Date, graded, ranked};
+use tracing::info;
+
+use crate::{
+    Fault, alone, better,
+    calendar::Date,
+    graded,
+    learn::Archive,
+    ranked,
+    recipe::{Estimator, Recipe},
+};
 
 const MIN_DAYS: usize = 60;
 const TOLERANCE: f64 = 1e-9;
@@ -63,9 +72,152 @@ pub fn chosen(lived: &Compared, tried: &Compared) -> bool {
         .all(|c| c.found.as_ref().is_some_and(|f| f.better))
 }
 
+struct Grades {
+    lived: BTreeMap<Date, f64>,
+    tried: BTreeMap<Date, f64>,
+}
+
+/// Reports the monthly comparisons without changing which recipe is used.
+pub fn choose(archive: &Archive, current: &Recipe, others: &[Recipe]) -> Result<(), Fault> {
+    if others
+        .iter()
+        .any(|other| other.ahead != current.ahead || other.target != current.target)
+    {
+        return Err(Fault::Input(
+            "recipes with different horizons or targets can't be compared".into(),
+        ));
+    }
+
+    let _alone = alone(&archive.folder)?;
+    let results = archive.results(current)?;
+    let grade = |recipe: &Recipe| -> Result<Grades, Fault> {
+        let scores = archive
+            .whole(recipe)?
+            .into_iter()
+            .map(|(day, scores)| (day, scores.alpha))
+            .collect();
+        let lived = graded::days(&scores, &results)?;
+        let tried = match recipe.estimator {
+            Estimator::Learned { .. } if recipe.folds.is_some() => archive.tried(recipe)?,
+            _ => BTreeMap::new(),
+        };
+        for (how, series) in [("lived", &lived), ("tried", &tried)] {
+            let days = series.len();
+            let mean = (days > 0).then(|| series.values().sum::<f64>() / days as f64);
+            info!(name = recipe.name, how, days, mean, "graded");
+        }
+        Ok(Grades { lived, tried })
+    };
+
+    let against = &current.name;
+    let used = grade(current)?;
+    for other in others {
+        let name = &other.name;
+        let candidate = grade(other)?;
+        let lived = compared(&candidate.lived, &used.lived, current.ahead)?;
+        let tried = compared(&candidate.tried, &used.tried, current.ahead)?;
+        for (how, comparison) in [("lived", &lived), ("tried", &tried)] {
+            let days = comparison.days;
+            let found = comparison.found.as_ref();
+            let mean = found.map(|f| f.mean);
+            let lower = found.map(|f| f.lower);
+            let upper = found.map(|f| f.upper);
+            info!(name, against, how, days, mean, lower, upper, "compared");
+        }
+        let better = u8::from(chosen(&lived, &tried));
+        info!(name, against, better, "chosen");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs, io,
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
+
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::learn::tests::{FORMULA, Files, day, recipe};
+
+    fn contents(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut all = BTreeMap::new();
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                all.extend(contents(&path));
+                all.insert(path, Vec::new());
+            } else {
+                all.insert(path.clone(), fs::read(path).unwrap());
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn comparing_formulas_changes_the_archive_or_counts_scores_as_cross_validation() -> Result<(), Fault> {
+        let files = Files::new(3);
+        let archive = files.archive();
+        let down = recipe(&[("down", &FORMULA.replace("size: 2.0", "size: -2.0"))]);
+        let up = recipe(&[("up", FORMULA)]);
+        for at in 0..=3 {
+            archive.score(&down, day(at))?;
+            archive.score(&up, day(at))?;
+        }
+
+        let before = contents(&files.0);
+        let (reader, writer) = io::pipe()?;
+        let log = tracing_subscriber::fmt().json().with_writer(Arc::new(writer)).finish();
+        tracing::subscriber::with_default(log, || choose(&archive, &down, &[up]))?;
+        assert_eq!(contents(&files.0), before);
+        let lines = io::read_to_string(reader)?;
+        let mut rows = lines
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take());
+        for (name, mean) in [("down", -1.0), ("up", 1.0)] {
+            assert_eq!(
+                rows.next().unwrap(),
+                json!({"message":"graded", "name":name, "how":"lived", "days":2, "mean":mean})
+            );
+            assert_eq!(
+                rows.next().unwrap(),
+                json!({"message":"graded", "name":name, "how":"tried", "days":0})
+            );
+        }
+        for (how, days) in [("lived", 2), ("tried", 0)] {
+            assert_eq!(
+                rows.next().unwrap(),
+                json!({"message":"compared", "name":"up", "against":"down", "how":how, "days":days})
+            );
+        }
+        assert_eq!(
+            rows.next().unwrap(),
+            json!({"message":"chosen", "name":"up", "against":"down", "better":0})
+        );
+        assert!(rows.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_archive_is_opened_before_a_different_horizon_or_target_is_refused() -> Result<(), Fault> {
+        let files = Files::new(0);
+        let _alone = alone(&files.0)?;
+        let current = recipe(&[("current", FORMULA)]);
+        let mut other = recipe(&[("other", FORMULA)]);
+        let refused = |other: &Recipe| {
+            let fault = choose(&files.archive(), &current, std::slice::from_ref(other)).unwrap_err();
+            assert!(fault.to_string().contains("horizons or targets"));
+        };
+        other.ahead += 1;
+        refused(&other);
+        other.ahead = current.ahead;
+        other.target = crate::recipe::Target::AbsForwardReturn;
+        refused(&other);
+        Ok(())
+    }
 
     fn series(days: i64, even: f64, odd: f64) -> BTreeMap<Date, f64> {
         let start = Date::parse("2026-03-03").unwrap();
