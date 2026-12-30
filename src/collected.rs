@@ -144,6 +144,12 @@ pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
     })
 }
 
+/// The sector of each stock in an index at the end of the day, where the lists of the indexes give one.
+pub fn sectors(store: &Path, day: Date) -> Result<BTreeMap<String, String>, Fault> {
+    let companies = companies(&members(&newest(store, &day.to_string())?)?).into_iter();
+    Ok(companies.filter_map(|(name, of)| Some((name, of.sector?))).collect())
+}
+
 /// What a stock closed at on each day until `day`, with splits and dividends taken out. A day without a price isn't there.
 pub fn closes(store: &Path, day: Date, ticker: &str) -> Result<BTreeMap<Date, f64>, Fault> {
     let bars = bars(&newest(store, &day.to_string())?)?.into_iter();

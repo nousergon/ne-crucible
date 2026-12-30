@@ -1,111 +1,105 @@
-//! How the book is spread and how much it may swing in a year.
+//! How the book is spread across stocks and sectors.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
-use crate::{Fault, earned::yearly_spread};
+use tracing::info;
 
-#[derive(Debug, Default)]
-pub struct Exposure {
-    pub invested: f64,
-    pub largest: f64,
-    /// How many equal holdings would be as spread.
-    pub effective: f64,
-    pub sectors: BTreeMap<String, f64>,
-    pub swing_yearly: f64,
+use crate::{Fault, calendar::Date, collected, dry_run, learn::Archive, orders::ByName};
+
+/// Logs how the book is spread at the end of its newest day. The sectors are those that `store` has for that day.
+pub fn spread(store: &Path, archive: &Archive) -> Result<(), Fault> {
+    let Some(day) = archive.traded()?.last().copied() else {
+        return Err(Fault::Input("the book has no day yet".into()));
+    };
+    let spread = of(&held(archive, day)?, &collected::sectors(store, day)?)?;
+    info!(
+        %day,
+        invested = spread.invested,
+        largest = spread.largest,
+        effective = spread.effective,
+        "how the book is spread"
+    );
+    for (sector, weight) in &spread.sectors {
+        info!(%day, sector, weight, "in a sector");
+    }
+    Ok(())
 }
 
-/// Weights are parts of the whole account. `together` gives daily covariance as in [crate::risk::Risk::of].
-pub fn of(
-    weights: &[f64],
-    sectors: &[Option<&str>],
-    together: impl Fn(usize, usize) -> f64,
-) -> Result<Exposure, Fault> {
-    if weights.len() != sectors.len() || weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
-        return Err(Fault::Input("invalid weights or missing sectors".into()));
-    }
+/// What part of the book's worth is in each stock at the end of the day.
+fn held(archive: &Archive, day: Date) -> Result<ByName<f64>, Fault> {
+    let ended = dry_run::ended(&archive.book_of(day), day)?;
+    let part = |(name, of): (String, crate::why::Stock)| (name, of.after.shares * of.after.price / ended.worth);
+    Ok(ended
+        .stocks
+        .into_iter()
+        .map(part)
+        .filter(|(_, weight)| *weight != 0.0)
+        .collect())
+}
 
-    let mut book = Exposure::default();
-    for (&weight, sector) in weights.iter().zip(sectors) {
-        if weight > 0.0 {
-            book.invested += weight;
-            book.largest = book.largest.max(weight);
-            *book.sectors.entry(sector.unwrap_or("unknown").into()).or_default() += weight;
-        }
-    }
-    if book.invested == 0.0 {
-        return Ok(book);
-    }
+struct Exposure {
+    invested: f64,
+    largest: f64,
+    /// How many equal holdings would be as spread. Nothing for a book of cash alone.
+    effective: Option<f64>,
+    sectors: BTreeMap<String, f64>,
+}
 
-    let mut variance = 0.0;
-    for (a, x) in weights.iter().enumerate() {
-        for (b, y) in weights.iter().enumerate() {
-            variance += x * y * together(a, b);
-        }
+/// `held` has a part of the whole account for each stock.
+fn of(held: &ByName<f64>, sectors: &ByName<String>) -> Result<Exposure, Fault> {
+    if held.values().any(|weight| !weight.is_finite() || *weight < 0.0) {
+        return Err(Fault::Input(
+            "a holding's part of the book isn't a number from 0".into(),
+        ));
     }
-    if !variance.is_finite() || variance < -1e-12 {
-        return Err(Fault::Input("invalid book variance".into()));
+    let mut parts = BTreeMap::new();
+    for (name, weight) in held {
+        let sector = sectors.get(name).map_or("unknown", String::as_str);
+        *parts.entry(sector.to_string()).or_default() += weight;
     }
-    book.swing_yearly = yearly_spread(variance.max(0.0));
-    let squares: f64 = weights.iter().map(|w| (w / book.invested).powi(2)).sum();
-    book.effective = 1.0 / squares;
-    if !book.effective.is_finite() {
-        return Err(Fault::Input("exposure is out of range".into()));
-    }
-    Ok(book)
+    let invested = held.values().fold(0.0, |sum, weight| sum + weight);
+    let squares: f64 = held.values().map(|weight| (weight / invested).powi(2)).sum();
+    Ok(Exposure {
+        invested,
+        largest: held.values().copied().fold(0.0, f64::max),
+        effective: (invested > 0.0).then(|| 1.0 / squares),
+        sectors: parts,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const WEIGHTS: [f64; 3] = [0.2, 0.3, 0.1];
-    const SECTORS: [Option<&str>; 3] = [Some("tech"), Some("energy"), Some("tech")];
-
-    #[test]
-    fn treating_a_partly_invested_book_as_fully_invested() {
-        let book = of(&WEIGHTS, &SECTORS, |a, b| if a == b { 0.0004 } else { 0.0 }).unwrap();
-        assert!((book.invested - 0.6).abs() < 1e-10);
-        assert!((book.largest - 0.3).abs() < 1e-10);
-        assert!((book.effective - 2.57142857143).abs() < 1e-10);
-        assert!((book.sectors["tech"] - 0.3).abs() < 1e-10);
-        assert!((book.sectors["energy"] - 0.3).abs() < 1e-10);
-        assert!((book.swing_yearly - 0.11879393924).abs() < 1e-10);
+    fn weights(of: &[(&str, f64)]) -> ByName<f64> {
+        of.iter().map(|(name, weight)| (name.to_string(), *weight)).collect()
     }
 
     #[test]
-    fn understating_the_swing_when_all_names_move_together() {
-        let book = of(&WEIGHTS, &SECTORS, |_, _| 0.0004).unwrap();
-        assert!((book.swing_yearly - 0.6 * yearly_spread(0.0004)).abs() < 1e-10);
+    fn a_partly_invested_book_counts_as_whole_or_a_stock_without_a_sector_is_lost() -> Result<(), Fault> {
+        let sectors = [("A", "tech"), ("B", "energy"), ("C", "tech")];
+        let sectors = sectors.map(|(name, sector)| (name.into(), sector.into())).into();
+        let book = of(&weights(&[("A", 0.2), ("B", 0.3), ("C", 0.05), ("D", 0.05)]), &sectors)?;
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        assert!(near(book.invested, 0.6) && near(book.largest, 0.3));
+        assert!(near(book.effective.unwrap(), 0.36 / 0.135));
+        let parts: Vec<_> = book.sectors.iter().map(|(name, part)| (name.as_str(), *part)).collect();
+        assert_eq!(parts, [("energy", 0.3), ("tech", 0.25), ("unknown", 0.05)]);
+        Ok(())
     }
 
     #[test]
-    fn dividing_by_zero_for_an_empty_book() {
-        for n in 0..=1 {
-            let book = of(&[0.0][..n], &SECTORS[..n], |_, _| unreachable!()).unwrap();
-            assert_eq!(
-                (book.invested, book.largest, book.effective, book.swing_yearly),
-                (0.0, 0.0, 0.0, 0.0)
-            );
-            assert!(book.sectors.is_empty());
-        }
+    fn a_book_of_cash_alone_fails_or_is_said_to_be_spread() -> Result<(), Fault> {
+        let book = of(&ByName::new(), &ByName::new())?;
+        assert_eq!((book.invested, book.largest, book.effective), (0.0, 0.0, None));
+        assert!(book.sectors.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn losing_an_unknown_sector_or_counting_an_unheld_one() {
-        let book = of(&[0.0, 0.2], &[Some("tech"), None], |_, _| 0.0).unwrap();
-        assert_eq!(book.sectors, BTreeMap::from([("unknown".into(), 0.2)]));
-    }
-
-    #[test]
-    fn reporting_exposure_from_invalid_inputs() {
-        assert!(of(&[0.0], &[], |_, _| 0.0).is_err());
+    fn a_book_of_no_worth_is_reported() {
         for weight in [-0.1, f64::NAN, f64::INFINITY] {
-            assert!(of(&[weight], &[None], |_, _| 0.0).is_err());
+            assert!(of(&weights(&[("A", weight)]), &ByName::new()).is_err());
         }
-        let book = |variance| of(&[1.0], &[None], |_, _| variance);
-        for variance in [-2e-12, f64::NAN, f64::INFINITY] {
-            assert!(book(variance).is_err());
-        }
-        assert_eq!(book(-1e-12).unwrap().swing_yearly, 0.0);
     }
 }
