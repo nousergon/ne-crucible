@@ -22,7 +22,7 @@ One row per module. A new module adds its row.
 | `src/collected.rs` | Reading a day from a local copy of ne-data's store: its publication, listed price history and company figures |
 | `src/company.rs` | The company inputs: their names, and what the filings say about each |
 | `src/features.rs` | The day's feature table, built from prices and company records exactly as Crucible builds it |
-| `src/gaps.rs` | Feature columns with more gaps than the day before or stuck at one value. Gap comparisons refuse non-finite shares and thresholds. Nothing calls it yet |
+| `src/gaps.rs` | Feature columns with more gaps than the day before or stuck at one value. Gap comparisons refuse non-finite shares and thresholds |
 | `src/funds.rs` | Counting, from the 13F reports, the funds that raised and cut their holding of each stock |
 | `src/solve.rs` | The one call to the optimizer: the best weights inside the limits |
 | `src/hard_risk.rs` | The hard-risk rules: loss floor, drawdown ladder and re-entry lockout, from the broker's facts |
@@ -51,7 +51,7 @@ One row per module. A new module adds its row.
 | `src/broker/run.rs` | A whole trading day: which order goes when, and what is there at the end |
 | `src/broker/summary.rs` | What each of the day's orders became, and what waiting for a good moment cost or saved |
 | `src/learn.rs` | What a model may learn from: which days, stocks and results were known. Scores one day or, under the archive lock, fills missing days after checking existing scores and the recipes they need |
-| `src/evening.rs` | Each evening: which days the archive still lacks, and how alike its scores and another engine's rank the stocks |
+| `src/evening.rs` | Each evening: which days the archive still lacks, and how alike its scores and another engine's rank the stocks, and whether an input of the model broke |
 | `src/book.rs` | The book of the new engine itself: which days it still has to trade, how the newest ended and what the whole book earned |
 | `src/why.rs` | What each stock made for the book in a day, and the largest gains and losses. Nothing calls it yet. |
 | `src/recipe.rs` | Reading what a model learns, from what and how often, with the recipes behind it |

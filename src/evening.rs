@@ -10,12 +10,23 @@ use std::{
     time::Instant,
 };
 
-use tracing::info;
+use tracing::{info, warn};
 
-use crate::{Fault, alone, calendar::Date, learn::Archive, model, ranked, recipe::Recipe};
+use crate::{
+    Fault, alone,
+    calendar::Date,
+    gaps::{self, Worse},
+    learn::Archive,
+    model, ranked,
+    recipe::Recipe,
+};
 
 /// So many days are in what a run says, so one that was made up for later is still seen.
 pub(crate) const SHOWN: usize = 10;
+
+/// An input that lacks its value for so many more of the stocks than the day before is worth a look. In more than 500 days
+/// of the past none ever lacked half a percent more.
+const MORE_GAPS: f64 = 0.02;
 
 /// What an evening says of a day.
 #[derive(Debug, PartialEq)]
@@ -44,7 +55,9 @@ pub fn evening(
 ) -> Result<(), Fault> {
     // Until the last line is said, nobody else changes what it is about.
     let _alone = alone(&archive.folder)?;
-    for row in catch_up(&published()?, archive, recipe, others, features)? {
+    let rows = catch_up(&published()?, archive, recipe, others, features)?;
+    let inputs = inputs(archive, recipe, rows[0].day)?;
+    for row in &rows {
         info!(
             day = %row.day,
             stocks = row.stocks,
@@ -55,7 +68,36 @@ pub fn evening(
             "in the archive"
         );
     }
+    let Inputs { day, all, worse, stuck } = inputs;
+    for Worse { column, before, today } in &worse {
+        warn!(%day, column, before, today, "an input has more gaps than the day before");
+    }
+    for column in &stuck {
+        warn!(%day, column, "an input has one value for all stocks");
+    }
+    info!(%day, all, more_gaps = worse.len(), stuck = stuck.len(), "the inputs of the model");
     Ok(())
+}
+
+/// How the inputs of a day are, beside those of the day before.
+struct Inputs {
+    day: Date,
+    all: usize,
+    worse: Vec<Worse>,
+    stuck: Vec<String>,
+}
+
+fn inputs(archive: &Archive, recipe: &Recipe, day: Date) -> Result<Inputs, Fault> {
+    let days = archive.featured()?;
+    let before = days.range(..day).next_back();
+    let before = before.ok_or_else(|| Fault::Input(format!("the archive has no features before {day}")))?;
+    let (before, today) = (archive.inputs(recipe, *before)?, archive.inputs(recipe, day)?);
+    Ok(Inputs {
+        day,
+        all: today.len(),
+        worse: gaps::worse(&gaps::of(&before)?, &gaps::of(&today)?, MORE_GAPS)?,
+        stuck: gaps::stuck(&before, &today),
+    })
 }
 
 fn catch_up(
@@ -214,6 +256,22 @@ mod tests {
         let made = evenings.made.borrow().len();
         assert!(evenings.run(&[1, 2, 3, 4], &first).unwrap()[0].ms.is_none());
         assert_eq!(evenings.made.borrow().len(), made);
+    }
+
+    #[test]
+    fn an_input_of_a_recipe_that_another_learns_from_breaks_unseen() -> Result<(), Fault> {
+        let files = Files::new(0);
+        let moved = FORMULA.replace("size", crate::features::MOVED);
+        let second = recipe(&[("second", &behind_first()), ("first", &moved)]);
+        files.features(1, &[1, 2, 3], |n| if n == 3 { f64::NAN } else { n as f64 });
+        files.features(2, &[1, 2, 3], |_| 0.5);
+        let looks = |at| inputs(&files.archive(), &second, day(at));
+        let gap = looks(1)?;
+        assert!(gap.all == 1 && gap.stuck.is_empty() && gap.worse[0].column == crate::features::MOVED);
+        let still = looks(2)?;
+        assert!(still.worse.is_empty() && still.stuck == [crate::features::MOVED]);
+        assert!(looks(0).is_err());
+        Ok(())
     }
 
     #[test]

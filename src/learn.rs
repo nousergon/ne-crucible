@@ -318,6 +318,21 @@ impl Archive {
         days.iter().map(|day| self.features(*day, columns)).collect()
     }
 
+    /// What the recipe and all that it learns from take of the day's features: each column's values, one for each stock.
+    pub(crate) fn inputs(&self, recipe: &Recipe, day: Date) -> Result<BTreeMap<String, Vec<f64>>, Fault> {
+        let mut recipes = Vec::new();
+        in_order(recipe, &mut recipes);
+        let columns: BTreeSet<&String> = recipes.iter().flat_map(|of| &of.columns[..of.features]).collect();
+        let columns: Vec<String> = columns.into_iter().cloned().collect();
+        let rows = self.features(day, &columns)?;
+        let values = |at: usize| rows.values().map(|row| row[at]).collect();
+        Ok(columns
+            .into_iter()
+            .enumerate()
+            .map(|(at, name)| (name, values(at)))
+            .collect())
+    }
+
     /// These columns of the day's features for each stock.
     fn features(&self, day: Date, columns: &[String]) -> Result<Rows, Fault> {
         let file = self.features_of(day);
