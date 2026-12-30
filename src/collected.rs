@@ -126,8 +126,7 @@ pub fn days(store: &Path) -> Result<BTreeSet<Date>, Fault> {
 }
 
 /// The highest-numbered publication of the requested day, not a table of a different day.
-pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
-    let asked = date(day)?;
+fn publication(store: &Path, asked: Date) -> Result<Record, Fault> {
     let all = publications(store)?;
     let latest = all.last_key_value().map(|(_, (on, _))| *on);
     let found = all.into_values().rfind(|(on, _)| *on == asked);
@@ -135,6 +134,12 @@ pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
         let latest = latest.map_or_else(|| "no published day".into(), |on| format!("newest day is {on}"));
         Fault::Input(format!("no collected publication for {asked}; {latest}"))
     })?;
+    Ok(record)
+}
+
+/// The day's publication, with every file that it names in its place.
+pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
+    let record = publication(store, date(day)?)?;
     let resolve = |path: PathBuf| inside(store, path, false);
     Ok(Published {
         day: record.day,
@@ -144,9 +149,11 @@ pub fn newest(store: &Path, day: &str) -> Result<Published, Fault> {
     })
 }
 
-/// The sector of each stock in an index at the end of the day, where the lists of the indexes give one.
+/// The sector of each stock in an index at the end of the day, where the lists of the indexes give one. Of the day's files only
+/// that with the lists has to be there.
 pub fn sectors(store: &Path, day: Date) -> Result<BTreeMap<String, String>, Fault> {
-    let companies = companies(&members(&newest(store, &day.to_string())?)?).into_iter();
+    let lists = publication(store, day)?.members.map(|path| inside(store, path, false));
+    let companies = companies(&members(lists.transpose()?.as_deref())?).into_iter();
     Ok(companies.filter_map(|(name, of)| Some((name, of.sector?))).collect())
 }
 
@@ -227,11 +234,8 @@ enum MemberRow {
 }
 
 /// Reads the published index list in symbol and index order.
-fn members(published: &Published) -> Result<Vec<Member>, Fault> {
-    let path = published
-        .members
-        .as_ref()
-        .ok_or_else(|| Fault::Input("collected members: no published index list".into()))?;
+fn members(path: Option<&Path>) -> Result<Vec<Member>, Fault> {
+    let path = path.ok_or_else(|| Fault::Input("collected members: no published index list".into()))?;
     let bytes = fs::read(path).map_err(io_fault("collected members read"))?;
     let MemberFile::Object { members: rows } = serde_json::from_slice(&bytes)
         .map_err(|_| Fault::Input("collected members decode: serde_json::Error".into()))?;
@@ -775,7 +779,7 @@ pub struct Day {
 /// known of itself. If most stocks lack the same, it is a fault.
 pub fn day(store: &Path, day: &str) -> Result<Day, Fault> {
     let published = newest(store, day)?;
-    let mut companies = companies(&members(&published)?);
+    let mut companies = companies(&members(published.members.as_deref())?);
     let mut bars = bars(&published)?;
     // One without a price at the end of the day has no features of it. Its past would still be in the market's mean.
     let ends = bars.iter().filter(|bar| bar.day == day && is_price(bar.close));
@@ -1055,7 +1059,7 @@ mod tests {
             ]})
             .to_string(),
         );
-        let members = members(&published).unwrap();
+        let members = members(published.members.as_deref()).unwrap();
         assert_eq!(
             members
                 .iter()
@@ -1063,6 +1067,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(NAME, "index-a"), (NAME, "index-b"), (UNLISTED, "index-a")]
         );
+        // Without the prices the sectors are still there.
+        fs::remove_file(store.0.join(PRICES)).unwrap();
+        let sectors = sectors(&store.0, Date::parse(DAY).unwrap()).unwrap();
+        assert_eq!(sectors, [(NAME.into(), "Industrials".into())].into());
         let companies = companies(&members);
         assert_eq!(companies.len(), 2);
         assert_eq!(companies[NAME].sector.as_deref(), Some("Industrials"));
@@ -1082,12 +1090,12 @@ mod tests {
         let mut published = store.member_file("{}");
         fs::remove_file(published.members.as_ref().unwrap()).unwrap();
         assert_eq!(
-            members(&published).unwrap_err().to_string(),
+            members(published.members.as_deref()).unwrap_err().to_string(),
             "collected members read: io::Error"
         );
         published.members = None;
         assert_eq!(
-            members(&published).unwrap_err().to_string(),
+            members(published.members.as_deref()).unwrap_err().to_string(),
             "collected members: no published index list"
         );
     }
@@ -1105,13 +1113,13 @@ mod tests {
         ] {
             let published = store.member_file(contents);
             assert_eq!(
-                members(&published).unwrap_err().to_string(),
+                members(published.members.as_deref()).unwrap_err().to_string(),
                 "collected members decode: serde_json::Error"
             );
         }
         let published = store.member_file(r#"{"members":[]}"#);
         assert_eq!(
-            members(&published).unwrap_err().to_string(),
+            members(published.members.as_deref()).unwrap_err().to_string(),
             "collected members: empty index list"
         );
     }
@@ -1123,7 +1131,7 @@ mod tests {
             let row = json!({"symbol": symbol, "index": index, "ids": []});
             let published = store.member_file(&json!({"members": [row]}).to_string());
             assert_eq!(
-                members(&published).unwrap_err().to_string(),
+                members(published.members.as_deref()).unwrap_err().to_string(),
                 "collected members: invalid row identity"
             );
         }
@@ -1135,7 +1143,7 @@ mod tests {
         let row = json!({"symbol": NAME, "index": "index-a", "ids": []});
         let published = store.member_file(&json!({"members": [row, row]}).to_string());
         assert_eq!(
-            members(&published).unwrap_err().to_string(),
+            members(published.members.as_deref()).unwrap_err().to_string(),
             "collected members: repeated symbol in one index"
         );
     }
