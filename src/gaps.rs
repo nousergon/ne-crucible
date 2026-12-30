@@ -1,11 +1,63 @@
-//! Which of the day's features have more gaps or have stopped varying across stocks.
+//! Which inputs of the model have more gaps on a day or have stopped varying across stocks.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::Fault;
+use tracing::{error, info, warn};
+
+use crate::{Fault, calendar::Date, evening::SHOWN, learn::Archive, recipe::Recipe};
+
+/// A rise above this share of the stocks is said. In the 531 days to 2026-12-28 none was above 0.0055.
+const MORE_GAPS: f64 = 0.02;
+
+/// Compares what the recipe takes of each of the newest days in the archive with the latest day before it there, and logs
+/// it. A day that can't be compared is an error of its own, and the fault comes once all others are said.
+pub fn inputs(archive: &Archive, recipe: &Recipe) -> Result<(), Fault> {
+    let days: Vec<_> = archive.featured()?.into_iter().rev().take(SHOWN + 1).collect();
+    let mut failed = 0;
+    for [day, since] in days.array_windows() {
+        match Broken::of(archive, recipe, *since, *day) {
+            Ok(Broken { worse, stuck, all }) => {
+                for Worse { column, before, today } in &worse {
+                    warn!(%day, %since, column, before, today, "an input has more gaps");
+                }
+                for column in &stuck {
+                    warn!(%day, %since, column, "an input has one value for all stocks");
+                }
+                let (more_gaps, stuck) = (worse.len(), stuck.len());
+                info!(%day, %since, inputs = all, more_gaps, stuck, "the inputs of a day");
+            }
+            Err(fault) => {
+                failed += 1;
+                error!(%day, %since, %fault, "the inputs of a day can't be compared");
+            }
+        }
+    }
+    match failed {
+        0 => Ok(()),
+        _ => Err(Fault::Input(format!("the inputs of {failed} days can't be compared"))),
+    }
+}
+
+/// The inputs of a day that broke, of so many in all.
+struct Broken {
+    worse: Vec<Worse>,
+    stuck: Vec<String>,
+    all: usize,
+}
+
+impl Broken {
+    fn of(archive: &Archive, recipe: &Recipe, since: Date, day: Date) -> Result<Self, Fault> {
+        let (before, today) = (archive.inputs(recipe, since)?, archive.inputs(recipe, day)?);
+        Ok(Self {
+            worse: worse(&of(&before)?, &of(&today)?, MORE_GAPS)?,
+            stuck: stuck(&before, &today),
+            all: today.len(),
+        })
+    }
+}
 
 /// The share of each column that isn't finite. An empty column is all gaps.
-pub fn of(columns: &BTreeMap<String, Vec<f64>>) -> Result<BTreeMap<String, f64>, Fault> {
+fn of(columns: &BTreeMap<String, Vec<f64>>) -> Result<BTreeMap<String, f64>, Fault> {
     let rows = columns.values().next().map_or(0, Vec::len);
     let mut gaps = BTreeMap::new();
     for (name, values) in columns {
@@ -23,10 +75,10 @@ pub fn of(columns: &BTreeMap<String, Vec<f64>>) -> Result<BTreeMap<String, f64>,
 }
 
 #[derive(Debug, PartialEq)]
-pub struct Worse {
-    pub column: String,
-    pub before: f64,
-    pub today: f64,
+struct Worse {
+    column: String,
+    before: f64,
+    today: f64,
 }
 
 impl Worse {
@@ -37,7 +89,7 @@ impl Worse {
 
 /// The largest rises first. A new column starts at zero gaps and a lost one is all gaps.
 /// A non-finite threshold or gap share is a fault, not a column to skip.
-pub fn worse(before: &BTreeMap<String, f64>, today: &BTreeMap<String, f64>, more: f64) -> Result<Vec<Worse>, Fault> {
+fn worse(before: &BTreeMap<String, f64>, today: &BTreeMap<String, f64>, more: f64) -> Result<Vec<Worse>, Fault> {
     if !more.is_finite() {
         return Err(Fault::Input("the gap threshold isn't finite".into()));
     }
@@ -64,7 +116,7 @@ pub fn worse(before: &BTreeMap<String, f64>, today: &BTreeMap<String, f64>, more
 }
 
 /// One finite number across all stocks today, where there were at least two distinct finite numbers before.
-pub fn stuck(before: &BTreeMap<String, Vec<f64>>, today: &BTreeMap<String, Vec<f64>>) -> Vec<String> {
+fn stuck(before: &BTreeMap<String, Vec<f64>>, today: &BTreeMap<String, Vec<f64>>) -> Vec<String> {
     let mut stuck = Vec::new();
     for (name, values) in today {
         let Some((&first, rest)) = values.split_first() else {
@@ -85,7 +137,48 @@ pub fn stuck(before: &BTreeMap<String, Vec<f64>>, today: &BTreeMap<String, Vec<f
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+    use crate::{
+        learn::tests::{FORMULA, Files, behind_first, day, recipe},
+        model,
+    };
+
+    #[test]
+    fn an_input_or_a_score_that_another_recipe_learns_from_breaks_unseen() -> Result<(), Fault> {
+        let files = Files::new(0);
+        let (archive, moved) = (files.archive(), FORMULA.replace("size", crate::features::MOVED));
+        let second = recipe(&[("second", &behind_first()), ("first", &moved)]);
+        files.features(1, &[1, 2, 3], |n| if n == 3 { f64::NAN } else { n as f64 });
+        files.features(2, &[1, 2, 3], |_| 0.5);
+        for at in 0..3 {
+            // On day 1 the third stock has no score, on day 2 all have the same.
+            let stocks = if at == 1 { 1..=2 } else { 1..=3 };
+            let alpha = stocks
+                .map(|n| (format!("S{n}"), if at == 2 { 1.0 } else { n as f64 }))
+                .collect();
+            let (first, scores) = (&second.others[0], model::Scores { alpha, spread: None });
+            let file = archive.scores_of(first, day(at));
+            fs::create_dir_all(file.parent().unwrap())?;
+            model::write_scores(&file, &day(at).to_string(), scores, &first.said)?;
+        }
+        let both = ["predictions[first]", crate::features::MOVED];
+        let look = |at| Broken::of(&archive, &second, day(at - 1), day(at));
+        let worse = |of: &Broken| of.worse.iter().map(|of| of.column.clone()).collect::<BTreeSet<_>>();
+        let (gap, still) = (look(1)?, look(2)?);
+        assert!(gap.stuck.is_empty() && worse(&gap) == both.map(String::from).into());
+        assert!(still.worse.is_empty() && still.stuck == both);
+        inputs(&archive, &second)?;
+        // The evening failed before the first recipe scored the day.
+        fs::remove_file(archive.scores_of(&second.others[0], day(2)))?;
+        assert_eq!(worse(&look(2)?), ["predictions[first]".to_string()].into());
+        // A day that can't be read is a fault, but hides no other: day 1 comes after it.
+        fs::write(archive.features_of(day(2)), "not a table")?;
+        files.features(3, &[1, 2, 3], |n| n as f64);
+        assert!(inputs(&archive, &second).unwrap_err().to_string().contains("of 2 days"));
+        Ok(())
+    }
 
     #[test]
     fn missing_a_rise_from_one_gap_in_four_to_three() {

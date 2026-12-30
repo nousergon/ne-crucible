@@ -3,7 +3,7 @@
 //! line per day and exits with 0 if every day is the same, 1 if at least one day differs and every day was built,
 //! or 2 if at least one day was not built or the arguments are wrong. `ne-crucible account` reads the account at the
 //! broker once, `write-features` makes a day's features, `score` scores one day or fills missing scores, `evening`
-//! makes both features and scores for days that are still missing, and `book` trades them in the new engine's own book
+//! makes both features and scores for days that are still missing, `inputs` says which inputs of the model broke, and `book` trades them in the new engine's own book
 //! and reports how it has done.
 
 use std::{collections::BTreeMap, error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
@@ -18,6 +18,7 @@ use ne_crucible::{
     dry_run::{self, dry_run},
     evening::evening,
     features::{self, Bar, Company},
+    gaps,
     learn::Archive,
     model,
     portfolio::Day,
@@ -31,7 +32,7 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME [DAY] | choose ARCHIVE RECIPES NAME OTHER... | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | book STORE ARCHIVE RECIPES NAME SETTINGS | account";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME [DAY] | choose ARCHIVE RECIPES NAME OTHER... | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | inputs ARCHIVE RECIPES NAME | book STORE ARCHIVE RECIPES NAME SETTINGS | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// A Python with the libraries of `model/`, if it isn't the one that a release is installed with.
@@ -439,6 +440,10 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
                 let built = features::build(&of.bars, &day, &of.companies, floor)?;
                 model::features_table(&built, &of.companies)
             })?;
+            return Ok(Outcome::Same);
+        }
+        [command, archive, recipes, name] if command == "inputs" => {
+            gaps::inputs(&open(archive)?, &Recipe::read(Path::new(recipes), name)?)?;
             return Ok(Outcome::Same);
         }
         [command, store, archive, recipes, name, settings] if command == "book" => {
