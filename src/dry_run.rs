@@ -19,7 +19,7 @@ use crate::{
         run::{self, run},
         summary::{self, Row, total},
     },
-    calendar::Date,
+    calendar::{Date, OPEN},
     collected::{self, Night},
     features::{self, Bar},
     hard_risk, model,
@@ -34,8 +34,6 @@ use crate::{
 
 /// No broker has it, so nothing of a dry run passes for an order of a real account.
 const ACCOUNT: &str = "DRY-RUN";
-/// Of every day, in New York.
-const OPEN: Time = 9 * 3600 + 30 * 60;
 
 /// `dry_run.yaml`: what the day's book leaves open.
 #[derive(Debug, Deserialize)]
