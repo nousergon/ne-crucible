@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use tracing::{error, info, warn};
 
-use crate::{Fault, calendar::Date, evening::SHOWN, learn::Archive, recipe::Recipe};
+use crate::{Fault, alone, calendar::Date, evening::SHOWN, learn::Archive, recipe::Recipe};
 
 /// A rise of the gaps by more than so many percent of the stocks is said. In the 531 days to 2026-12-28 none was above 0.55.
 const MORE_GAPS: i128 = 2;
@@ -12,6 +12,8 @@ const MORE_GAPS: i128 = 2;
 /// Compares what the recipe takes of each of the newest days in the archive with the latest day before it there, and logs
 /// it. A day that can't be compared is an error of its own, and the fault comes once all others are said.
 pub fn inputs(archive: &Archive, recipe: &Recipe) -> Result<(), Fault> {
+    // Scores that come in meanwhile would be missing on one side of a comparison only.
+    let _alone = alone(&archive.folder)?;
     let days: Vec<_> = archive.featured()?.into_iter().rev().collect();
     let mut failed = 0;
     for (at, day) in days.iter().take(SHOWN).enumerate() {
