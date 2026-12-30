@@ -13,4 +13,4 @@ Never commit or write in an issue: credentials or where they are kept; account i
 - Use a dependency only when the standard library can't do the job.
 - Keep a test only if it is the one that would catch a failure, and name it for that failure.
 - Return errors instead of panicking. `unwrap`, `expect` and `panic!` are for tests only.
-- Log a key step once, as one JSON line with the run id. Never log a secret or an outside service's raw error text.
+- Log a key step once, as one JSON line with the run id. Never log a secret or an outside service's raw error text. An error may name the trading day, the column, the setting or the kind of file it is about, because somebody has to find it. It never holds a price, an amount, a score, a number of shares, a stock's name, a key or a library's own words.
