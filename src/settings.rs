@@ -1,13 +1,12 @@
 //! The settings of the strategy: how the book is built, and what a trade costs.
 
-use std::collections::BTreeMap;
-
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 
 use crate::Fault;
 
 /// Only what the construction reads. A setting that this code can't honour is refused, never ignored.
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
     pub risk_aversion: f64,
     pub cash_sleeve_pct: f64,
@@ -30,35 +29,50 @@ pub struct Settings {
     vol_target_annual: Option<f64>,
     alpha_uncertainty_penalty: f64,
     ineligible_held_exit: String,
-    /// Every other key. Each must be one that another step reads (`READ_ELSEWHERE`), or it is refused.
-    #[serde(flatten)]
-    other: BTreeMap<String, serde_yaml_ng::Value>,
+    // Known settings that this step doesn't read, and why that is safe.
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "read only when alpha_uncertainty_penalty is above 0, which is refused"
+    )]
+    alpha_uncertainty_min_cv: IgnoredAny,
+    #[serde(default)]
+    #[expect(dead_code, reason = "the sizing step reads it")]
+    book_notional_usd: IgnoredAny,
+    #[serde(default)]
+    #[expect(dead_code, reason = "the hard-risk step reads it")]
+    drawdown_circuit_breaker_at: IgnoredAny,
+    #[serde(default)]
+    #[expect(dead_code, reason = "the hard-risk step reads it")]
+    drawdown_forced_exits_at_half: IgnoredAny,
+    #[serde(default)]
+    #[expect(dead_code, reason = "the hard-risk step reads it")]
+    drawdown_forced_exits_at_quarter: IgnoredAny,
+    #[serde(default)]
+    #[expect(dead_code, reason = "the hard-risk step reads it")]
+    drawdown_half_size_at: IgnoredAny,
+    #[serde(default)]
+    #[expect(dead_code, reason = "the hard-risk step reads it")]
+    drawdown_quarter_size_at: IgnoredAny,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "read only by a covariance other than ledoit_wolf, which is refused"
+    )]
+    ewma_lambda_decay: IgnoredAny,
+    #[serde(default)]
+    #[expect(dead_code, reason = "the hard-risk step reads it")]
+    hard_risk_reentry_lockout_sessions: IgnoredAny,
+    #[serde(default)]
+    #[expect(dead_code, reason = "an alert reads it")]
+    large_move_turnover_flag: IgnoredAny,
+    #[serde(default)]
+    #[expect(dead_code, reason = "binds on no group while the session carries no sectors, as now")]
+    max_sector_pct: IgnoredAny,
+    #[serde(default)]
+    #[expect(dead_code, reason = "the hard-risk step reads it")]
+    position_loss_floor_pct: IgnoredAny,
 }
-
-/// Keys of the settings file that the book's construction doesn't read, and why that is safe.
-const READ_ELSEWHERE: [(&str, &str); 12] = [
-    (
-        "alpha_uncertainty_min_cv",
-        "read only when alpha_uncertainty_penalty is above 0, which is refused",
-    ),
-    ("book_notional_usd", "the sizing step reads it"),
-    ("drawdown_circuit_breaker_at", "the hard-risk step reads it"),
-    ("drawdown_forced_exits_at_half", "the hard-risk step reads it"),
-    ("drawdown_forced_exits_at_quarter", "the hard-risk step reads it"),
-    ("drawdown_half_size_at", "the hard-risk step reads it"),
-    ("drawdown_quarter_size_at", "the hard-risk step reads it"),
-    (
-        "ewma_lambda_decay",
-        "read only by a covariance other than ledoit_wolf, which is refused",
-    ),
-    ("hard_risk_reentry_lockout_sessions", "the hard-risk step reads it"),
-    ("large_move_turnover_flag", "an alert reads it"),
-    (
-        "max_sector_pct",
-        "binds on no group while the session carries no sectors, as now",
-    ),
-    ("position_loss_floor_pct", "the hard-risk step reads it"),
-];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cost {
@@ -88,13 +102,6 @@ pub fn settings(yaml: &str) -> Result<Settings, Fault> {
     ];
     if let Some((_, name)) = other.iter().find(|(other, _)| *other) {
         return Err(Fault::Input(format!("{name} has a value that isn't built")));
-    }
-    if let Some(key) = settings
-        .other
-        .keys()
-        .find(|key| !READ_ELSEWHERE.iter().any(|(known, _)| known == key))
-    {
-        return Err(Fault::Input(format!("{key} is a setting this code doesn't know")));
     }
     let share = |value: f64| (0.0..1.0).contains(&value);
     let ranges = [

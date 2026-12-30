@@ -1,19 +1,44 @@
-//! `ne-crucible compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY...` or `write-features DAY_FOLDER OUT_FILE`: builds each recorded day's book, features,
-//! universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
+//! `ne-crucible compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY...`: builds each recorded day's book,
+//! features, universe cut or session again and compares it with what the engine this replaces recorded. Logs one JSON
 //! line per day and exits with 0 if every day is the same, 1 if at least one day differs and every day was built,
-//! or 2 if at least one day was not built or the arguments are wrong.
+//! or 2 if at least one day was not built or the arguments are wrong. `ne-crucible account` reads the account at the
+//! broker once, `write-features` makes a day's features, `score` scores one day or fills missing scores, `evening`
+//! makes both features and scores for days that are still missing, and `book` trades them in the new engine's own book.
 
-use std::{error::Error, io, path::Path, process::ExitCode, time::Instant};
+use std::{collections::BTreeMap, error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
 
-use ne_crucible::{PRODUCT, features, model, portfolio::Day, rankings, recorded, risk::Risk, session};
+use ne_crucible::{
+    PRODUCT,
+    book::book,
+    broker::ib::{Holding, Reader},
+    calendar::Date,
+    choice::choose,
+    collected,
+    dry_run::{self, dry_run},
+    evening::evening,
+    features::{self, Bar, Company},
+    learn::Archive,
+    model,
+    portfolio::Day,
+    rankings,
+    recipe::Recipe,
+    recorded,
+    risk::Risk,
+    session,
+};
 use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str =
-    "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME [DAY] | choose ARCHIVE RECIPES NAME OTHER... | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | book STORE ARCHIVE RECIPES NAME SETTINGS | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
+/// A Python with the libraries of `model/`, if it isn't the one that a release is installed with.
+const PYTHON: &str = "NE_CRUCIBLE_PYTHON";
+/// Where the broker's gateway listens, the number of this program there, and the account. Operator configuration.
+const GATEWAY: &str = "NE_CRUCIBLE_GATEWAY";
+const GATEWAY_CLIENT: &str = "NE_CRUCIBLE_GATEWAY_CLIENT";
+const ACCOUNT: &str = "NE_CRUCIBLE_ACCOUNT";
 /// The commit this build came from, set at build time.
 const CODE_SHA: &str = match option_env!("NE_CRUCIBLE_SHA") {
     Some(sha) => sha,
@@ -53,7 +78,7 @@ fn compare_book(step: &str, folder: &Path, record: recorded::Record, start: Inst
         buying: record.buying,
     };
     let book = day.build(&Risk::new(&record.returns)?)?;
-    let comparison = recorded::compare(&record, &book.weights);
+    let comparison = recorded::compare(&record, &book);
     let same = comparison.same();
     let differences = comparison.differences.join("; ");
     let ms = start.elapsed().as_millis();
@@ -124,12 +149,46 @@ fn result(step: &str, folder: &Path, same: bool, differences: &str, ms: u128, ex
     }
 }
 
+/// A value of the operator's configuration.
+fn setting(name: &str) -> Result<String, String> {
+    std::env::var(name).map_err(|_| format!("{name} is not set"))
+}
+
+fn number<T: FromStr>(name: &str) -> Result<T, String> {
+    setting(name)?.parse().map_err(|_| format!("{name} is not a number"))
+}
+
 /// The liquidity floor, from the operator's configuration.
 fn liquidity_floor() -> Result<f64, Box<dyn Error>> {
-    Ok(std::env::var(LIQUIDITY_FLOOR)
-        .map_err(|_| format!("{LIQUIDITY_FLOOR} is not set"))?
-        .parse()
-        .map_err(|_| format!("{LIQUIDITY_FLOOR} is not a number"))?)
+    Ok(number(LIQUIDITY_FLOOR)?)
+}
+
+/// Reads the account at the broker once and logs how much of it came, without its amounts and names. `off_bps` is what
+/// cash and holdings at our prices miss of the broker's own sum. Prices may be 15 minutes old, so it isn't 0.
+fn read_account() -> Result<(), Box<dyn Error>> {
+    let start = Instant::now();
+    let broker = Reader::connect(&setting(GATEWAY)?, number(GATEWAY_CLIENT)?, &setting(ACCOUNT)?)?;
+    let account = broker.account()?;
+    let held = broker.held()?;
+    let prices = broker.prices(&held)?;
+    let worth = |(name, of): (&String, &Holding)| prices.get(name).map(|price| price * of.shares as f64);
+    // `None` as soon as one holding has no price.
+    let sum = held
+        .iter()
+        .map(worth)
+        .sum::<Option<f64>>()
+        .map(|sum| sum + account.cash);
+    let off_bps = sum.map(|sum| (sum / account.worth - 1.0) * 10_000.0);
+    let off_bps = off_bps.filter(|off| account.worth > 0.0 && off.is_finite());
+    info!(
+        held = held.len(),
+        priced = prices.len(),
+        off_bps,
+        ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "account read"
+    );
+    off_bps.ok_or("a holding has no price or the account no usable worth, so nothing was compared")?;
+    Ok(())
 }
 
 /// Builds one recorded day's features and returns whether every one matches the recorded value.
@@ -283,13 +342,25 @@ fn compare_session(folder: &Path) -> Result<bool, Box<dyn Error>> {
     Ok(same)
 }
 
-/// Builds one recorded day's features and writes them where the model reads them.
-fn write_features(folder: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
-    let day = recorded::read_features(folder)?;
-    let built = features::build(&day.bars, &day.day, &day.companies, liquidity_floor()?)?;
-    model::write_features(out, &built, &day.companies)?;
-    info!(day = %day.day, file = %out.display(), names = built.tickers.len(), "features written");
+/// Builds one day's features and writes them where the model reads them.
+fn write_features(
+    day: &str,
+    bars: &[Bar],
+    companies: &BTreeMap<String, Company>,
+    out: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let built = features::build(bars, day, companies, liquidity_floor()?)?;
+    model::save(out, &model::features_table(&built, companies)?)?;
+    info!(day, file = %out.display(), names = built.tickers.len(), "features written");
     Ok(())
+}
+
+fn open(archive: &str) -> Result<Archive, Box<dyn Error>> {
+    let python = match std::env::var_os(PYTHON) {
+        Some(python) => python.into(),
+        None => std::env::current_exe()?.with_file_name("python"),
+    };
+    Ok(Archive::new(Path::new(archive), &python))
 }
 
 /// Which of the three outcomes a run had.
@@ -309,10 +380,86 @@ enum Outcome {
 
 /// The program. It gets what it needs from its caller, so a test can call it.
 fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
-    if let [command, folder, out] = args
-        && command == "write-features"
-    {
-        write_features(Path::new(folder), Path::new(out))?;
+    match args {
+        [command, folder, out] if command == "write-features" => {
+            let of = recorded::read_features(Path::new(folder))?;
+            write_features(&of.day, &of.bars, &of.companies, Path::new(out))?;
+            return Ok(Outcome::Same);
+        }
+        [command, store, day, out] if command == "write-features" => {
+            let of = collected::day(Path::new(store), day)?;
+            write_features(day, &of.bars, &of.companies, Path::new(out))?;
+            return Ok(Outcome::Same);
+        }
+        [command, store, day, scores, settings, out, last @ ..] if command == "dry-run" && last.len() < 2 => {
+            let files = dry_run::Files {
+                store: Path::new(store),
+                scores: Path::new(scores),
+                settings: Path::new(settings),
+                last: last.first().map(Path::new),
+                out: Path::new(out),
+            };
+            dry_run(&files, day, liquidity_floor()?)?;
+            return Ok(Outcome::Same);
+        }
+        [command, archive, recipes, name, day @ ..] if command == "score" && day.len() < 2 => {
+            let start = Instant::now();
+            let archive = open(archive)?;
+            let recipe = Recipe::read(Path::new(recipes), name)?;
+            let report = |day, (name, stocks, rows_learned)| {
+                info!(%day, name, stocks, rows_learned, "scored");
+            };
+            if let Some(day) = day.first() {
+                let day = Date::parse(day)?;
+                for scored in archive.score(&recipe, day)? {
+                    report(day, scored);
+                }
+                info!(%day, name, ms = start.elapsed().as_millis(), "all scored");
+            } else {
+                archive.score_missing(&recipe, report)?;
+            }
+            return Ok(Outcome::Same);
+        }
+        [command, archive, recipes, name, others @ ..] if command == "choose" && !others.is_empty() => {
+            let read = |name: &String| Recipe::read(Path::new(recipes), name);
+            let current = read(name)?;
+            let others = others.iter().map(read).collect::<Result<Vec<_>, _>>()?;
+            choose(&open(archive)?, &current, &others)?;
+            return Ok(Outcome::Same);
+        }
+        [command, store, archive, recipes, name, others] if command == "evening" => {
+            let (store, floor) = (Path::new(store), liquidity_floor()?);
+            let archive = open(archive)?;
+            let recipe = Recipe::read(Path::new(recipes), name)?;
+            let days = || collected::days(store);
+            evening(days, &archive, &recipe, Path::new(others), |day| {
+                let day = day.to_string();
+                let of = collected::day(store, &day)?;
+                let built = features::build(&of.bars, &day, &of.companies, floor)?;
+                model::features_table(&built, &of.companies)
+            })?;
+            return Ok(Outcome::Same);
+        }
+        [command, store, archive, recipes, name, settings] if command == "book" => {
+            let floor = liquidity_floor()?;
+            let archive = open(archive)?;
+            let recipe = Recipe::read(Path::new(recipes), name)?;
+            book(&archive, &recipe, |scores, day, last, out| {
+                let files = dry_run::Files {
+                    store: Path::new(store),
+                    scores,
+                    settings: Path::new(settings),
+                    last,
+                    out,
+                };
+                dry_run(&files, &day.to_string(), floor)
+            })?;
+            return Ok(Outcome::Same);
+        }
+        _ => (),
+    }
+    if args == ["account"] {
+        read_account()?;
         return Ok(Outcome::Same);
     }
     let [command, folder, days @ ..] = args else {

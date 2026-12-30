@@ -33,16 +33,16 @@ pub fn cut(yaml: &str) -> Result<Cut, Fault> {
         ranker: String,
         params: std::collections::BTreeMap<String, f64>,
     }
-    let file: File = serde_yaml_ng::from_str(yaml).map_err(|e| Fault::Input(e.to_string()))?;
+    let file: File = serde_yaml_ng::from_str(yaml)?;
     if file.ranker != "attractiveness_blend" {
-        return Err(Fault::Input(format!("the ranker {} is not built", file.ranker)));
+        return Err(Fault::Input("the ranker is not built".into()));
     }
     let top_n = *file
         .params
         .get("top_n")
         .ok_or(Fault::Input("the cut has no top_n".into()))?;
     if top_n < 1.0 || top_n.fract() != 0.0 {
-        return Err(Fault::Input(format!("top_n {top_n} is not a whole number above zero")));
+        return Err(Fault::Input("top_n is not a whole number above zero".into()));
     }
     let mut weights = [0.0; 6];
     for (weight, (pillar, _)) in weights.iter_mut().zip(PILLARS) {
@@ -52,7 +52,7 @@ pub fn cut(yaml: &str) -> Result<Cut, Fault> {
             .get(&key)
             .ok_or(Fault::Input(format!("the cut has no {key}")))?;
         if !weight.is_finite() || *weight <= 0.0 {
-            return Err(Fault::Input(format!("{key} {weight} is not a number above zero")));
+            return Err(Fault::Input(format!("{key} is not a number above zero")));
         }
     }
     Ok(Cut {

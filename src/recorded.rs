@@ -11,19 +11,22 @@ use arrow::{
     compute::cast,
     datatypes::{DataType, Float64Type},
 };
-use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
+use parquet::{
+    arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder},
+    file::reader::ChunkReader,
+};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
-    Fault,
-    features::{Bar, COMPANY_COLUMNS, Company, Features, Funds},
-    portfolio::Stock,
+    Fault, company,
+    features::{Bar, Company, Features, Funds, VOLUME},
+    lineup::{Known, Lineup, lineup},
+    orders::shares,
+    portfolio::{Book, Stock},
     settings::{self, Recipe, Settings},
 };
 
 const CASH: &str = "cash";
-/// The covariance looks at so many days.
-const DAYS: usize = 260;
 
 #[derive(Deserialize)]
 struct Session {
@@ -34,6 +37,18 @@ struct Session {
     stance_caps: Vec<f64>,
 }
 
+impl From<Session> for crate::session::Session {
+    fn from(of: Session) -> Self {
+        Self {
+            tickers: of.tickers,
+            alpha: of.alpha_hat,
+            spread: of.alpha_uncertainty,
+            eligible: of.eligibility,
+            stance_cap: of.stance_caps,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct HardRisk {
     buy_multiplier: f64,
@@ -41,7 +56,7 @@ struct HardRisk {
 }
 
 #[derive(Deserialize)]
-struct Book {
+struct RecordedBook {
     portfolio_notional_usd: f64,
     rows: Vec<Row>,
     optimizer: Optimizer,
@@ -55,6 +70,26 @@ struct Optimizer {
 #[derive(Deserialize)]
 struct Solved {
     churn_controls: Churn,
+    /// The oldest days have neither of these.
+    #[serde(default)]
+    aim_adjustment: Option<Adjusted>,
+    #[serde(default)]
+    rebalance_band: Option<Band>,
+}
+
+#[derive(Deserialize)]
+struct Adjusted {
+    entries_deferred: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Band {
+    held: Vec<Kept>,
+}
+
+#[derive(Deserialize)]
+struct Kept {
+    ticker: String,
 }
 
 #[derive(Deserialize)]
@@ -94,6 +129,8 @@ pub struct Record {
     pub notional: f64,
     pub buying: f64,
     pub rows: Vec<Row>,
+    /// Names with a step that was too small for a trade, if the day says.
+    left_out: Option<BTreeSet<String>>,
 }
 
 fn json<T: DeserializeOwned>(file: &Path) -> Result<T, Fault> {
@@ -102,12 +139,68 @@ fn json<T: DeserializeOwned>(file: &Path) -> Result<T, Fault> {
 
 /// Text columns and number columns, row by row. A missing text is empty, a missing number NaN.
 /// One table row: its text cells, then its number cells.
-type Cells = (Vec<String>, Vec<f64>);
+pub(crate) type Cells = (Vec<String>, Vec<f64>);
 
-fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fault> {
-    let wrong = |what: &str| Fault::Input(format!("{} has no usable {what}", file.display()));
-    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(file)?)?;
+pub(crate) fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fault> {
+    rows_with(file, texts, numbers, |_, _| true)
+}
+
+/// Only the rows that `keep` says yes to. It sees each of them before a text is made of its cells, because in a large table
+/// that takes most of the time.
+pub(crate) fn rows_with(
+    file: &Path,
+    texts: &[&str],
+    numbers: &[&str],
+    keep: impl FnMut(&[&str], &[f64]) -> bool,
+) -> Result<Vec<Cells>, Fault> {
+    // Days, times and yes or no are read as numbers too.
+    let right = |name: &str, kind: &DataType| {
+        texts.contains(&name) || kind.is_numeric() || kind.is_temporal() || *kind == DataType::Boolean
+    };
+    cells(File::open(file)?, texts, numbers, right, keep).map_err(|fault| match fault {
+        Fault::Input(what) => Fault::Input(format!("{} {what}", file.display())),
+        fault => fault,
+    })
+}
+
+/// The same for a table that needs no file. Each column must be of a kind that is `right` for it, because a cast
+/// makes a text of any kind, and of a text that is no number a gap.
+pub(crate) fn rows_of<T: ChunkReader + 'static>(
+    table: T,
+    texts: &[&str],
+    numbers: &[&str],
+    right: impl Fn(&str, &DataType) -> bool,
+) -> Result<Vec<Cells>, Fault> {
+    cells(table, texts, numbers, right, |_, _| true)
+}
+
+fn cells<T: ChunkReader + 'static>(
+    table: T,
+    texts: &[&str],
+    numbers: &[&str],
+    right: impl Fn(&str, &DataType) -> bool,
+    mut keep: impl FnMut(&[&str], &[f64]) -> bool,
+) -> Result<Vec<Cells>, Fault> {
+    let wrong = |what: &str| Fault::Input(format!("has no unambiguous usable {what}"));
+    let reader = ParquetRecordBatchReaderBuilder::try_new(table)?;
     let wanted = texts.iter().chain(numbers).copied();
+    for name in wanted.clone() {
+        if reader
+            .schema()
+            .fields()
+            .iter()
+            .filter(|field| field.name() == name)
+            .count()
+            != 1
+        {
+            return Err(wrong(name));
+        }
+    }
+    for name in wanted.clone() {
+        if !right(name, reader.schema().field_with_name(name)?.data_type()) {
+            return Err(wrong(name));
+        }
+    }
     let columns = ProjectionMask::columns(reader.parquet_schema(), wanted);
     let mut rows = Vec::new();
     for batch in reader.with_projection(columns).build()? {
@@ -123,200 +216,104 @@ fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fau
             .iter()
             .map(|name| column(name, &DataType::Float64))
             .collect::<Result<Vec<_>, _>>()?;
+        let words: Vec<_> = words.iter().map(|word| word.as_string::<i32>()).collect();
+        let values: Vec<_> = values.iter().map(|value| value.as_primitive::<Float64Type>()).collect();
+        let (mut texts, mut numbers) = (Vec::new(), Vec::new());
         for row in 0..batch.num_rows() {
-            let words = words
-                .iter()
-                .map(|word| {
-                    let word = word.as_string::<i32>();
-                    if word.is_valid(row) {
-                        word.value(row).to_owned()
-                    } else {
-                        String::new()
-                    }
-                })
-                .collect();
-            let values = values
-                .iter()
-                .map(|value| {
-                    let value = value.as_primitive::<Float64Type>();
-                    if value.is_valid(row) {
-                        value.value(row)
-                    } else {
-                        f64::NAN
-                    }
-                })
-                .collect();
-            rows.push((words, values));
+            texts.clear();
+            texts.extend(words.iter().map(|of| if of.is_valid(row) { of.value(row) } else { "" }));
+            numbers.clear();
+            numbers.extend(
+                values
+                    .iter()
+                    .map(|of| if of.is_valid(row) { of.value(row) } else { f64::NAN }),
+            );
+            if keep(&texts, &numbers) {
+                rows.push((texts.iter().map(|text| (*text).to_owned()).collect(), numbers.clone()));
+            }
         }
     }
     Ok(rows)
 }
 
-/// Text columns and one number column, the rows that have the number.
-fn table(file: &Path, texts: &[&str], number: &str) -> Result<Vec<(Vec<String>, f64)>, Fault> {
-    let rows = rows(file, texts, &[number])?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(words, values)| Some((words, values.first().copied().filter(|v| !v.is_nan())?)))
-        .collect())
-}
-
-/// A name without a price on a day has a return of 0 there, and the whole change on its next day.
-fn returns(file: &Path, day: &str, names: &[String]) -> Result<Vec<Vec<f64>>, Fault> {
-    let mut prices: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
-    let mut days = BTreeSet::new();
-    for (words, close) in table(file, &["trading_day", "ticker"], "close_raw")? {
-        let [on, ticker] = <[String; 2]>::try_from(words).map_err(|_| Fault::Input("two columns".into()))?;
-        if on.as_str() <= day {
-            days.insert(on.clone());
-            prices.entry(ticker).or_default().insert(on, close);
-        }
-    }
-    let last = days.iter().skip(days.len().saturating_sub(DAYS));
-    let last: Vec<&String> = last.collect();
-    let of = |name: &String| {
-        let Some(prices) = prices.get(name) else {
-            return vec![0.0; last.len()];
-        };
-        let change = |on: &&String| {
-            let before = prices.range::<String, _>(..*on).next_back();
-            before
-                .zip(prices.get(*on))
-                .map_or(0.0, |((_, before), now)| now / before - 1.0)
-        };
-        last.iter().map(change).collect()
-    };
-    Ok(names.iter().map(of).collect())
-}
-
 pub fn read(folder: &Path) -> Result<Record, Fault> {
-    assemble(folder, json(&folder.join("input_session_inputs.json"))?, None)
+    let session: Session = json(&folder.join("input_session_inputs.json"))?;
+    let mut volumes = BTreeMap::new();
+    for (words, volume) in rows(&folder.join("input_features.parquet"), &["ticker"], &[VOLUME])? {
+        let volume = volume.first().copied().filter(|volume| !volume.is_nan());
+        volumes.extend(words.into_iter().zip(volume));
+    }
+    assemble(folder, &session.into(), &volumes)
 }
 
 /// A recorded day with the session and the features built here in place of the recorded ones: the book's
 /// other inputs (the book held, prices, hard-risk decision, settings) are the recorded ones.
 pub fn read_built(folder: &Path, built: &crate::session::Session, features: &Features) -> Result<Record, Fault> {
-    let volume = features
-        .columns
-        .get(VOLUME)
-        .filter(|column| column.len() == features.tickers.len())
-        .ok_or_else(|| Fault::Input(format!("the built features have no {VOLUME} for every name")))?;
-    let volumes = features.tickers.iter().cloned().zip(volume.iter().copied()).collect();
-    assemble(
-        folder,
-        Session {
-            tickers: built.tickers.clone(),
-            alpha_hat: built.alpha.clone(),
-            alpha_uncertainty: built.spread.clone(),
-            eligibility: built.eligible.clone(),
-            stance_caps: built.stance_cap.clone(),
-        },
-        Some(volumes),
-    )
+    assemble(folder, built, &features.volumes()?)
 }
 
-/// The feature that limits how much of a name may trade in a day.
-const VOLUME: &str = "dollar_volume_20d_raw";
-
-/// A recorded day around a session. The day's volumes are the recorded features' unless given.
-fn assemble(folder: &Path, session: Session, volumes: Option<BTreeMap<String, f64>>) -> Result<Record, Fault> {
-    let names = session.tickers.len();
-    let lengths = [
-        session.alpha_hat.len(),
-        session.eligibility.len(),
-        session.stance_caps.len(),
-        session.alpha_uncertainty.as_ref().map_or(names, Vec::len),
-    ];
-    if lengths.iter().any(|length| *length != names) {
-        return Err(Fault::Input(format!(
-            "the session's lists don't all have {names} names"
-        )));
-    }
+/// A recorded day around a session and the day's volumes.
+fn assemble(
+    folder: &Path,
+    session: &crate::session::Session,
+    volumes: &BTreeMap<String, f64>,
+) -> Result<Record, Fault> {
     let risk: HardRisk = json(&folder.join("input_hard_risk.json"))?;
-    let book: Book = json(&folder.join("result_order_book.json"))?;
+    let book: RecordedBook = json(&folder.join("result_order_book.json"))?;
     let settings = settings::settings(&fs::read_to_string(folder.join("input_s_params.yaml"))?)?;
     let recipe = settings::recipe(&fs::read_to_string(folder.join("input_s_arm.yaml"))?)?;
-    let day = folder.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-
-    // Every name that has an alpha or is held, by its ticker. Then the benchmark, and cash.
-    let cash = book
-        .rows
-        .iter()
-        .find(|row| row.action == CASH)
-        .map(|row| row.ticker.clone());
+    let cash = book.rows.iter().find(|row| row.action == CASH).map(|row| &row.ticker);
     let cash = cash.ok_or_else(|| Fault::Input("the recorded book has no cash".into()))?;
-    let held: BTreeMap<&str, f64> = book
-        .rows
-        .iter()
-        .map(|row| (row.ticker.as_str(), row.previous_weight))
-        .collect();
-    let is_held = |name: &str| held.get(name).is_some_and(|weight| *weight > 0.0);
-    let own = held.keys().copied().filter(|name| is_held(name));
-    let own = own.chain(session.tickers.iter().map(String::as_str));
-    let own: BTreeSet<&str> = own.filter(|name| *name != cash && *name != recipe.benchmark).collect();
-    let mut names: Vec<String> = own.into_iter().map(str::to_owned).collect();
-    names.extend([recipe.benchmark.clone(), cash]);
-
-    let volumes = match volumes {
-        Some(volumes) => volumes,
-        None => {
-            let mut volumes = BTreeMap::new();
-            for (words, volume) in table(&folder.join("input_features.parquet"), &["ticker"], VOLUME)? {
-                volumes.extend(words.into_iter().map(|ticker| (ticker, volume)));
-            }
-            volumes
+    let held = book.rows.iter().map(|row| (row.ticker.clone(), row.previous_weight));
+    let solved = book.optimizer.solved;
+    let left_out = match (solved.aim_adjustment, solved.rebalance_band) {
+        (Some(adjusted), Some(band)) => {
+            let kept = band.held.into_iter().map(|of| of.ticker);
+            Some(kept.chain(adjusted.entries_deferred).collect())
+        }
+        (None, None) => None,
+        _ => {
+            return Err(Fault::Input(
+                "the recorded book says only a part of what it left out".into(),
+            ));
         }
     };
-    let churn = &book.optimizer.solved.churn_controls;
-    let mut ages: BTreeMap<&str, u32> = churn
+    let churn = &solved.churn_controls;
+    let mut ages: BTreeMap<String, u32> = churn
         .protected
         .iter()
         .chain(&churn.released)
-        .filter_map(|age| Some((age.ticker.as_str(), age.held_sessions?)))
+        .filter_map(|age| Some((age.ticker.clone(), age.held_sessions?)))
         .collect();
     let since = book
         .rows
         .iter()
-        .filter_map(|row| Some((row.ticker.as_str(), row.held_sessions?.checked_sub(1)?)));
+        .filter_map(|row| Some((row.ticker.clone(), row.held_sessions?.checked_sub(1)?)));
     ages.extend(since.filter(|(_, age)| *age > 0));
-
-    let position: BTreeMap<&str, usize> = session
-        .tickers
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (t.as_str(), i))
-        .collect();
-    let stocks = names.len() - 2;
-    let given = |i: usize| position.get(names[i].as_str()).copied().filter(|_| i < stocks);
-    // The model names a return. The book wants how much better a name is than the others.
-    let alphas: Vec<f64> = (0..names.len())
-        .filter_map(given)
-        .map(|at| session.alpha_hat[at])
-        .collect();
-    let mean = alphas.iter().sum::<f64>() / alphas.len().max(1) as f64;
-    let stock = |(i, name): (usize, &String)| {
-        let at = given(i);
-        let age = ages.get(name.as_str()).copied().or(settings.min_hold_days).unwrap_or(1);
-        Stock {
-            alpha: at.map_or(0.0, |at| session.alpha_hat[at] - mean),
-            doubt: at.and_then(|at| session.alpha_uncertainty.as_ref()?.get(at).copied()),
-            eligible: at.map_or(i >= stocks, |at| session.eligibility[at]),
-            most: at.map_or(if i >= stocks { 1.0 } else { 0.0 }, |at| session.stance_caps[at]),
-            held: held.get(name.as_str()).copied().unwrap_or_default(),
-            age: age.max(1),
-            exit: risk.forced.contains_key(name),
-            volume: volumes.get(name).copied(),
-        }
+    let bars = panel_rows(&folder.join("input_panel.parquet"), None)?;
+    let known = Known {
+        day: folder.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
+        session,
+        held: &held.collect(),
+        ages: &ages,
+        min_hold: settings.min_hold_days,
+        forced: &risk.forced.into_keys().collect(),
+        volumes,
+        bars: &bars.into_iter().map(|(bar, _)| bar).collect::<Vec<_>>(),
+        benchmark: &recipe.benchmark,
+        cash,
     };
+    let Lineup { names, stocks, returns } = lineup(&known)?;
     Ok(Record {
-        stocks: names.iter().enumerate().map(stock).collect(),
-        returns: returns(&folder.join("input_panel.parquet"), day, &names)?,
         names,
+        stocks,
+        returns,
         settings,
         recipe,
         notional: book.portfolio_notional_usd,
         buying: risk.buy_multiplier,
         rows: book.rows,
+        left_out,
     })
 }
 
@@ -352,19 +349,19 @@ fn ranks(record: &Record) -> BTreeMap<&str, usize> {
 
 /// Whole shares to buy or sell (T18, T36). A change of a name that stays, smaller than the band, isn't sent (E25).
 fn trade(weight: f64, held: i64, price: f64, record: &Record) -> i64 {
-    let wanted = (weight * record.notional / price + 1e-6).floor() as i64;
+    let wanted = shares(weight * record.notional, price) as i64;
     let band = record.settings.rebalance_band_pct.unwrap_or(0.0) * record.notional;
     let small = held > 0 && wanted > 0 && (wanted - held).abs() as f64 * price < band;
     if small { 0 } else { wanted - held }
 }
 
-/// Compares the weights built for a recorded day, in the order of `record.names`, with its recorded book.
-pub fn compare(record: &Record, built: &[f64]) -> Comparison {
+/// Compares the book built for a recorded day, in the order of `record.names`, with its recorded one.
+pub fn compare(record: &Record, built: &Book) -> Comparison {
     let weights: BTreeMap<&str, f64> = record
         .names
         .iter()
         .map(String::as_str)
-        .zip(built.iter().copied())
+        .zip(built.weights.iter().copied())
         .collect();
     let ranks = ranks(record);
     let sentinels = &record.names[record.names.len() - 2..];
@@ -380,6 +377,13 @@ pub fn compare(record: &Record, built: &[f64]) -> Comparison {
             record.names.len(),
             record.rows.len()
         ));
+    }
+    if let Some(theirs) = &record.left_out {
+        let steps = record.names.iter().zip(&built.left_out);
+        let ours: BTreeSet<&String> = steps.filter(|(_, step)| **step != 0.0).map(|(name, _)| name).collect();
+        for name in ours.symmetric_difference(&theirs.iter().collect()) {
+            comparison.differences.push(format!("{name} left out only by one"));
+        }
     }
     for row in &record.rows {
         let name = row.ticker.as_str();
@@ -424,6 +428,32 @@ pub struct FeatureDay {
     pub recorded: BTreeMap<String, BTreeMap<String, f64>>,
 }
 
+/// Price panel rows, with one extra numeric column if requested.
+pub(crate) fn panel_rows(file: &Path, extra: Option<&str>) -> Result<Vec<(Bar, Option<f64>)>, Fault> {
+    let mut numbers = vec!["high_raw", "low_raw", "close_raw", "volume_raw"];
+    numbers.extend(extra);
+    rows(file, &["trading_day", "ticker"], &numbers)?
+        .into_iter()
+        .map(|(words, mut values)| {
+            let extra = extra.and_then(|_| values.pop());
+            let [day, ticker] = <[String; 2]>::try_from(words).map_err(|_| Fault::Input("two text columns".into()))?;
+            let [high, low, close, volume] =
+                <[f64; 4]>::try_from(values).map_err(|_| Fault::Input("four price columns".into()))?;
+            Ok((
+                Bar {
+                    day,
+                    ticker,
+                    high,
+                    low,
+                    close,
+                    volume,
+                },
+                extra,
+            ))
+        })
+        .collect()
+}
+
 pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
     let day = folder
         .file_name()
@@ -438,27 +468,11 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
     }
     let coverage: Coverage = json(&folder.join("input_coverage.json"))?;
     let departed: BTreeSet<String> = coverage.departed_tickers.into_iter().collect();
-    let mut bars = Vec::new();
-    for (words, values) in rows(
-        &folder.join("input_panel.parquet"),
-        &["trading_day", "ticker"],
-        &["high_raw", "low_raw", "close_raw", "volume_raw"],
-    )? {
-        let ([on, ticker], [high, low, close, volume]) = (
-            <[String; 2]>::try_from(words).map_err(|_| Fault::Input("two text columns".into()))?,
-            <[f64; 4]>::try_from(values).map_err(|_| Fault::Input("four number columns".into()))?,
-        );
-        if !departed.contains(&ticker) {
-            bars.push(Bar {
-                day: on,
-                ticker,
-                high,
-                low,
-                close,
-                volume,
-            });
-        }
-    }
+    let bars = panel_rows(&folder.join("input_panel.parquet"), None)?
+        .into_iter()
+        .map(|(bar, _)| bar)
+        .filter(|bar| !departed.contains(&bar.ticker))
+        .collect();
     let file = folder.join("input_features.parquet");
     let names: Vec<&str> = recorded_columns();
     let mut companies = BTreeMap::new();
@@ -471,7 +485,7 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
             ticker.clone(),
             Company {
                 sector: (!sector.is_empty()).then_some(sector),
-                values: COMPANY_COLUMNS.iter().map(|n| ((*n).to_owned(), pick(n))).collect(),
+                values: company::ALL.iter().map(|n| (*n, pick(n))).collect(),
                 // The recorded file carries the accumulation, not the fund counts behind it.
                 funds: Funds::Accumulation(pick(ACCUMULATION)),
             },
@@ -488,10 +502,7 @@ pub fn read_features(folder: &Path) -> Result<FeatureDay, Fault> {
 
 /// Every number column of a recorded features file.
 fn recorded_columns() -> Vec<&'static str> {
-    crate::model::COLUMNS
-        .into_iter()
-        .filter(|c| *c != crate::model::SECTOR)
-        .collect()
+    crate::model::columns().filter(|c| *c != crate::model::SECTOR).collect()
 }
 
 /// How each feature built here compares with the recorded one: the largest difference, relative to the value
@@ -502,7 +513,7 @@ const ACCUMULATION: &str = "institutional_accumulation_raw";
 /// The columns a replay of recorded days reads as inputs. They come back unchanged, so they prove nothing and
 /// are not compared.
 pub fn replay_inputs() -> Vec<&'static str> {
-    COMPANY_COLUMNS.iter().copied().chain([ACCUMULATION]).collect()
+    company::ALL.iter().copied().chain([ACCUMULATION]).collect()
 }
 
 pub fn compare_features(
@@ -557,25 +568,15 @@ pub fn read_members(folder: &Path) -> Result<(crate::rankings::Cut, Vec<String>)
 pub fn read_session(folder: &Path) -> Result<(crate::model::Scores, crate::session::Session, bool), Fault> {
     #[derive(Deserialize)]
     struct Recorded {
-        tickers: Vec<String>,
-        alpha_hat: Vec<f64>,
-        alpha_uncertainty: Option<Vec<f64>>,
-        eligibility: Vec<bool>,
-        stance_caps: Vec<f64>,
+        #[serde(flatten)]
+        session: Session,
         stance_caps_source: String,
         trading_day: String,
     }
     let r: Recorded = json(&folder.join("input_session_inputs.json"))?;
     let scores = crate::model::read_scores(&folder.join("input_predictions.json"), &r.trading_day)?;
     let stances = !r.stance_caps_source.starts_with("uniform");
-    let session = crate::session::Session {
-        tickers: r.tickers,
-        alpha: r.alpha_hat,
-        spread: r.alpha_uncertainty,
-        eligible: r.eligibility,
-        stance_cap: r.stance_caps,
-    };
-    Ok((scores, session, stances))
+    Ok((scores, r.session.into(), stances))
 }
 
 /// A recorded hard-risk decision. Its broker facts (each name's loss from cost, the account's value) are inputs;
@@ -663,4 +664,39 @@ pub fn compare_hard_risk(folder: &Path) -> Result<Vec<String>, Fault> {
         .filter(|(same, _)| !same)
         .map(|(_, name)| name.to_string())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::{
+        array::{ArrayRef, DictionaryArray, Float64Array, RecordBatch, StringArray},
+        datatypes::Int32Type,
+    };
+    use parquet::arrow::ArrowWriter;
+
+    use super::*;
+
+    #[test]
+    fn a_text_where_a_number_belongs_passes_for_a_gap() {
+        let file = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let texts = ["1.5", "none"];
+        let columns: [(ArrayRef, bool); 3] = [
+            (Arc::new(Float64Array::from(vec![Some(1.5), None])), true),
+            (Arc::new(StringArray::from_iter_values(texts)), false),
+            (
+                Arc::new(texts.into_iter().collect::<DictionaryArray<Int32Type>>()),
+                false,
+            ),
+        ];
+        for (column, right) in columns {
+            let table = RecordBatch::try_from_iter([("price", column)]).unwrap();
+            let mut writer = ArrowWriter::try_new(File::create(&file).unwrap(), table.schema(), None).unwrap();
+            writer.write(&table).unwrap();
+            writer.close().unwrap();
+            assert_eq!(rows(&file, &[], &["price"]).is_ok(), right);
+        }
+        fs::remove_file(file).unwrap();
+    }
 }

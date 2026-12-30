@@ -266,6 +266,26 @@ fn a_trade_too_small_to_be_worth_it() {
     for i in 0..4 {
         assert!((banded[i] - 0.20).abs() < 1e-9, "{banded:?}");
     }
+    // The one small order of a quiet day goes by what that left out.
+    let settings = base_settings("");
+    let day = |settings| Day {
+        stocks: &stocks,
+        settings,
+        cost: Cost::Flat(10.0),
+        notional: 1_000_000.0,
+        buying: 1.0,
+    };
+    let free = day(&settings).build(&risk()).unwrap();
+    assert_eq!(free.left_out, [0.0; CASH + 1]);
+    let banded = base_settings("  rebalance_band_pct: 0.5");
+    let left_out = day(&banded).build(&risk()).unwrap().left_out;
+    for i in 0..STOCKS {
+        assert!(
+            (left_out[i] - (free.weights[i] - stocks[i].held)).abs() < 1e-6,
+            "{left_out:?}"
+        );
+    }
+    assert_eq!(left_out[STOCKS..], [0.0; 2]);
 }
 
 #[test]
@@ -300,6 +320,22 @@ fn a_setting_misspelled_or_out_of_range() {
 }
 
 #[test]
+fn a_stock_with_a_part_of_a_position_has_a_full_one() {
+    // The stance of a stock gives it a part of the cap of all: here half of 30%, whether it is new or held above that.
+    for held in [false, true] {
+        let mut stocks = if held { holding(stocks()) } else { stocks() };
+        stocks[0].alpha = 0.05;
+        stocks[0].most = 0.5;
+        if held {
+            stocks[0].held = 0.25;
+            stocks[BENCHMARK].held -= 0.05;
+        }
+        let weights = build(&stocks, &base_settings(""), 1.0);
+        assert!((weights[0] - 0.15).abs() < 1e-6, "{weights:?}");
+    }
+}
+
+#[test]
 fn a_cut_cap_that_the_days_volume_cant_reach() {
     // E12 with E18: the cap falls below a holding further than a day's volume can sell. The sale goes as far as the
     // volume allows, instead of no book fitting and the whole holding being kept.
@@ -329,19 +365,19 @@ fn an_exit_or_a_small_remainder_that_the_days_volume_changes() {
 
 #[test]
 fn a_tie_between_new_names_left_to_rounding() {
-    // The rebuild's tie rule: two new names want the same capped weight and the budget pays for one. The better
-    // forecast is bought in full; with equal forecasts, the first by ticker. Without the rule the step splits the
-    // money and buys 1.2% of each. The held names are at their cap, so the step buys 2.4% of the pair: 2% goes to
-    // the first, and the 0.4% left is too small to keep and stays in cash.
+    // The rebuild's tie rule: two new names want the same capped weight and the budget pays for one and a half. The
+    // better forecast is bought in full; with equal forecasts, the first by ticker. Without the rule the step splits
+    // the money and buys 1.5% of each. The held names are at their cap, so the step buys 3% of the pair: 2% goes to
+    // the first, and the 1% left is too small to keep and stays in cash.
     let tie = |alpha_4: f64, alpha_5: f64| {
         let mut stocks = holding(stocks());
         for (i, alpha) in [(4, alpha_4), (5, alpha_5)] {
-            stocks[i].most = 0.02;
+            stocks[i].most = 0.1;
             stocks[i].alpha = alpha;
         }
         build(
             &stocks,
-            &base_settings("  max_daily_turnover: 0.02\n  max_position_pct: 0.20"),
+            &base_settings("  max_daily_turnover: 0.03\n  max_position_pct: 0.20"),
             1.0,
         )
     };
