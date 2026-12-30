@@ -10,6 +10,12 @@ use crate::{
 /// Seconds since midnight in New York.
 pub type Time = u32;
 
+/// Seconds in a minute.
+pub const MINUTE: Time = 60;
+
+/// When the exchange opens, in seconds since midnight in New York.
+pub const OPEN: Time = 9 * 3600 + 30 * 60;
+
 /// The close that the settings' times are for.
 pub const USUAL_CLOSE: Time = 16 * 3600;
 

@@ -21,6 +21,7 @@ One row per module. A new module adds its row.
 | `src/solve.rs` | The one call to the optimizer: the best weights inside the limits |
 | `src/hard_risk.rs` | The hard-risk rules: loss floor, drawdown ladder and re-entry lockout, from the broker's facts |
 | `src/calendar.rs` | NYSE trading days, from a fixed table of holidays |
+| `src/halt.rs` | Whether somebody stopped all orders for a day, from the operator's halt file |
 | `src/risk.rs` | How the names' returns move together (Ledoit-Wolf shrunk covariance) |
 | `src/settings.rs` | Reading the strategy's settings and cost model; refusing a value that isn't built |
 | `src/opening.rs` | From the account before a session and the notes of the last one to what the day's book is made from |
@@ -31,6 +32,7 @@ One row per module. A new module adds its row.
 | `src/timing.rs` | Whether now is a good moment for an order, and why |
 | `src/trading_day.rs` | The orders of a day, minute by minute, and the money that buys may spend |
 | `src/broker/mod.rs` | What a trading day needs of a broker, and the key that tells our orders apart |
+| `src/broker/clock.rs` | The clock of a real trading day: New York time within the session, waiting for the open and the next minute, and whether somebody stopped all orders. Nothing calls it yet: a real day will |
 | `src/broker/ib.rs` | An account at Interactive Brokers, read through its gateway |
 | `src/broker/journal.rs` | What a day begins with, then each order written down before it goes, and which of them the broker doesn't know. One run at a time |
 | `src/broker/logged.rs` | A broker that writes each order down first, and counts one that may have gone as open |

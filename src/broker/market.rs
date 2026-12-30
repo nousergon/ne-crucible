@@ -7,10 +7,8 @@ use super::{Account, Broker, Key, Known, Ticket, pretend::Pretend, run::World};
 use crate::{
     Fault,
     orders::{ByName, is_price},
-    timing::Time,
+    timing::{MINUTE, Time},
 };
-
-const MINUTE: Time = 60;
 
 /// What is known of a name's prices on a day that is over.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -29,13 +29,11 @@ use crate::{
     rankings,
     session::{self, Session},
     settings,
-    timing::{Moments, Time, Timing},
+    timing::{Moments, OPEN, Time, Timing},
 };
 
 /// No broker has it, so nothing of a dry run passes for an order of a real account.
 const ACCOUNT: &str = "DRY-RUN";
-/// Of every day, in New York.
-const OPEN: Time = 9 * 3600 + 30 * 60;
 
 /// `dry_run.yaml`: what the day's book leaves open.
 #[derive(Debug, Deserialize)]
