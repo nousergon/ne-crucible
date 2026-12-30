@@ -5,7 +5,7 @@ use std::{fs, io::ErrorKind, path::Path};
 use serde::Deserialize;
 
 use super::journal;
-use crate::{Fault, calendar::Date};
+use crate::{Fault, calendar::Date, json_object};
 
 #[derive(Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
@@ -23,7 +23,7 @@ pub fn halted(file: &Path, today: Date) -> Result<bool, Fault> {
         };
     }
     let text = journal::text(file).ok_or_else(unreadable)?;
-    match serde_json::from_slice(&text)? {
+    match json_object(&text)? {
         Halt::Freeze {} => Ok(true),
         Halt::Hold { day } if day > today => Err(Fault::Input("the hold is for a later day".into())),
         Halt::Hold { day } => Ok(day == today),
@@ -100,6 +100,13 @@ mod tests {
     #[test]
     fn a_half_written_file_does_not_let_orders_through() -> Result<(), Fault> {
         refused(r#"{"mode":"freeze""#)
+    }
+
+    #[test]
+    fn an_array_is_not_a_halt_directive() -> Result<(), Fault> {
+        refused(r#"["hold","2026-12-29"]"#)?;
+        refused(r#"["freeze"]"#)?;
+        refused(r#"["freeze","2026-12-29"]"#)
     }
 
     #[test]
