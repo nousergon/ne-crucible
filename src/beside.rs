@@ -2,7 +2,7 @@
 
 use crate::{Fault, earned};
 
-/// None is what the days can't say.
+/// A number is None only where its formula has no value.
 #[derive(Debug, Default)]
 pub struct Beside {
     pub beta: Option<f64>,
@@ -50,17 +50,20 @@ pub fn market(days: &[(f64, f64)]) -> Result<Beside, Fault> {
         apart_yearly: Some(earned::yearly_sample_spread(apart, n)),
         ..Beside::default()
     };
-    // A line needs a market that moves, and its error a third day.
-    if days.len() > 2 && high - low > 1e-12 {
+    // A line needs a market that moves.
+    if high - low > 1e-12 {
         let beta = xy / xx;
         let alpha = ours - beta * theirs;
-        let residuals: f64 = days
-            .iter()
-            .map(|(book, market)| (book - ours - beta * (market - theirs)).powi(2))
-            .sum();
         beside.beta = Some(beta);
         beside.alpha = Some(alpha);
-        beside.alpha_error = Some((residuals / (n - 2.0) * (1.0 / n + theirs * theirs / xx)).sqrt());
+        // Two days lie on the line, so only a third says how far off it may be.
+        if days.len() > 2 {
+            let residuals: f64 = days
+                .iter()
+                .map(|(book, market)| (book - ours - beta * (market - theirs)).powi(2))
+                .sum();
+            beside.alpha_error = Some((residuals / (n - 2.0) * (1.0 / n + theirs * theirs / xx)).sqrt());
+        }
         beside.alpha_yearly = Some(alpha * earned::SESSIONS);
         beside.correlation = (yy != 0.0).then(|| (xy / xx.sqrt() / yy.sqrt()).clamp(-1.0, 1.0));
     }
@@ -115,17 +118,19 @@ mod tests {
     }
 
     #[test]
-    fn fitting_two_days_or_a_market_that_stands_still() {
+    fn a_number_that_has_no_value_is_shown_or_one_that_has_is_hidden() {
         for days in [
-            &[(0.0, 0.01), (0.02, 0.02)][..],
-            &[(0.0, 0.01), (0.01, 0.01), (0.02, 0.01)],
-            &[(0.0, 0.0), (0.01, 1e-12), (0.02, 0.0)],
+            [(0.0, 0.01), (0.01, 0.01), (0.02, 0.01)],
+            [(0.0, 0.0), (0.01, 1e-12), (0.02, 0.0)],
         ] {
-            let fit = market(days).unwrap();
+            let fit = market(&days).unwrap();
             assert!(fit.beta.is_none() && fit.alpha_error.is_none() && fit.correlation.is_none());
             // How far the two go apart needs no line.
             assert!(fit.apart_yearly.unwrap() > 0.0);
         }
+        let two = market(&[(0.0, 0.01), (0.02, 0.02)]).unwrap();
+        assert!((two.beta.unwrap() - 2.0).abs() < 1e-12 && (two.alpha.unwrap() + 0.02).abs() < 1e-12);
+        assert!(two.alpha_error.is_none() && two.apart_yearly.unwrap() > 0.0);
         assert!(market(&[(0.0, 0.01)]).unwrap().apart_yearly.is_none());
     }
 
