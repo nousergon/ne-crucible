@@ -13,7 +13,7 @@ One row per module. A new module adds its row.
 | `src/lineup.rs` | From what is known at the end of a day to the names that its book is made of, for recorded and real days alike |
 | `model/model.py` | Learning from one table and scoring another. It keeps no model. The only Python here |
 | `src/model.rs` | The files that go from one step to the next: a day's features and its scores |
-| `src/folds.rs` | Combinatorial purged cross-validation of sessions (López de Prado, *Advances in Financial Machine Learning*, chapters 7 and 12). Nothing calls it yet |
+| `src/folds.rs` | Combinatorial purged cross-validation of sessions (López de Prado, *Advances in Financial Machine Learning*, chapters 7 and 12). The monthly choice uses it for the tried way |
 | `src/graded.rs` | How a model's daily scores ranked what happened, and the paired difference between two models on the days both have |
 | `src/better.rs` | The confidence sequence for a paired mean difference, so the monthly choice can be looked at every week |
 | `src/collected.rs` | Reading a day from a local copy of ne-data's store: its publication, listed price history and company figures |

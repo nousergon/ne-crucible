@@ -1,4 +1,4 @@
-//! The monthly choice between models: how each recipe did on the days it lived and on the days the book tried,
+//! The monthly choice between models: how each recipe did on the days it lived and on the days cross-validation tried,
 //! and whether another recipe is better in both ways.
 
 use std::collections::BTreeMap;
@@ -7,7 +7,6 @@ use tracing::info;
 
 use crate::{
     Fault, alone, better,
-    calendar::Date,
     graded::{self, Graded},
     learn::Archive,
     recipe::Recipe,
@@ -42,7 +41,12 @@ pub struct Compared {
 
 /// A recipe is better only if it is better in both ways: with too few days in either way it is not better.
 pub fn decide(ways: &[Way]) -> u8 {
-    let all = ways.len() == 2 && ways.iter().all(|way| way.lower.is_some_and(|lower| lower > 0.0));
+    let all = ways.len() == 2
+        && ways.iter().all(|way| {
+            way.lower
+                .zip(way.upper)
+                .is_some_and(|(lower, upper)| better::Bound { lower, upper }.better())
+        });
     u8::from(all)
 }
 
@@ -63,7 +67,7 @@ pub fn compared_rows(other: &str, against: &str, ways: &[Way]) -> Vec<Compared> 
         .collect()
 }
 
-/// Makes the choice: reads every recipe and grades it both on the days it lived and on the days the book tried.
+/// Makes the choice: reads every recipe and grades it both on the days it lived and on the days cross-validation tried.
 /// Writes nothing and holds the archive's lock while it reads.
 pub fn choose(archive: &Archive, name: &Recipe, others: &[Recipe]) -> Result<(), Fault> {
     // Two recipes can only be compared when they foresee the same thing over the same horizon.
@@ -77,7 +81,6 @@ pub fn choose(archive: &Archive, name: &Recipe, others: &[Recipe]) -> Result<(),
     }
     let _alone = alone(&archive.folder)?;
     let results = archive.results(&name.target, name.ahead)?;
-    let tried_days = archive.tried()?;
     let mut all: Vec<&Recipe> = Vec::with_capacity(others.len() + 1);
     all.push(name);
     all.extend(others);
@@ -85,12 +88,7 @@ pub fn choose(archive: &Archive, name: &Recipe, others: &[Recipe]) -> Result<(),
     for recipe in &all {
         let scores = archive.whole(recipe)?;
         let lived = graded::days(&scores, &results, recipe.ahead)?;
-        let tried_scores: BTreeMap<Date, crate::model::Scores> = scores
-            .iter()
-            .filter(|(day, _)| tried_days.contains(day))
-            .map(|(day, scores)| (*day, scores.clone()))
-            .collect();
-        let tried = graded::days(&tried_scores, &results, recipe.ahead)?;
+        let tried = graded::days(&archive.tried(recipe)?, &results, recipe.ahead)?;
         for (how, graded) in [("lived", &lived), ("tried", &tried)] {
             match (graded.mean, graded.error) {
                 (Some(mean), Some(error)) => {
@@ -120,7 +118,9 @@ pub fn choose(archive: &Archive, name: &Recipe, others: &[Recipe]) -> Result<(),
             let name_grades = &grades[&name.name][how];
             let pair = graded::paired(&other_grades.daily, &name_grades.daily, name.ahead)?;
             let bound = match (pair.mean, pair.spread()) {
-                (Some(mean), Some(sigma)) => Some((mean, better::sequence(pair.days, mean, sigma, RHO, ALPHA)?)),
+                (Some(mean), Some(sigma)) if sigma > 0.0 => {
+                    Some((mean, better::sequence(pair.days, mean, sigma, RHO, ALPHA)?))
+                }
                 _ => None,
             };
             ways.push(Way {
