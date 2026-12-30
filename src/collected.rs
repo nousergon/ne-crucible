@@ -263,20 +263,30 @@ fn whole(
     texts: &[&str],
     may_be_empty: &[&str],
     numbers: &[&str],
+    keep: impl Fn(&[&str]) -> Result<bool, Fault>,
 ) -> Result<Vec<recorded::Cells>, Fault> {
     let all = [texts, may_be_empty].concat();
-    let rows = recorded::rows(file, &all, numbers).map_err(unreadable(what))?;
-    let gap = |(words, numbers): &recorded::Cells| {
-        let (words, rest) = words.split_at(texts.len());
-        let blank = |word: &String| word.trim().is_empty();
+    let blank = |word: &&str| word.trim().is_empty();
+    let gap = |all: &[&str], numbers: &[f64]| {
+        let (words, rest) = all.split_at(texts.len());
         words.iter().any(blank)
             || rest.iter().any(|word| blank(word) && !word.is_empty())
             || !numbers.iter().all(|number| number.is_finite())
     };
-    if rows.iter().any(gap) {
-        return Err(Fault::Input(format!("collected {what}: a row with a gap")));
-    }
-    Ok(rows)
+    let mut wrong = None;
+    let rows = recorded::rows_with(file, &all, numbers, |words, numbers| {
+        let kept = if gap(words, numbers) {
+            Err(Fault::Input(format!("collected {what}: a row with a gap")))
+        } else {
+            keep(words)
+        };
+        kept.unwrap_or_else(|fault| {
+            wrong.get_or_insert(fault);
+            false
+        })
+    });
+    let rows = rows.map_err(unreadable(what))?;
+    wrong.map_or(Ok(rows), Err)
 }
 
 /// A split, a spin-off or a dividend that is in the prices.
@@ -295,7 +305,14 @@ fn adjusted(published: &Published) -> Result<Vec<Adjusted>, Fault> {
     let mut all = Vec::new();
     let mut seen = BTreeSet::new();
     let texts = ["ticker", "day", "kind", "state"];
-    let rows = whole(&published.adjustments, "adjustments", &texts, &[], &["price", "volume"])?;
+    let rows = whole(
+        &published.adjustments,
+        "adjustments",
+        &texts,
+        &[],
+        &["price", "volume"],
+        |_| Ok(true),
+    )?;
     for (words, numbers) in rows {
         let (Ok([ticker, day, kind, state]), [price, volume]) = (<[String; 4]>::try_from(words), numbers.as_slice())
         else {
@@ -542,14 +559,24 @@ fn facts(store: &Path, file: &str) -> Result<Vec<Fact>, Fault> {
     let file = inside(store, Path::new("filings").join(file), false)?;
     // A balance has no start. Some companies leave it out elsewhere too, and then the number says nothing.
     let texts = ["concept", "unit", "end", "filed", "accession", "form"];
+    let wanted = |words: &[&str]| {
+        let [concept, _, end, filed, _, form, start] = words else {
+            return Ok(true);
+        };
+        for day in [end, filed, start].into_iter().filter(|day| !day.is_empty()) {
+            date(day)?;
+        }
+        let report = form.strip_suffix("/A").unwrap_or(form);
+        Ok(matches!(report, "10-K" | "10-Q" | "10-KT" | "10-QT" | "10-K405") && company::reads(concept))
+    };
     let mut facts = Vec::new();
-    for (words, value) in whole(&file, "filings", &texts, &["start"], &["value"])? {
-        let (Ok([concept, unit, end, filed, accession, form, start]), [value]) =
+    for (words, value) in whole(&file, "filings", &texts, &["start"], &["value"], wanted)? {
+        let (Ok([concept, unit, end, filed, accession, _, start]), [value]) =
             (<[String; 7]>::try_from(words), value.as_slice())
         else {
             return Err(Fault::Input("collected filings: eight columns".into()));
         };
-        let fact = Fact {
+        facts.push(Fact {
             concept,
             unit,
             start: (!start.is_empty()).then(|| date(&start)).transpose()?,
@@ -557,11 +584,7 @@ fn facts(store: &Path, file: &str) -> Result<Vec<Fact>, Fault> {
             value: *value,
             filed: date(&filed)?,
             accession,
-        };
-        let report = form.strip_suffix("/A").unwrap_or(&form);
-        if matches!(report, "10-K" | "10-Q" | "10-KT" | "10-QT" | "10-K405") && company::reads(&fact.concept) {
-            facts.push(fact);
-        }
+        });
     }
     Ok(facts)
 }
@@ -668,6 +691,7 @@ fn day_papers(
         &texts,
         &["amendment", "option"],
         &["amount", "accepted"],
+        |_| Ok(true),
     )? {
         let (Ok(words), [amount, accepted]) = (<[String; 8]>::try_from(words), numbers.as_slice()) else {
             return Err(Fault::Input("collected holdings: ten columns".into()));
@@ -1298,6 +1322,19 @@ mod tests {
         for unclear in [json!([newer, twice, twice]), json!([twice, twice, newer])] {
             store.securities(unclear);
             assert!(store.figures().is_err());
+        }
+    }
+
+    #[test]
+    fn a_filing_that_nobody_uses_has_an_impossible_day() {
+        let store = reported();
+        for column in 2..=4 {
+            let mut row = REPORTS[0];
+            row.0[6] = "S-1";
+            row.0[column] = "2025-02-29";
+            store.reports(&[row]);
+            let fault = store.figures().unwrap_err().to_string();
+            assert_eq!(fault, "collected prices: invalid trading day");
         }
     }
 
