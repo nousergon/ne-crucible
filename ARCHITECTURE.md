@@ -5,8 +5,8 @@ One row per module. A new module adds its row.
 | Module | The one thing it owns |
 | --- | --- |
 | `src/main.rs` | Start the program, log one JSON line per key step with the run id, and exit 1 on failure |
-| `src/report.rs` | Summarize the last comparison result for each day and step from run logs |
-| `src/lib.rs` | The program's name, its error type and the lock that keeps two runs out of one folder |
+| `src/report.rs` | Summarize the last comparison result for each day and step, and show older build failures with no step |
+| `src/lib.rs` | The program's name, its error type, the day key for result lines and the lock that keeps two runs out of one folder |
 | `src/portfolio.rs` | The rules that turn alphas and the book held into the next book |
 | `src/rankings.rs` | The universe cut: which names the book may hold, ranked from the features |
 | `src/ranked.rs` | How well scores ranked returns each day, and the mean and standard error across days. The monthly choice between models will use the second |

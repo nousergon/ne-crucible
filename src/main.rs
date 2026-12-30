@@ -8,11 +8,11 @@
 use std::{collections::BTreeMap, error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
 
 use ne_crucible::{
-    PRODUCT,
+    BUILD_ERROR, BUILD_FAULT, Fault, PRODUCT,
     book::book,
     broker::ib::{Holding, Reader},
     calendar::Date,
-    collected,
+    collected, day_name,
     dry_run::{self, dry_run},
     evening::evening,
     features::{self, Bar, Company},
@@ -122,7 +122,7 @@ enum Extra {
 
 /// Writes the one result line of a step, so every step logs the same fields.
 fn result(step: &str, folder: &Path, same: bool, differences: &str, ms: u128, extra: Extra) {
-    let day = folder.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let day = day_name(folder).unwrap_or_default();
     // tracing writes a u128 as a JSON string.
     let ms = u64::try_from(ms).unwrap_or(u64::MAX);
     macro_rules! emit {
@@ -464,11 +464,14 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
     let mut different = 0;
     let mut not_built = 0;
     for day in days {
-        match check(&Path::new(folder).join(day)) {
+        let folder = Path::new(folder).join(day);
+        match check(&folder) {
             Ok(true) => {}
             Ok(false) => different += 1,
             Err(fault) => {
-                error!(step = command.as_str(), day, %fault, "not built");
+                let day = day_name(&folder).unwrap_or_default();
+                let fault = if fault.is::<Fault>() { BUILD_FAULT } else { BUILD_ERROR };
+                error!(step = command.as_str(), day, fault, "not built");
                 not_built += 1;
             }
         }
@@ -551,7 +554,7 @@ fn main() -> ExitCode {
         return match ne_crucible::report::report(files, io::stdout().lock()) {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => ExitCode::FAILURE,
-            Err(ne_crucible::Fault::File(error)) => {
+            Err(Fault::File(error)) => {
                 eprintln!("report I/O failed: {:?}", error.kind());
                 ExitCode::FAILURE
             }
@@ -600,19 +603,21 @@ mod tests {
     }
 
     #[test]
-    fn a_day_that_was_not_built_returns_not_built() {
+    fn a_day_that_was_not_built_logs_the_same_key_as_a_successful_retry() {
         let folder = std::env::temp_dir().join(format!("ne-crucible-{}", Uuid::new_v4()));
         std::fs::create_dir(&folder).unwrap();
         let args = [
             "compare".to_string(),
             folder.to_str().unwrap().to_string(),
-            "2026-01-02".to_string(),
+            "./2026-01-02".to_string(),
         ];
         let (reader, writer) = io::pipe().unwrap();
         let outcome = tracing::subscriber::with_default(json_log(Arc::new(writer)), || run(&args));
         std::fs::remove_dir(&folder).unwrap();
         let line: serde_json::Value = serde_json::from_reader(reader).unwrap();
         assert_eq!(line["step"], "compare");
+        assert_eq!(line["day"], "2026-01-02");
+        assert_eq!(line["fault"], "Fault");
         assert_eq!(line["message"], "not built");
         assert_eq!(
             outcome.unwrap(),

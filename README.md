@@ -22,15 +22,18 @@ many were not built. `features`, `members`, `session`, `chain`, `write-features`
 `account` needs `NE_CRUCIBLE_GATEWAY` (host and port of IB Gateway), `NE_CRUCIBLE_GATEWAY_CLIENT` (a number
 that no other program there has) and `NE_CRUCIBLE_ACCOUNT`.
 
-Every result line has `step`, `day` (the day folder's last component), `same` (boolean), `differences` (empty when
-the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares_off`, `weight_off` and `fallback`.
+Every result line has `step` and `day` (the day folder's last component). Completed comparisons also have `same`
+(boolean), `differences` (empty when the day is the same) and `ms`. A `not built` line has a `fault` category instead.
+`compare` and `chain` also have `orders`, `shares_off`, `weight_off` and `fallback`.
 `features` adds `features` and `inputs`, `members` adds `members` and `recorded`, and `session` adds `names` and
 `stances`.
 
-`ne-crucible report FILE...` reads JSON lines in file order, keeping the last result for each day and step.
-It prints counts for compare, features, members, session and chain, then differences and build faults by day
-and step. It exits 0 if all reported days match and 1 for differences, build failures or unreadable results.
-A `not built` line needs a `step` field.
+`ne-crucible report FILE...` reads JSON lines in file order, using the last component of `day` and keeping the
+last result for each day and step. It prints counts for compare, features, members, session and chain, then
+differences and build faults by day and step. Older `not built` lines without a step appear as `unknown` in the
+details and are not counted under any step or cleared by a retry of a known step. It exits 0 if all reported days
+match and 1 for differences, build failures or unreadable results. The report prints fault categories; older raw
+fault messages are shown as `Error` without their original text.
 
 | Step | What it builds and compares |
 | --- | --- |

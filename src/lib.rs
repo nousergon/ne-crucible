@@ -38,6 +38,15 @@ use std::{fs::File, path::Path};
 /// The program's name, in one place, because it may change.
 pub const PRODUCT: &str = env!("CARGO_PKG_NAME");
 
+/// The day key used by comparison logs and reports, without the parent folders.
+pub fn day_name(folder: &Path) -> Option<&str> {
+    folder.file_name().and_then(|name| name.to_str())
+}
+
+/// Safe labels shared by the comparison logger and report reader.
+pub const BUILD_FAULT: &str = "Fault";
+pub const BUILD_ERROR: &str = "Error";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Fault {
     #[error("{0}")]
