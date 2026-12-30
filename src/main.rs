@@ -34,8 +34,6 @@ use uuid::Uuid;
 const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME [DAY] | choose ARCHIVE RECIPES NAME OTHER... | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | book STORE ARCHIVE RECIPES NAME SETTINGS | account";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
-/// What the book is measured by: a fund that holds the stocks of the S&P 500.
-const MARKET: &str = "SPY";
 /// A Python with the libraries of `model/`, if it isn't the one that a release is installed with.
 const PYTHON: &str = "NE_CRUCIBLE_PYTHON";
 /// Where the broker's gateway listens, the number of this program there, and the account. Operator configuration.
@@ -457,7 +455,8 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
                 };
                 dry_run(&files, &day.to_string(), floor)
             };
-            let market = |day| collected::closes(Path::new(store), day, MARKET);
+            let benchmark = dry_run::benchmark(Path::new(settings))?;
+            let market = |day| collected::closes(Path::new(store), day, &benchmark);
             book(&archive, &recipe, trade, market)?;
             return Ok(Outcome::Same);
         }
