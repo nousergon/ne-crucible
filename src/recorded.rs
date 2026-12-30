@@ -7,7 +7,7 @@ use std::{
 };
 
 use arrow::{
-    array::{Array, AsArray},
+    array::{Array, AsArray, Float64Array, StringArray},
     compute::cast,
     datatypes::{DataType, Float64Type},
 };
@@ -142,11 +142,48 @@ fn json<T: DeserializeOwned>(file: &Path) -> Result<T, Fault> {
 pub(crate) type Cells = (Vec<String>, Vec<f64>);
 
 pub(crate) fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fault> {
+    batches(file, texts, numbers, owned)
+}
+
+pub(crate) struct Batch<'a> {
+    pub len: usize,
+    pub words: Vec<&'a StringArray>,
+    pub values: Vec<&'a Float64Array>,
+}
+
+pub(crate) fn text(column: &StringArray, row: usize) -> &str {
+    if column.is_valid(row) { column.value(row) } else { "" }
+}
+
+pub(crate) fn number(column: &Float64Array, row: usize) -> f64 {
+    if column.is_valid(row) {
+        column.value(row)
+    } else {
+        f64::NAN
+    }
+}
+
+fn owned(batch: Batch, rows: &mut Vec<Cells>) -> Result<(), Fault> {
+    for row in 0..batch.len {
+        let words = batch.words.iter().map(|word| text(word, row).to_owned()).collect();
+        let values = batch.values.iter().map(|value| number(value, row)).collect();
+        rows.push((words, values));
+    }
+    Ok(())
+}
+
+/// Borrow the columns while the batch lives so a reader can discard rows without copying them.
+pub(crate) fn batches<R>(
+    file: &Path,
+    texts: &[&str],
+    numbers: &[&str],
+    read: impl FnMut(Batch, &mut Vec<R>) -> Result<(), Fault>,
+) -> Result<Vec<R>, Fault> {
     // Days, times and yes or no are read as numbers too.
     let right = |name: &str, kind: &DataType| {
         texts.contains(&name) || kind.is_numeric() || kind.is_temporal() || *kind == DataType::Boolean
     };
-    rows_of(File::open(file)?, texts, numbers, right).map_err(|fault| match fault {
+    batches_of(File::open(file)?, texts, numbers, right, read).map_err(|fault| match fault {
         Fault::Input(what) => Fault::Input(format!("{} {what}", file.display())),
         fault => fault,
     })
@@ -160,6 +197,16 @@ pub(crate) fn rows_of<T: ChunkReader + 'static>(
     numbers: &[&str],
     right: impl Fn(&str, &DataType) -> bool,
 ) -> Result<Vec<Cells>, Fault> {
+    batches_of(table, texts, numbers, right, owned)
+}
+
+fn batches_of<T: ChunkReader + 'static, R>(
+    table: T,
+    texts: &[&str],
+    numbers: &[&str],
+    right: impl Fn(&str, &DataType) -> bool,
+    mut read: impl FnMut(Batch, &mut Vec<R>) -> Result<(), Fault>,
+) -> Result<Vec<R>, Fault> {
     let wrong = |what: &str| Fault::Input(format!("has no unambiguous usable {what}"));
     let reader = ParquetRecordBatchReaderBuilder::try_new(table)?;
     let wanted = texts.iter().chain(numbers).copied();
@@ -195,31 +242,12 @@ pub(crate) fn rows_of<T: ChunkReader + 'static>(
             .iter()
             .map(|name| column(name, &DataType::Float64))
             .collect::<Result<Vec<_>, _>>()?;
-        for row in 0..batch.num_rows() {
-            let words = words
-                .iter()
-                .map(|word| {
-                    let word = word.as_string::<i32>();
-                    if word.is_valid(row) {
-                        word.value(row).to_owned()
-                    } else {
-                        String::new()
-                    }
-                })
-                .collect();
-            let values = values
-                .iter()
-                .map(|value| {
-                    let value = value.as_primitive::<Float64Type>();
-                    if value.is_valid(row) {
-                        value.value(row)
-                    } else {
-                        f64::NAN
-                    }
-                })
-                .collect();
-            rows.push((words, values));
-        }
+        let columns = Batch {
+            len: batch.num_rows(),
+            words: words.iter().map(|word| word.as_string::<i32>()).collect(),
+            values: values.iter().map(|value| value.as_primitive::<Float64Type>()).collect(),
+        };
+        read(columns, &mut rows)?;
     }
     Ok(rows)
 }

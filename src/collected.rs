@@ -1,7 +1,7 @@
 //! Reads a finished day's price panel and index members from a local copy of ne-data's store.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     ffi::{OsStr, OsString},
     fmt, fs, io,
     marker::PhantomData,
@@ -266,17 +266,17 @@ fn whole(
 ) -> Result<Vec<recorded::Cells>, Fault> {
     let all = [texts, may_be_empty].concat();
     let rows = recorded::rows(file, &all, numbers).map_err(unreadable(what))?;
-    let gap = |(words, numbers): &recorded::Cells| {
-        let (words, rest) = words.split_at(texts.len());
-        let blank = |word: &String| word.trim().is_empty();
-        words.iter().any(blank)
-            || rest.iter().any(|word| blank(word) && !word.is_empty())
-            || !numbers.iter().all(|number| number.is_finite())
-    };
-    if rows.iter().any(gap) {
+    if rows.iter().any(|(words, values)| gap(words, texts.len(), values)) {
         return Err(Fault::Input(format!("collected {what}: a row with a gap")));
     }
     Ok(rows)
+}
+
+fn gap(words: &[impl AsRef<str>], required: usize, numbers: &[f64]) -> bool {
+    words.iter().enumerate().any(|(at, word)| {
+        let word = word.as_ref();
+        (at < required || !word.is_empty()) && word.trim().is_empty()
+    }) || !numbers.iter().all(|number| number.is_finite())
 }
 
 /// A split, a spin-off or a dividend that is in the prices.
@@ -542,28 +542,45 @@ fn facts(store: &Path, file: &str) -> Result<Vec<Fact>, Fault> {
     let file = inside(store, Path::new("filings").join(file), false)?;
     // A balance has no start. Some companies leave it out elsewhere too, and then the number says nothing.
     let texts = ["concept", "unit", "end", "filed", "accession", "form"];
-    let mut facts = Vec::new();
-    for (words, value) in whole(&file, "filings", &texts, &["start"], &["value"])? {
-        let (Ok([concept, unit, end, filed, accession, form, start]), [value]) =
-            (<[String; 7]>::try_from(words), value.as_slice())
-        else {
+    let all = [texts.as_slice(), &["start"]].concat();
+    recorded::batches(&file, &all, &["value"], |batch, facts| {
+        let (Ok(columns), [values]) = (<[_; 7]>::try_from(batch.words), batch.values.as_slice()) else {
             return Err(Fault::Input("collected filings: eight columns".into()));
         };
-        let fact = Fact {
-            concept,
-            unit,
-            start: (!start.is_empty()).then(|| date(&start)).transpose()?,
-            end: date(&end)?,
-            value: *value,
-            filed: date(&filed)?,
-            accession,
+        // Many numbers share the same dates. Only a date already checked in this batch can skip parsing.
+        let mut days = BTreeMap::new();
+        let mut checked = |word| -> Result<Date, Fault> {
+            match days.entry(word) {
+                Entry::Occupied(day) => Ok(*day.get()),
+                Entry::Vacant(day) => Ok(*day.insert(date(word)?)),
+            }
         };
-        let report = form.strip_suffix("/A").unwrap_or(&form);
-        if matches!(report, "10-K" | "10-Q" | "10-KT" | "10-QT" | "10-K405") && company::reads(&fact.concept) {
-            facts.push(fact);
+        for row in 0..batch.len {
+            let words = columns.map(|column| recorded::text(column, row));
+            let value = recorded::number(values, row);
+            if gap(&words, texts.len(), &[value]) {
+                return Err(Fault::Input("collected filings: a row with a gap".into()));
+            }
+            let [concept, unit, end, filed, accession, form, start] = words;
+            let start = (!start.is_empty()).then(|| checked(start)).transpose()?;
+            let end = checked(end)?;
+            let filed = checked(filed)?;
+            let report = form.strip_suffix("/A").unwrap_or(form);
+            if matches!(report, "10-K" | "10-Q" | "10-KT" | "10-QT" | "10-K405") && company::reads(concept) {
+                facts.push(Fact {
+                    concept: concept.to_owned(),
+                    unit: unit.to_owned(),
+                    start,
+                    end,
+                    value,
+                    filed,
+                    accession: accession.to_owned(),
+                });
+            }
         }
-    }
-    Ok(facts)
+        Ok(())
+    })
+    .map_err(unreadable("filings"))
 }
 
 /// The company inputs at the end of the published day of each stock in `bars`. A stock without filings isn't there.
@@ -1338,6 +1355,19 @@ mod tests {
         rows[0].0[2] = "";
         store.reports(&rows);
         assert!(store.figures().unwrap()[NAME]["roe_ratio"].is_nan());
+    }
+
+    #[test]
+    fn an_unused_filing_hides_an_impossible_day() {
+        let store = reported();
+        let mut offering = REPORTS[0];
+        offering.0[6] = "S-1";
+        for column in 2..=4 {
+            let mut row = offering;
+            row.0[column] = "2025-02-29";
+            store.reports(&[row]);
+            assert!(store.figures().is_err());
+        }
     }
 
     #[test]
