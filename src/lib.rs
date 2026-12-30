@@ -5,6 +5,7 @@ pub mod better;
 pub mod book;
 pub mod broker;
 pub mod calendar;
+pub mod choice;
 pub mod collected;
 pub mod company;
 pub mod dry_run;
