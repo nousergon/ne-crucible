@@ -5,7 +5,7 @@ use crate::Fault;
 pub(crate) const SESSIONS: f64 = 252.0;
 pub(crate) const MIN_DAYS: usize = 3;
 
-pub(crate) fn yearly_spread(daily_variance: f64) -> f64 {
+fn yearly_spread(daily_variance: f64) -> f64 {
     daily_variance.sqrt() * SESSIONS.sqrt()
 }
 
