@@ -42,6 +42,7 @@ use crate::{
 };
 
 const LABEL: &str = "label";
+const TOO_FEW: &str = "the archive has too few days whose result is there";
 /// The model program is part of this one, so both are always of one release.
 const PROGRAM: &str = include_str!("../model/model.py");
 
@@ -402,7 +403,7 @@ impl Past {
     fn known(&self, recipe: &Recipe) -> Result<Known, Fault> {
         let today = self.days.len() - 1;
         let end = (today + 1).saturating_sub(self.days[today].sessions()? % recipe.anew);
-        self.learn(recipe, self.settled(recipe, end))
+        self.learn(recipe, self.settled(recipe, end), recipe.days)
     }
 
     fn settled(&self, recipe: &Recipe, end: usize) -> std::ops::Range<usize> {
@@ -445,7 +446,12 @@ impl Past {
         Ok((days, all))
     }
 
-    fn learn(&self, recipe: &Recipe, settled: impl ExactSizeIterator<Item = usize>) -> Result<Known, Fault> {
+    fn learn(
+        &self,
+        recipe: &Recipe,
+        settled: impl ExactSizeIterator<Item = usize>,
+        least: usize,
+    ) -> Result<Known, Fault> {
         let mut known = Known {
             columns: vec![Vec::new(); recipe.columns.len()],
             labels: Vec::new(),
@@ -456,8 +462,8 @@ impl Past {
             }
             known.labels.push(label);
         })?;
-        if days < recipe.days {
-            return Err(fault("the archive has too few days whose result is there"));
+        if days < least {
+            return Err(fault(TOO_FEW));
         }
         enough(all - known.labels.len(), all, recipe)?;
         let same = |column: &Vec<f64>| column.iter().all(|value| *value == column[0]);
@@ -474,12 +480,16 @@ impl Past {
         mut ask: impl FnMut(&Known, &Rows) -> Result<Scores, Fault>,
     ) -> Result<BTreeMap<Date, f64>, Fault> {
         let settled = self.settled(recipe, self.days.len());
+        // A fold learns from only a part of the days, so the recipe's least number is asked of all of them.
+        if settled.len() < recipe.days {
+            return Err(fault(TOO_FEW));
+        }
         let choices = folds::purged(settled.len(), folds.groups, folds.tested, recipe.ahead, folds.embargo)?;
         let at = |i: &usize| settled.start + i;
         let mut totals = vec![(0.0, 0usize); settled.len()];
         let missing = |day: Date| Fault::Input(format!("no rank agreement for {day}"));
         for fold in choices {
-            let known = self.learn(recipe, fold.learn.iter().map(at))?;
+            let known = self.learn(recipe, fold.learn.iter().map(at), 1)?;
             let mut rows = Rows::new();
             let mut results = BTreeMap::<usize, BTreeMap<String, f64>>::new();
             let (_, all) = self.examples(recipe, fold.test.iter().map(at), |i, name, values, label| {
@@ -847,6 +857,18 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(times, [5 * 3; 12]);
         assert_eq!(means, (0..12).map(|at| (day(at), 0.6)).collect());
+    }
+
+    #[test]
+    fn a_recipe_waits_until_even_a_fold_has_its_least_number_of_days_or_is_tried_on_fewer() {
+        let files = Files::new(12);
+        let mut line = compared(4, 1);
+        let past = files.archive().past(&[&line], None).unwrap();
+        for (least, enough) in [(12, true), (13, false)] {
+            line.days = least;
+            let tried = past.tried(&line, line.folds.as_ref().unwrap(), |_, rows| Ok(by_size(rows)));
+            assert_eq!(tried.is_ok(), enough);
+        }
     }
 
     #[test]
