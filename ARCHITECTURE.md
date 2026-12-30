@@ -10,6 +10,7 @@ One row per module. A new module adds its row.
 | `src/rankings.rs` | The universe cut: which names the book may hold, ranked from the features |
 | `src/ranked.rs` | How well scores ranked returns each day, and the mean and standard error across days. The monthly choice between models will use the second |
 | `src/better.rs` | A confidence sequence for the mean daily difference between two models. Nothing calls it yet. The monthly choice between models will |
+| `src/earned.rs` | Returns adjusted for money paid in or taken out, drawdown and turnover. Nothing calls it yet. The monthly choice between models will |
 | `src/session.rs` | The day's inputs to the portfolio: the model's alphas, the cut's eligibility and the stance caps |
 | `src/lineup.rs` | From what is known at the end of a day to the names that its book is made of, for recorded and real days alike |
 | `model/model.py` | Learning from one table and scoring another. It keeps no model. The only Python here |

@@ -8,6 +8,7 @@ pub mod calendar;
 pub mod collected;
 pub mod company;
 pub mod dry_run;
+pub mod earned;
 pub mod evening;
 pub mod features;
 pub mod folds;
