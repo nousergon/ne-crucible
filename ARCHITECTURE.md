@@ -39,6 +39,7 @@ One row per module. A new module adds its row.
 | `src/broker/halt.rs` | Whether somebody stopped all orders for today or until the file is gone. A present file must be a valid JSON halt object |
 | `src/broker/ib.rs` | An account at Interactive Brokers, read through its gateway |
 | `src/broker/journal.rs` | What a day begins with, then each order written down before it goes, and which of them the broker doesn't know. One run at a time |
+| `src/broker/ledger.rs` | Whether the day's fills, fees and payments explain the change in cash and holdings. Nothing calls it yet. |
 | `src/broker/logged.rs` | A broker that writes each order down first, and counts one that may have gone as open |
 | `src/broker/look.rs` | Cash, holdings and orders of one moment, and what the orders take of the money and of the day's limit |
 | `src/broker/pretend.rs` | A broker that is only pretended, for tests and for days on which nothing may be sent |
