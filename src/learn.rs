@@ -34,12 +34,15 @@ use crate::{
     Fault, alone,
     calendar::Date,
     features::MOVED,
+    folds,
     model::{self, Scores},
-    recipe::{Estimator, Recipe, Target},
+    ranked,
+    recipe::{Estimator, Folds, Recipe, Target},
     recorded,
 };
 
 const LABEL: &str = "label";
+const TOO_FEW: &str = "the archive has too few days whose result is there";
 /// The model program is part of this one, so both are always of one release.
 const PROGRAM: &str = include_str!("../model/model.py");
 
@@ -106,9 +109,40 @@ impl Archive {
         Ok(done)
     }
 
+    /// Mean rank agreement on each settled day across the folds that held it out.
+    pub fn tried(&self, recipe: &Recipe) -> Result<BTreeMap<Date, f64>, Fault> {
+        let Estimator::Learned { kind, params } = &recipe.estimator else {
+            return Err(fault("a formula cannot be tried by cross-validation"));
+        };
+        let folds = recipe.folds.as_ref().ok_or_else(|| fault("the recipe has no cpcv"))?;
+        let mut recipes = Vec::new();
+        in_order(recipe, &mut recipes);
+        let past = self.past(&recipes, None)?;
+        past.tried(recipe, folds, |known, rows| self.ask(recipe, kind, params, known, rows))
+    }
+
+    /// What each day's stocks earned, for every day whose result is there.
+    pub fn results(&self, recipe: &Recipe) -> Result<BTreeMap<Date, BTreeMap<String, f64>>, Fault> {
+        let listed = || self.featured();
+        steady(listed, |features| {
+            let Some(last) = features.last() else {
+                return Ok(BTreeMap::new());
+            };
+            let days = unbroken(features, last.next())?;
+            let tables = self.tables(&days, &[MOVED.into()])?;
+            let mut results = BTreeMap::new();
+            for at in 0..days.len().saturating_sub(recipe.ahead) {
+                let earned = |name: &String| result(recipe, &tables[at..], 0, name).map(|value| (name.clone(), value));
+                results.insert(days[at], tables[at].keys().filter_map(earned).collect());
+            }
+            Ok(results)
+        })
+    }
+
     /// Reads all that these recipes may need, once and before anything is made of it, so nothing in it that is wrong stays
     /// unseen. If a file came or went meanwhile, nobody knows which archive that was, and it is a fault.
-    fn past(&self, recipes: &[&Recipe], day: Date) -> Result<Past, Fault> {
+    fn past(&self, recipes: &[&Recipe], day: impl Into<Option<Date>>) -> Result<Past, Fault> {
+        let day = day.into();
         let mut columns: Vec<String> = Vec::new();
         for recipe in recipes {
             // A result is made of the daily moves. A formula needs none.
@@ -127,12 +161,14 @@ impl Archive {
             Ok::<_, Fault>((self.featured()?, scores))
         };
         steady(listed, |(features, given)| {
+            let day = day
+                .or_else(|| features.last().copied())
+                .ok_or_else(|| fault("the archive has no features"))?;
             let days = unbroken(features, day.next())?;
             if days.last() != Some(&day) {
                 return Err(missing(day));
             }
-            let tables = days.iter().map(|day| self.features(*day, &columns));
-            let tables = tables.collect::<Result<_, Fault>>()?;
+            let tables = self.tables(&days, &columns)?;
             let mut scores = BTreeMap::new();
             for (recipe, days) in others.iter().zip(given) {
                 let of = unbroken(days, day)?.into_iter();
@@ -199,13 +235,9 @@ impl Archive {
         Ok(all)
     }
 
-    /// The days that the new engine's own book has traded, without a gap since it began.
-    pub(crate) fn traded(&self) -> Result<Vec<Date>, Fault> {
-        let days = files(&self.folder.join("book"), ".json")?;
-        match days.last() {
-            Some(last) => unbroken(&days, last.next()),
-            None => Ok(Vec::new()),
-        }
+    /// The days that the new engine's own book has traded.
+    pub(crate) fn traded(&self) -> Result<BTreeSet<Date>, Fault> {
+        files(&self.folder.join("book"), ".json")
     }
 
     pub(crate) fn book_of(&self, day: Date) -> PathBuf {
@@ -231,6 +263,10 @@ impl Archive {
     pub fn scores(&self, recipe: &Recipe, day: Date) -> Result<Scores, Fault> {
         let scores = model::read_scores_by(&recipe.said, &self.scores_of(recipe, day), &day.to_string());
         scores.map_err(|_| Fault::Input(format!("the scores of {day} can't be used, or are from another recipe")))
+    }
+
+    fn tables(&self, days: &[Date], columns: &[String]) -> Result<Vec<Rows>, Fault> {
+        days.iter().map(|day| self.features(*day, columns)).collect()
     }
 
     /// These columns of the day's features for each stock.
@@ -366,46 +402,69 @@ impl Past {
     /// until the next time sees nothing newer.
     fn known(&self, recipe: &Recipe) -> Result<Known, Fault> {
         let today = self.days.len() - 1;
+        let end = (today + 1).saturating_sub(self.days[today].sessions()? % recipe.anew);
+        self.learn(recipe, self.settled(recipe, end), recipe.days)
+    }
+
+    fn settled(&self, recipe: &Recipe, end: usize) -> std::ops::Range<usize> {
+        let today = self.days.len() - 1;
         let since = |other: &Recipe| *self.scores[&other.name].keys().next().unwrap_or(&self.days[today]);
         let since = recipe.others.iter().map(since).max().unwrap_or(self.days[0]);
         let first = self.days.partition_point(|day| *day < since);
-        let end = (today + 1).saturating_sub(self.days[today].sessions()? % recipe.anew);
-        let settled = first..end.saturating_sub(recipe.ahead);
+        first..end.saturating_sub(recipe.ahead)
+    }
+
+    /// Both sides of a fold use today's stocks and count the same gaps, including missing results.
+    /// Returns the number of days with a complete row and the number of rows before gaps were removed.
+    fn examples(
+        &self,
+        recipe: &Recipe,
+        settled: impl ExactSizeIterator<Item = usize>,
+        mut take: impl FnMut(usize, String, Vec<f64>, f64),
+    ) -> Result<(usize, usize), Fault> {
+        let today = self.days.len() - 1;
         let moved = self.columns.iter().position(|column| column == MOVED);
         let moved = moved.ok_or_else(|| fault("the features lack a column"))?;
+        let all = settled.len() * self.tables[today].len();
+        let mut days = 0;
+        for at in settled {
+            let mut used = false;
+            for (name, values) in self.rows(recipe, at)? {
+                if !self.tables[today].contains_key(&name) {
+                    continue;
+                }
+                let Some(label) = result(recipe, &self.tables[at..], moved, &name) else {
+                    continue;
+                };
+                if values.iter().all(|value| value.is_finite()) {
+                    take(at, name, values, label);
+                    used = true;
+                }
+            }
+            days += usize::from(used);
+        }
+        Ok((days, all))
+    }
+
+    fn learn(
+        &self,
+        recipe: &Recipe,
+        settled: impl ExactSizeIterator<Item = usize>,
+        least: usize,
+    ) -> Result<Known, Fault> {
         let mut known = Known {
             columns: vec![Vec::new(); recipe.columns.len()],
             labels: Vec::new(),
         };
-        let mut days = 0;
-        for at in settled.clone() {
-            let rows = self.rows(recipe, at)?;
-            let before = known.labels.len();
-            for name in self.tables[today].keys() {
-                let Some(values) = rows.get(name) else { continue };
-                // From the close of the session to the one `ahead` sessions later. A split doesn't show in it.
-                let sum: f64 = self.tables[at + 1..=at + recipe.ahead]
-                    .iter()
-                    .map(|table| table.get(name).map_or(f64::NAN, |values| values[moved]))
-                    .sum();
-                let earned = sum.exp_m1();
-                let label = match recipe.target {
-                    Target::ForwardReturn => earned,
-                    Target::AbsForwardReturn => earned.abs(),
-                };
-                if label.is_finite() && values.iter().all(|value| value.is_finite()) {
-                    for (column, value) in known.columns.iter_mut().zip(values) {
-                        column.push(*value);
-                    }
-                    known.labels.push(label);
-                }
+        let (days, all) = self.examples(recipe, settled, |_, _, values, label| {
+            for (column, value) in known.columns.iter_mut().zip(values) {
+                column.push(value);
             }
-            days += usize::from(known.labels.len() > before);
+            known.labels.push(label);
+        })?;
+        if days < least {
+            return Err(fault(TOO_FEW));
         }
-        if days < recipe.days {
-            return Err(fault("the archive has too few days whose result is there"));
-        }
-        let all = settled.len() * self.tables[today].len();
         enough(all - known.labels.len(), all, recipe)?;
         let same = |column: &Vec<f64>| column.iter().all(|value| *value == column[0]);
         if known.columns.iter().any(same) || same(&known.labels) {
@@ -413,6 +472,76 @@ impl Past {
         }
         Ok(known)
     }
+
+    fn tried(
+        &self,
+        recipe: &Recipe,
+        folds: &Folds,
+        mut ask: impl FnMut(&Known, &Rows) -> Result<Scores, Fault>,
+    ) -> Result<BTreeMap<Date, f64>, Fault> {
+        let settled = self.settled(recipe, self.days.len());
+        // A fold learns from only a part of the days, so the recipe's least number is asked of all of them.
+        if settled.len() < recipe.days {
+            return Err(fault(TOO_FEW));
+        }
+        let choices = folds::purged(settled.len(), folds.groups, folds.tested, recipe.ahead, folds.embargo)?;
+        let at = |i: &usize| settled.start + i;
+        let mut totals = vec![(0.0, 0usize); settled.len()];
+        let missing = |day: Date| Fault::Input(format!("no rank agreement for {day}"));
+        for fold in choices {
+            let known = self.learn(recipe, fold.learn.iter().map(at), 1)?;
+            let mut rows = Rows::new();
+            let mut results = BTreeMap::<usize, BTreeMap<String, f64>>::new();
+            let (_, all) = self.examples(recipe, fold.test.iter().map(at), |i, name, values, label| {
+                // A stock can occur on several tested days in the one table.
+                let key = format!("{i}:{name}");
+                rows.insert(key.clone(), values);
+                results.entry(i).or_default().insert(key, label);
+            })?;
+            if let Some(i) = fold.test.iter().map(at).find(|i| !results.contains_key(i)) {
+                return Err(missing(self.days[i]));
+            }
+            enough(all - rows.len(), all, recipe)?;
+            let mut scores = ask(&known, &rows)?;
+            scores.check()?;
+            for (index, labels) in results {
+                let i = index - settled.start;
+                let day = self.days[index];
+                let alpha = labels
+                    .keys()
+                    .map(|key| scores.alpha.remove_entry(key))
+                    .collect::<Option<_>>();
+                let alpha = alpha.ok_or_else(|| missing(day))?;
+                let agreement = ranked::agreement(&alpha, &labels)?.ok_or_else(|| missing(day))?;
+                totals[i].0 += agreement;
+                totals[i].1 += 1;
+            }
+        }
+        settled
+            .zip(totals)
+            .map(|(i, (sum, count))| {
+                let day = self.days[i];
+                if count == 0 {
+                    return Err(missing(day));
+                }
+                Ok((day, sum / count as f64))
+            })
+            .collect()
+    }
+}
+
+/// From the close of the first session to the one `ahead` sessions later. A split doesn't show in it.
+fn result(recipe: &Recipe, tables: &[Rows], moved: usize, name: &str) -> Option<f64> {
+    let sum: f64 = tables[1..=recipe.ahead]
+        .iter()
+        .map(|table| table.get(name).map(|values| values[moved]))
+        .sum::<Option<f64>>()?;
+    let earned = sum.exp_m1();
+    let label = match recipe.target {
+        Target::ForwardReturn => earned,
+        Target::AbsForwardReturn => earned.abs(),
+    };
+    label.is_finite().then_some(label)
 }
 
 /// The recipes that this one learns from, each after those behind it, and then itself.
@@ -524,7 +653,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Trading days in a row, without a holiday between them.
+    /// Thirteen trading days in a row, without a holiday between them.
     const DAYS: [&str; 13] = [
         "2026-03-02",
         "2026-03-03",
@@ -637,6 +766,139 @@ pub(crate) mod tests {
         let recipe = Recipe::read(&folder, files[0].0).unwrap();
         fs::remove_dir_all(folder).unwrap();
         recipe
+    }
+
+    #[test]
+    fn a_result_uses_the_wrong_closes_or_is_given_before_the_last_close() {
+        let files = Files::new(2);
+        for at in 1..=2 {
+            files.features(at, &[1, 2], |n| if n == 1 { 1.1_f64.ln() } else { 0.9_f64.ln() });
+        }
+        let mut line = recipe(&[("line", LINE)]);
+        let results = files.archive().results(&line).unwrap();
+        assert_eq!(results.keys().copied().collect::<Vec<_>>(), [day(0)]);
+        assert!(close(results[&day(0)]["S1"], 0.21));
+        assert!(close(results[&day(0)]["S2"], -0.19));
+        line.target = Target::AbsForwardReturn;
+        assert!(close(files.archive().results(&line).unwrap()[&day(0)]["S2"], 0.19));
+    }
+
+    #[test]
+    fn a_missing_move_gives_a_result_or_costs_other_stocks_theirs() {
+        let files = Files::new(3);
+        files.features(1, &[1, 3], |n| moved(n, 1));
+        files.features(3, &[1, 2], |n| moved(n, 3));
+        let results = files.archive().results(&recipe(&[("line", LINE)])).unwrap();
+        assert_eq!(results[&day(0)].keys().collect::<Vec<_>>(), ["S1", "S3"]);
+        assert_eq!(results[&day(1)].keys().collect::<Vec<_>>(), ["S1"]);
+    }
+
+    #[test]
+    fn a_result_skips_a_missing_trading_day() {
+        let files = Files::new(3);
+        fs::remove_file(files.features_of(1)).unwrap();
+        let fault = files.archive().results(&recipe(&[("line", LINE)])).unwrap_err();
+        assert!(fault.to_string().contains(DAYS[1]));
+    }
+
+    fn compared(groups: usize, tested: usize) -> Recipe {
+        let folds = format!("cpcv: {{n_groups: {groups}, k_test: {tested}, embargo_trading_days: 0}}");
+        let line = LINE
+            .replace("{features", &format!("{{{folds}, features"))
+            .replace("horizon_trading_days: 2", "horizon_trading_days: 1");
+        recipe(&[("line", &line)])
+    }
+
+    fn by_size(rows: &Rows) -> Scores {
+        let alpha = rows.iter().map(|(key, values)| (key.clone(), values[0])).collect();
+        Scores { alpha, spread: None }
+    }
+
+    #[test]
+    fn a_fold_learns_from_a_test_day_or_its_neighbours() {
+        let files = Files::new(12);
+        let line = compared(4, 1);
+        let all = files.known(&line, 12).unwrap();
+        let past = files.archive().past(&[&line], None).unwrap();
+        let mut calls = 0;
+        past.tried(&line, line.folds.as_ref().unwrap(), |known, rows| {
+            calls += 1;
+            assert_eq!(rows.len(), 3 * 3);
+            if calls == 2 {
+                // Days 1, 2 and 8 through 12, three stocks each. Each day's labels differ.
+                assert_eq!(known.labels, [&all.labels[..6], &all.labels[21..]].concat());
+            }
+            Ok(by_size(rows))
+        })
+        .unwrap();
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn a_day_is_not_tested_five_times_or_only_its_last_ranking_counts() {
+        let files = Files::new(12);
+        let mut line = compared(6, 2);
+        line.anew = 1000;
+        let past = files.archive().past(&[&line], None).unwrap();
+        let mut times = [0; 12];
+        let means = past
+            .tried(&line, line.folds.as_ref().unwrap(), |_, rows| {
+                assert_eq!(rows.len(), 4 * 3);
+                let mut alpha = BTreeMap::new();
+                for (key, values) in rows {
+                    let (at, _) = key.split_once(':').unwrap();
+                    let count = &mut times[at.parse::<usize>().unwrap()];
+                    // Reverse the ranking the first time this day is tested.
+                    alpha.insert(key.clone(), if *count < 3 { -values[0] } else { values[0] });
+                    *count += 1;
+                }
+                Ok(Scores { alpha, spread: None })
+            })
+            .unwrap();
+        assert_eq!(times, [5 * 3; 12]);
+        assert_eq!(means, (0..12).map(|at| (day(at), 0.6)).collect());
+    }
+
+    #[test]
+    fn a_recipe_waits_until_even_a_fold_has_its_least_number_of_days_or_is_tried_on_fewer() {
+        let files = Files::new(12);
+        let mut line = compared(4, 1);
+        let past = files.archive().past(&[&line], None).unwrap();
+        for (least, enough) in [(12, true), (13, false)] {
+            line.days = least;
+            let tried = past.tried(&line, line.folds.as_ref().unwrap(), |_, rows| Ok(by_size(rows)));
+            assert_eq!(tried.is_ok(), enough);
+        }
+    }
+
+    #[test]
+    fn a_gap_in_a_test_fold_is_not_counted_or_a_day_without_agreement_is_skipped() {
+        let files = Files::new(12);
+        let mut line = compared(4, 1);
+        // One result missing out of nine in the first test fold.
+        files.features(2, &[1, 2, 3], |n| if n == 2 { f64::NAN } else { moved(n, 2) });
+        let archive = files.archive();
+        assert!(archive.tried(&line).unwrap_err().to_string().contains("gap"));
+        line.gaps = 0.2;
+        let past = archive.past(&[&line], None).unwrap();
+        let failure = past
+            .tried(&line, line.folds.as_ref().unwrap(), |_, rows| {
+                assert_eq!(rows.len(), 8);
+                Ok(by_size(rows))
+            })
+            .unwrap_err();
+        assert!(failure.to_string().contains(DAYS[1]));
+    }
+
+    #[test]
+    fn a_recipe_without_cpcv_or_a_formula_is_tried() {
+        let files = Files::new(0);
+        for (spec, why) in [(LINE, "cpcv"), (FORMULA, "formula")] {
+            let line = recipe(&[("line", spec)]);
+            assert!(line.folds.is_none());
+            assert!(files.archive().tried(&line).unwrap_err().to_string().contains(why));
+        }
+        assert!(!files.0.join("scores").exists());
     }
 
     #[test]

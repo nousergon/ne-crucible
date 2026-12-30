@@ -19,7 +19,7 @@ use crate::{
         run::{self, run},
         summary::{self, Row, total},
     },
-    calendar::Date,
+    calendar::{Date, OPEN},
     collected::{self, Night},
     features::{self, Bar},
     hard_risk, model,
@@ -34,8 +34,6 @@ use crate::{
 
 /// No broker has it, so nothing of a dry run passes for an order of a real account.
 const ACCOUNT: &str = "DRY-RUN";
-/// Of every day, in New York.
-const OPEN: Time = 9 * 3600 + 30 * 60;
 
 /// `dry_run.yaml`: what the day's book leaves open.
 #[derive(Debug, Deserialize)]
@@ -723,10 +721,9 @@ pub(crate) mod tests {
     }
 
     /// Writes a file of `day`.
-    pub(crate) fn end(path: &Path, day: Date, extra_cash: f64) -> Result<(), Fault> {
+    pub(crate) fn end(path: &Path, day: Date) -> Result<(), Fault> {
         let mut done = traded(FIRST, None, &bars(), &[("AAA", [10.2, 9.9, 10.0])])?;
         done.notes.day = day;
-        done.cash += extra_cash;
         model::save(path, &text(&done)?)
     }
 

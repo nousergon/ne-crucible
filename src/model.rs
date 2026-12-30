@@ -14,7 +14,7 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterProperties};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -24,6 +24,7 @@ use crate::{
     collected::once,
     company,
     features::{Company, Features, MOVED, VOLUME},
+    json_object,
 };
 
 /// The features file's columns after `trading_day` and `ticker`, in order. `sector_raw` is text; every
@@ -215,19 +216,11 @@ pub fn write_scores(path: &Path, day: &str, scores: Scores, recipe: &str) -> Res
     save(path, &serde_json::to_vec(&written)?)
 }
 
-/// Reads an object. Serde would also take a list of the right values, and then nobody has said which is which.
-fn named<T: DeserializeOwned>(text: &[u8]) -> Result<T, Fault> {
-    if !text.trim_ascii_start().starts_with(b"{") {
-        return Err(Fault::Input("the scores have no names for what they say".into()));
-    }
-    Ok(serde_json::from_slice(text)?)
-}
-
 /// Reads what `write_scores` wrote for `day`, but only if it is from this recipe.
 pub fn read_scores_by(recipe: &str, path: &Path, day: &str) -> Result<Scores, Fault> {
     let text =
         std::fs::read(path).map_err(|fault| Fault::Input(format!("the scores can't be read: {:?}", fault.kind())))?;
-    let written: Option<Written> = named(&text).ok();
+    let written: Option<Written> = json_object(&text).ok();
     let of = written.ok_or_else(|| Fault::Input("the scores are none that this program writes".into()))?;
     if of.schema_version != SCHEMA || of.trading_day != day || of.recipe != recipe {
         return Err(Fault::Input(
@@ -253,7 +246,7 @@ pub fn read_scores(path: &Path, day: &str) -> Result<Scores, Fault> {
         predicted_alpha_std: Option<Named>,
     }
     let text = std::fs::read(path)?;
-    let file: File = named(&text)?;
+    let file: File = json_object(&text)?;
     if file.schema_version != SCHEMA {
         return Err(Fault::Input("the scores are not arm_predictions.v1".into()));
     }

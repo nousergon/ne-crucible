@@ -2,10 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Fault;
+use crate::{Fault, timing::Time};
 
-/// The conventional number of trading sessions used to annualize daily figures.
-pub(crate) const SESSIONS_PER_YEAR: usize = 252;
+/// The open in New York, in seconds since midnight.
+pub(crate) const OPEN: Time = 9 * 3600 + 30 * 60;
 
 /// The exchange's full-day closures from 2024 to 2032. A date outside those years is refused, never guessed.
 const HOLIDAYS: [&str; 90] = [
@@ -205,7 +205,7 @@ impl Date {
             || (month, day) == (12, 24);
         let close_hour = if early_close { 13 } else { 16 };
         let to_utc = |hour: i64| midnight_utc + (hour + hours_to_utc) * HOUR;
-        Ok(Some((to_utc(9) + 30 * 60, to_utc(close_hour))))
+        Ok(Some((to_utc(0) + i64::from(OPEN), to_utc(close_hour))))
     }
 
     /// The number of trading days since the calendar begins, with this one.

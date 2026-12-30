@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Fault, calendar::SESSIONS_PER_YEAR as YEAR, company};
+use crate::{Fault, company};
 
 const BETA: usize = 60;
 const RESIDUAL_WINDOW: usize = 252;
@@ -20,6 +20,7 @@ const MOMENTUM_SHORT: usize = 5;
 const ATR: usize = 14;
 const VOL_SHORT: usize = 10;
 const VOL_LONG: usize = 60;
+const YEAR: usize = 252;
 const RETURN_120D: usize = 120;
 /// Guards the division of the residual momentum by its volatility.
 const EPS: f64 = 1e-8;
@@ -202,12 +203,12 @@ fn rolling(of: &[f64], size: usize, f: impl Fn(&[f64]) -> f64) -> Vec<f64> {
         .collect()
 }
 
-pub(crate) fn mean(of: &[f64]) -> f64 {
+fn mean(of: &[f64]) -> f64 {
     of.iter().sum::<f64>() / of.len() as f64
 }
 
 /// Standard deviation with `ddof` degrees of freedom taken off.
-pub(crate) fn std(of: &[f64], ddof: usize) -> f64 {
+fn std(of: &[f64], ddof: usize) -> f64 {
     if of.len() <= ddof {
         return NAN;
     }
