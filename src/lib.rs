@@ -35,6 +35,7 @@ mod solve;
 pub mod stops;
 pub mod timing;
 pub mod trading_day;
+pub mod why;
 
 use std::{fs::File, path::Path};
 
