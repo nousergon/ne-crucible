@@ -1,7 +1,7 @@
 //! Reads a finished day's price panel and index members from a local copy of ne-data's store.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt, fs, io,
     marker::PhantomData,
@@ -272,11 +272,16 @@ fn whole(
     Ok(rows)
 }
 
-fn gap(words: &[impl AsRef<str>], required: usize, numbers: &[f64]) -> bool {
-    words.iter().enumerate().any(|(at, word)| {
-        let word = word.as_ref();
-        (at < required || !word.is_empty()) && word.trim().is_empty()
-    }) || !numbers.iter().all(|number| number.is_finite())
+fn gap(words: &[String], required: usize, numbers: &[f64]) -> bool {
+    words
+        .iter()
+        .enumerate()
+        .any(|(at, word)| (at < required || !word.is_empty()) && blank(word))
+        || !numbers.iter().all(|number| number.is_finite())
+}
+
+fn blank(word: &str) -> bool {
+    word.trim().is_empty()
 }
 
 /// A split, a spin-off or a dividend that is in the prices.
@@ -540,33 +545,39 @@ fn filings(store: &Path) -> Result<BTreeSet<OsString>, Fault> {
 /// The numbers of a company's reports. Other filings, such as those about an offering, say less checked things.
 fn facts(store: &Path, file: &str) -> Result<Vec<Fact>, Fault> {
     let file = inside(store, Path::new("filings").join(file), false)?;
-    // A balance has no start. Some companies leave it out elsewhere too, and then the number says nothing.
-    let texts = ["concept", "unit", "end", "filed", "accession", "form"];
-    let all = [texts.as_slice(), &["start"]].concat();
-    recorded::batches(&file, &all, &["value"], |batch, facts| {
-        let (Ok(columns), [values]) = (<[_; 7]>::try_from(batch.words), batch.values.as_slice()) else {
+    let texts = ["concept", "unit", "end", "filed", "accession", "form", "start"];
+    recorded::batches(&file, &texts, &["value"], |batch, facts| {
+        let (Ok([concept, unit, end, filed, accession, form, start]), [values]) =
+            (<[_; 7]>::try_from(batch.words), batch.values.as_slice())
+        else {
             return Err(Fault::Input("collected filings: eight columns".into()));
         };
-        // Many numbers share the same dates. Only a date already checked in this batch can skip parsing.
-        let mut days = BTreeMap::new();
-        let mut checked = |word| -> Result<Date, Fault> {
-            match days.entry(word) {
-                Entry::Occupied(day) => Ok(*day.get()),
-                Entry::Vacant(day) => Ok(*day.insert(date(word)?)),
-            }
-        };
+        let required = |word: &str| !blank(word);
+        let day = |word: &str| date(word).ok();
+        let concept = concept.map(|word| required(word).then(|| (word, company::reads(word))));
+        let unit = unit.map(|word| required(word).then_some(word));
+        let end = end.map(day);
+        let filed = filed.map(day);
+        let accession = accession.map(|word| required(word).then_some(word));
+        let form = form.map(|word| {
+            required(word).then(|| {
+                let report = word.strip_suffix("/A").unwrap_or(word);
+                matches!(report, "10-K" | "10-Q" | "10-KT" | "10-QT" | "10-K405")
+            })
+        });
+        // A balance has no start. A blank but nonempty start is not a day.
+        let start = start.map(|word: &str| if word.is_empty() { Some(None) } else { day(word).map(Some) });
         for row in 0..batch.len {
-            let words = columns.map(|column| recorded::text(column, row));
             let value = recorded::number(values, row);
-            if gap(&words, texts.len(), &[value]) {
+            let (Some((concept, read)), Some(unit), Some(end), Some(filed), Some(accession), Some(report), Some(start)) =
+                (concept(row), unit(row), end(row), filed(row), accession(row), form(row), start(row))
+            else {
+                return Err(Fault::Input("collected filings: a row with a gap or an invalid day".into()));
+            };
+            if !value.is_finite() {
                 return Err(Fault::Input("collected filings: a row with a gap".into()));
             }
-            let [concept, unit, end, filed, accession, form, start] = words;
-            let start = (!start.is_empty()).then(|| checked(start)).transpose()?;
-            let end = checked(end)?;
-            let filed = checked(filed)?;
-            let report = form.strip_suffix("/A").unwrap_or(form);
-            if matches!(report, "10-K" | "10-Q" | "10-KT" | "10-QT" | "10-K405") && company::reads(concept) {
+            if report && read {
                 facts.push(Fact {
                     concept: concept.to_owned(),
                     unit: unit.to_owned(),
@@ -1319,6 +1330,25 @@ mod tests {
     }
 
     #[test]
+    fn filtering_filings_preserves_fact_order_across_batches() {
+        let store = reported();
+        let rows: Vec<_> = (0..33_000)
+            .map(|row| {
+                let (words, _) = REPORTS[row % REPORTS.len()];
+                (words, row as f64)
+            })
+            .collect();
+        store.reports(&rows);
+        let kept = facts(&store.0, "0000000007.parquet").unwrap();
+        let expected = rows.iter().enumerate().filter(|(row, _)| row % REPORTS.len() < 4);
+        assert!(
+            kept.iter()
+                .map(|fact| fact.value)
+                .eq(expected.map(|(_, (_, value))| *value))
+        );
+    }
+
+    #[test]
     fn unreadable_filings_are_a_fault_and_not_a_company_without_any() {
         let store = reported();
         fs::write(store.0.join("filings/0000000007.parquet"), "not parquet").unwrap();
@@ -1585,6 +1615,122 @@ mod tests {
         }
         let all = json!({"since": first, "days": days});
         fs::write(store.0.join("holdings.json"), all.to_string()).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn generate_timing_store() {
+        use parquet::basic::{Compression, ZstdLevel};
+        use parquet::file::properties::WriterProperties;
+        let root = PathBuf::from(std::env::var_os("TIMING_STORE").unwrap());
+        let companies = 900;
+        let count = 24_445;
+        let store = held();
+        let concepts: Vec<_> = (0..800).map(|i| format!("us-gaap:InventedFilingConcept{i}")).collect();
+        let accessions: Vec<_> = (0..1100).map(|i| format!("0000000000-25-{i:06}")).collect();
+        let epoch = Date::parse("1990-01-01").unwrap();
+        let days: Vec<_> = (0..1200).map(|i| epoch.days_later(i * 10).to_string()).collect();
+        let names: Vec<_> = (0..companies)
+            .map(|i| {
+                if i == 0 {
+                    NAME.to_owned()
+                } else {
+                    format!("test-stock-{i}")
+                }
+            })
+            .collect();
+        let mut registry = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            registry.push(json!({"tickers": {"2025-01-01": name}, "companies": {"2025-01-01": i + 7}, "identifiers": {format!("CUSIP {}", i + 1): "2025-01-01"}}));
+        }
+        store.securities(json!(registry));
+        let members: Vec<_> = names
+            .iter()
+            .map(|name| json!({"symbol":name,"index":"test","sector":"Utilities"}))
+            .collect();
+        store.member_file(&json!({"members": members}).to_string());
+        store.table(
+            vec![Some(DAY); companies],
+            names.iter().map(|s| Some(s.as_str())).collect(),
+            vec![Some(true); companies],
+            4.0,
+            None,
+        );
+        // Keep all names known to the holdings calculation with one report each quarter.
+        for (filed, period) in [("2025-07-01", "2025-06-30"), ("2025-10-01", "2025-09-30")] {
+            let ids: Vec<_> = (1..=companies).map(|i| i.to_string()).collect();
+            reports(
+                &store,
+                filed,
+                &ids.iter()
+                    .map(|id| (&[1][..], filed, None, period, id.as_str(), 10.0))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        reports(&store, "2025-11-14", &[]);
+        let path = store.0.join("holdings.json");
+        let mut held: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for (date, n) in [("2025-07-01", 1), ("2025-10-01", 1), ("2025-11-14", 0)] {
+            held["days"][date]["reports"] = json!(n);
+        }
+        fs::write(path, held.to_string()).unwrap();
+        let rows: Vec<_> = (0..count)
+            .map(|i| {
+                if i < REPORTS.len() {
+                    REPORTS[i]
+                } else {
+                    let mut row = [
+                        &*concepts[i % concepts.len()],
+                        "USD",
+                        "",
+                        &days[i % days.len()],
+                        &days[(i + 3) % days.len()],
+                        &accessions[i / 23 % accessions.len()],
+                        ["10-K", "10-Q", "8-K", "S-1"][i / 23 % 4],
+                    ];
+                    if i % 4 == 0 {
+                        row[2] = &days[(i + 1100) % days.len()];
+                    }
+                    (row, ((i * 67313) % 1_718_211) as f64)
+                }
+            })
+            .collect();
+        let mut columns: Vec<(&str, ArrayRef)> = TEXTS
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    *name,
+                    Arc::new(
+                        rows.iter()
+                            .map(|(row, _)| Some(row[i]).filter(|s| !s.is_empty()))
+                            .collect::<StringArray>(),
+                    ) as ArrayRef,
+                )
+            })
+            .collect();
+        columns.push((
+            "value",
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|(_, value)| *value))),
+        ));
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let file = store.0.join("filings/0000000007.parquet");
+        let mut writer = ArrowWriter::try_new(
+            File::create(&file).unwrap(),
+            batch.schema(),
+            Some(
+                WriterProperties::builder()
+                    .set_compression(Compression::ZSTD(ZstdLevel::default()))
+                    .build(),
+            ),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        for i in 1..companies {
+            fs::copy(&file, store.0.join(format!("filings/{:010}.parquet", i + 7))).unwrap();
+        }
+        fs::rename(&store.0, root).unwrap();
     }
 
     /// All that the count of `held` needs.

@@ -3,16 +3,22 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
+    io::Read,
     path::Path,
+    sync::Arc,
 };
 
 use arrow::{
-    array::{Array, AsArray, Float64Array, StringArray},
+    array::{Array, AsArray, Float64Array, Int32Array, StringArray},
     compute::cast,
-    datatypes::{DataType, Float64Type},
+    datatypes::{DataType, Float64Type, Int32Type, Schema},
 };
+use bytes::Bytes;
 use parquet::{
-    arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder},
+    arrow::{
+        ProjectionMask,
+        arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
+    },
     file::reader::ChunkReader,
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -142,16 +148,41 @@ fn json<T: DeserializeOwned>(file: &Path) -> Result<T, Fault> {
 pub(crate) type Cells = (Vec<String>, Vec<f64>);
 
 pub(crate) fn rows(file: &Path, texts: &[&str], numbers: &[&str]) -> Result<Vec<Cells>, Fault> {
-    batches(file, texts, numbers, owned)
+    batches_of(File::open(file)?, texts, numbers, file_column(texts), false, owned).map_err(|fault| match fault {
+        Fault::Input(what) => Fault::Input(format!("{} {what}", file.display())),
+        fault => fault,
+    })
 }
 
 pub(crate) struct Batch<'a> {
     pub len: usize,
-    pub words: Vec<&'a StringArray>,
+    pub words: Vec<Words<'a>>,
     pub values: Vec<&'a Float64Array>,
 }
 
-pub(crate) fn text(column: &StringArray, row: usize) -> &str {
+#[derive(Clone, Copy)]
+pub(crate) struct Words<'a> {
+    keys: Option<&'a Int32Array>,
+    values: &'a StringArray,
+}
+
+impl<'a> Words<'a> {
+    /// Check or interpret each dictionary value once. Only rows that use a value see its result.
+    pub(crate) fn map<T: Copy>(self, read: impl Fn(&'a str) -> T) -> impl Fn(usize) -> T {
+        let lookup = self.keys.map(|keys| {
+            let values: Vec<_> = self.values.iter().map(|word| read(word.unwrap_or(""))).collect();
+            (keys, values)
+        });
+        let missing = read("");
+        move |row| match &lookup {
+            Some((keys, values)) if keys.is_valid(row) => values[keys.value(row) as usize],
+            Some(_) => missing,
+            None => read(text(self.values, row)),
+        }
+    }
+}
+
+fn text(column: &StringArray, row: usize) -> &str {
     if column.is_valid(row) { column.value(row) } else { "" }
 }
 
@@ -164,8 +195,13 @@ pub(crate) fn number(column: &Float64Array, row: usize) -> f64 {
 }
 
 fn owned(batch: Batch, rows: &mut Vec<Cells>) -> Result<(), Fault> {
+    // Owned readers ask for plain strings, never dictionary keys.
     for row in 0..batch.len {
-        let words = batch.words.iter().map(|word| text(word, row).to_owned()).collect();
+        let words = batch
+            .words
+            .iter()
+            .map(|word| text(word.values, row).to_owned())
+            .collect();
         let values = batch.values.iter().map(|value| number(value, row)).collect();
         rows.push((words, values));
     }
@@ -179,14 +215,23 @@ pub(crate) fn batches<R>(
     numbers: &[&str],
     read: impl FnMut(Batch, &mut Vec<R>) -> Result<(), Fault>,
 ) -> Result<Vec<R>, Fault> {
+    // Usually one read replaces the seeks for each Parquet page; large files still stream.
+    const MAX_BUFFER: u64 = 8 * 1024 * 1024;
+    let file = File::open(file)?;
+    let size = file.metadata()?.len();
+    if size <= MAX_BUFFER {
+        let mut bytes = Vec::with_capacity(size as usize);
+        (&file).take(MAX_BUFFER + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 <= MAX_BUFFER {
+            return batches_of(Bytes::from(bytes), texts, numbers, file_column(texts), true, read);
+        }
+    }
+    batches_of(file, texts, numbers, file_column(texts), true, read)
+}
+
+fn file_column<'a>(texts: &'a [&str]) -> impl Fn(&str, &DataType) -> bool + 'a {
     // Days, times and yes or no are read as numbers too.
-    let right = |name: &str, kind: &DataType| {
-        texts.contains(&name) || kind.is_numeric() || kind.is_temporal() || *kind == DataType::Boolean
-    };
-    batches_of(File::open(file)?, texts, numbers, right, read).map_err(|fault| match fault {
-        Fault::Input(what) => Fault::Input(format!("{} {what}", file.display())),
-        fault => fault,
-    })
+    move |name, kind| texts.contains(&name) || kind.is_numeric() || kind.is_temporal() || *kind == DataType::Boolean
 }
 
 /// The same for a table that needs no file. Each column must be of a kind that is `right` for it, because a cast
@@ -197,7 +242,7 @@ pub(crate) fn rows_of<T: ChunkReader + 'static>(
     numbers: &[&str],
     right: impl Fn(&str, &DataType) -> bool,
 ) -> Result<Vec<Cells>, Fault> {
-    batches_of(table, texts, numbers, right, owned)
+    batches_of(table, texts, numbers, right, false, owned)
 }
 
 fn batches_of<T: ChunkReader + 'static, R>(
@@ -205,13 +250,14 @@ fn batches_of<T: ChunkReader + 'static, R>(
     texts: &[&str],
     numbers: &[&str],
     right: impl Fn(&str, &DataType) -> bool,
+    keep_dictionary: bool,
     mut read: impl FnMut(Batch, &mut Vec<R>) -> Result<(), Fault>,
 ) -> Result<Vec<R>, Fault> {
     let wrong = |what: &str| Fault::Input(format!("has no unambiguous usable {what}"));
-    let reader = ParquetRecordBatchReaderBuilder::try_new(table)?;
+    let metadata = ArrowReaderMetadata::load(&table, Default::default())?;
     let wanted = texts.iter().chain(numbers).copied();
     for name in wanted.clone() {
-        if reader
+        if metadata
             .schema()
             .fields()
             .iter()
@@ -223,10 +269,40 @@ fn batches_of<T: ChunkReader + 'static, R>(
         }
     }
     for name in wanted.clone() {
-        if !right(name, reader.schema().field_with_name(name)?.data_type()) {
+        if !right(name, metadata.schema().field_with_name(name)?.data_type()) {
             return Err(wrong(name));
         }
     }
+    let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+    let metadata = if keep_dictionary {
+        // Ask Parquet for keys instead of expanding a string for every occurrence.
+        let schema = metadata.schema();
+        let fields: Vec<_> = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                if texts.contains(&field.name().as_str()) && field.data_type().is_string() {
+                    Arc::new(field.as_ref().clone().with_data_type(dictionary.clone()))
+                } else {
+                    Arc::clone(field)
+                }
+            })
+            .collect();
+        let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+        ArrowReaderMetadata::try_new(
+            Arc::clone(metadata.metadata()),
+            ArrowReaderOptions::new().with_schema(schema),
+        )
+        .unwrap_or(metadata)
+    } else {
+        metadata
+    };
+    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(table, metadata);
+    let reader = if keep_dictionary {
+        reader.with_batch_size(32 * 1024)
+    } else {
+        reader
+    };
     let columns = ProjectionMask::columns(reader.parquet_schema(), wanted);
     let mut rows = Vec::new();
     for batch in reader.with_projection(columns).build()? {
@@ -236,15 +312,41 @@ fn batches_of<T: ChunkReader + 'static, R>(
         };
         let words = texts
             .iter()
-            .map(|name| column(name, &DataType::Utf8))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|name| {
+                let array = batch.column_by_name(name).ok_or_else(|| wrong(name))?;
+                if !keep_dictionary {
+                    return Ok(cast(array, &DataType::Utf8)?);
+                }
+                match array.data_type() {
+                    DataType::Dictionary(_, kind) if kind.is_string() => Ok(cast(array, &dictionary)?),
+                    DataType::Date32 => {
+                        // Format each distinct day, not each row of a native date column.
+                        let days = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Date32));
+                        Ok(cast(&cast(array, &days)?, &dictionary)?)
+                    }
+                    _ => Ok(cast(array, &DataType::Utf8)?),
+                }
+            })
+            .collect::<Result<Vec<_>, Fault>>()?;
         let values = numbers
             .iter()
             .map(|name| column(name, &DataType::Float64))
             .collect::<Result<Vec<_>, _>>()?;
         let columns = Batch {
             len: batch.num_rows(),
-            words: words.iter().map(|word| word.as_string::<i32>()).collect(),
+            words: words
+                .iter()
+                .map(|word| match word.as_dictionary_opt::<Int32Type>() {
+                    Some(word) => Words {
+                        keys: Some(word.keys()),
+                        values: word.values().as_string::<i32>(),
+                    },
+                    None => Words {
+                        keys: None,
+                        values: word.as_string::<i32>(),
+                    },
+                })
+                .collect(),
             values: values.iter().map(|value| value.as_primitive::<Float64Type>()).collect(),
         };
         read(columns, &mut rows)?;
