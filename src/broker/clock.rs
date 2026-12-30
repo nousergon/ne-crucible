@@ -59,10 +59,11 @@ where
 
     /// Sleeps until the open, and returns at once after it.
     pub fn wait(&mut self) {
-        let current = (self.now)();
+        let current = self.current();
         if current < self.open {
             let wait = u64::try_from(self.open - current).unwrap_or(u64::MAX);
             (self.sleep)(Duration::from_secs(wait));
+            self.latest = Some(self.latest.map_or(self.open, |latest| latest.max(self.open)));
         }
     }
 
@@ -89,7 +90,9 @@ where
     }
 
     fn minute(&mut self) {
-        let current = self.current();
+        // The actual clock, not the latest time reported: after a rollback the day stays where it was, but the wait
+        // still ends at the next whole minute of the clock there is now.
+        let current = (self.now)();
         if current >= self.close {
             return;
         }
@@ -204,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_that_goes_back_an_hour_makes_the_day_longer() -> Result<(), Fault> {
+    fn a_clock_that_goes_back_an_hour_does_not_make_the_day_longer() -> Result<(), Fault> {
         let fake = Fake::new(1_798_663_000);
         let mut wall = fake.wall(day("2026-12-30")?)?;
         let late = wall.time();
@@ -215,6 +218,20 @@ mod tests {
         assert_eq!(wall.time(), None);
         fake.now.set(close - 3600);
         assert_eq!(wall.time(), None, "the closed day doesn't open again");
+        Ok(())
+    }
+
+    #[test]
+    fn a_clock_that_goes_back_an_hour_does_not_poll_every_second() -> Result<(), Fault> {
+        let fake = Fake::new(1_798_664_399);
+        let mut wall = fake.wall(day("2026-12-30")?)?;
+        assert_eq!(wall.time(), Some(15 * 3600 + 59 * 60 + 59));
+        fake.now.set(fake.now.get() - 3600);
+        wall.minute();
+        assert_eq!(fake.sleeps(), [Duration::from_secs(1)]);
+        fake.slept.borrow_mut().clear();
+        wall.minute();
+        assert_eq!(fake.sleeps(), [Duration::from_secs(60)]);
         Ok(())
     }
 
