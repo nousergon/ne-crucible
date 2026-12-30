@@ -2,10 +2,14 @@
 
 use crate::Fault;
 
-const SESSIONS: f64 = 252.0;
+pub(crate) const SESSIONS: f64 = 252.0;
 
 pub(crate) fn yearly_spread(daily_variance: f64) -> f64 {
     daily_variance.sqrt() * SESSIONS.sqrt()
+}
+
+pub(crate) fn yearly_sample_spread(squares: f64, n: f64) -> f64 {
+    yearly_spread(squares / (n - 1.0))
 }
 
 /// All amounts in dollars.
@@ -71,7 +75,7 @@ pub fn of(days: &[Day]) -> Result<Earned, Fault> {
 
     let n = (days.len() - 1) as f64;
     let yearly = linked.powf(SESSIONS / n) - 1.0;
-    let spread_yearly = yearly_spread(squares / (n - 1.0));
+    let spread_yearly = yearly_sample_spread(squares, n);
     let sharpe = (spread_yearly != 0.0).then(|| mean * SESSIONS / spread_yearly);
     let turnover_yearly = turnover / n * SESSIONS;
     if linked <= 0.0
