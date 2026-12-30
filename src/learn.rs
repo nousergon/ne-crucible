@@ -318,7 +318,8 @@ impl Archive {
         days.iter().map(|day| self.features(*day, columns)).collect()
     }
 
-    /// What the recipe and all that it learns from take of the day's features: each column's values, one for each stock.
+    /// What the recipe and all that it learns from take of the day: each column's values, one for each stock that has
+    /// features. A stock without a score by a recipe that another learns from has a gap there.
     pub(crate) fn inputs(&self, recipe: &Recipe, day: Date) -> Result<BTreeMap<String, Vec<f64>>, Fault> {
         let mut recipes = Vec::new();
         in_order(recipe, &mut recipes);
@@ -326,11 +327,16 @@ impl Archive {
         let columns: Vec<String> = columns.into_iter().cloned().collect();
         let rows = self.features(day, &columns)?;
         let values = |at: usize| rows.values().map(|row| row[at]).collect();
-        Ok(columns
-            .into_iter()
-            .enumerate()
-            .map(|(at, name)| (name, values(at)))
-            .collect())
+        let mut inputs: BTreeMap<String, Vec<f64>> =
+            (0..columns.len()).map(|at| (columns[at].clone(), values(at))).collect();
+        for of in recipes {
+            for (column, other) in of.columns[of.features..].iter().zip(&of.others) {
+                let scores = self.scores(other, day)?.alpha;
+                let scored = |name: &String| scores.get(name).copied().unwrap_or(f64::NAN);
+                inputs.insert(column.clone(), rows.keys().map(scored).collect());
+            }
+        }
+        Ok(inputs)
     }
 
     /// These columns of the day's features for each stock.
