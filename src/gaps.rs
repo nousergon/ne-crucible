@@ -36,7 +36,11 @@ impl Worse {
 }
 
 /// The largest rises first. A new column starts at zero gaps and a lost one is all gaps.
-pub fn worse(before: &BTreeMap<String, f64>, today: &BTreeMap<String, f64>, more: f64) -> Vec<Worse> {
+/// A non-finite threshold or gap share is a fault, not a column to skip.
+pub fn worse(before: &BTreeMap<String, f64>, today: &BTreeMap<String, f64>, more: f64) -> Result<Vec<Worse>, Fault> {
+    if !more.is_finite() {
+        return Err(Fault::Input("the gap threshold isn't finite".into()));
+    }
     let names: BTreeSet<_> = before.keys().chain(today.keys()).collect();
     let mut rises = Vec::new();
     for name in names {
@@ -45,16 +49,21 @@ pub fn worse(before: &BTreeMap<String, f64>, today: &BTreeMap<String, f64>, more
             before: before.get(name).copied().unwrap_or(0.0),
             today: today.get(name).copied().unwrap_or(1.0),
         };
-        if more.is_finite() && change.rise().is_finite() && change.rise() > more {
+        let rise = change.rise();
+        // A finite rise requires both shares to be finite.
+        if !rise.is_finite() {
+            return Err(Fault::Input("the change in gap shares isn't finite".into()));
+        }
+        if rise > more {
             rises.push(change);
         }
     }
     // The stable sort keeps equal rises in name order.
     rises.sort_by(|a, b| b.rise().total_cmp(&a.rise()));
-    rises
+    Ok(rises)
 }
 
-/// One number across all stocks today, where there were at least two distinct numbers before.
+/// One finite number across all stocks today, where there were at least two distinct finite numbers before.
 pub fn stuck(before: &BTreeMap<String, Vec<f64>>, today: &BTreeMap<String, Vec<f64>>) -> Vec<String> {
     let mut stuck = Vec::new();
     for (name, values) in today {
@@ -87,7 +96,7 @@ mod tests {
         )]))
         .unwrap();
         assert_eq!(
-            worse(&before, &today, 0.1),
+            worse(&before, &today, 0.1).unwrap(),
             [Worse {
                 column: "a".into(),
                 before: 0.25,
@@ -100,20 +109,43 @@ mod tests {
     fn reporting_a_rise_exactly_at_the_limit() {
         let before = BTreeMap::from([("a".into(), 0.25)]);
         let today = BTreeMap::from([("a".into(), 0.5), ("new".into(), 0.25)]);
-        assert!(worse(&before, &today, 0.25).is_empty());
+        assert!(worse(&before, &today, 0.25).unwrap().is_empty());
     }
 
     #[test]
     fn overlooking_a_lost_column_or_ranking_it_below_smaller_rises() {
         let before = BTreeMap::from([("z".into(), 0.0), ("b".into(), 0.25)]);
         let today = BTreeMap::from([("a".into(), 0.5), ("b".into(), 0.75)]);
-        let rises = worse(&before, &today, 0.1);
+        let rises = worse(&before, &today, 0.1).unwrap();
         assert_eq!(
             rises.iter().map(|r| r.column.as_str()).collect::<Vec<_>>(),
             ["z", "a", "b"]
         );
         assert_eq!(rises[0].today, 1.0);
         assert_eq!(rises[1].before, 0.0);
+    }
+
+    #[test]
+    fn an_invalid_threshold_looks_like_no_regressions() {
+        let empty = BTreeMap::new();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(worse(&empty, &empty, bad).is_err());
+        }
+    }
+
+    #[test]
+    fn an_invalid_share_leaves_a_partial_report() {
+        let before = BTreeMap::from([("a".into(), 0.0), ("b".into(), 0.25)]);
+        let today = BTreeMap::from([("a".into(), 0.5), ("b".into(), 0.25)]);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad_before = before.clone();
+            bad_before.insert("b".into(), bad);
+            assert!(worse(&bad_before, &today, 0.1).is_err());
+
+            let mut bad_today = today.clone();
+            bad_today.insert("b".into(), bad);
+            assert!(worse(&before, &bad_today, 0.1).is_err());
+        }
     }
 
     #[test]
