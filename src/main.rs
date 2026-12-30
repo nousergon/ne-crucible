@@ -445,7 +445,7 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
             let floor = liquidity_floor()?;
             let archive = open(archive)?;
             let recipe = Recipe::read(Path::new(recipes), name)?;
-            book(&archive, &recipe, |scores, day, last, out| {
+            let trade = |scores: &Path, day: Date, last: Option<&Path>, out: &Path| {
                 let files = dry_run::Files {
                     store: Path::new(store),
                     scores,
@@ -454,7 +454,10 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
                     out,
                 };
                 dry_run(&files, &day.to_string(), floor)
-            })?;
+            };
+            let benchmark = dry_run::benchmark(Path::new(settings))?;
+            let market = |day| collected::closes(Path::new(store), day, &benchmark);
+            book(&archive, &recipe, trade, market)?;
             return Ok(Outcome::Same);
         }
         _ => (),

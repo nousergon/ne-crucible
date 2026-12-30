@@ -220,6 +220,19 @@ pub struct Files<'a> {
     pub out: &'a Path,
 }
 
+/// The recipe of the book.
+const RECIPE: &str = "s_arm.yaml";
+
+fn setting(folder: &Path, name: &str) -> Result<String, Fault> {
+    let text = fs::read_to_string(folder.join(name));
+    text.map_err(|e| Fault::Input(format!("{name} can't be read: {:?}", e.kind())))
+}
+
+/// The fund that the book is measured by.
+pub fn benchmark(settings: &Path) -> Result<String, Fault> {
+    Ok(settings::recipe(&setting(settings, RECIPE)?)?.benchmark)
+}
+
 /// Trades `day`. `floor` is the dollar volume a name must trade in a day to count as liquid.
 pub fn dry_run(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
     let on = Date::parse(day)?;
@@ -228,11 +241,8 @@ pub fn dry_run(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
         before = before.days_later(-1);
     }
     let last = files.last.map(|path| read(path, before)).transpose()?;
-    let of = |name: &str| {
-        let text = fs::read_to_string(files.settings.join(name));
-        text.map_err(|e| Fault::Input(format!("{name} can't be read: {:?}", e.kind())))
-    };
-    let (book, recipe) = (of("s_params.yaml")?, of("s_arm.yaml")?);
+    let of = |name: &str| setting(files.settings, name);
+    let (book, recipe) = (of("s_params.yaml")?, of(RECIPE)?);
     let limits: Limits = serde_yaml_ng::from_str(&of("dry_run.yaml")?)?;
     let rules = Rules {
         book: settings::settings(&book)?,
