@@ -1,13 +1,13 @@
 //! Builds the day's stock portfolio from plain files: the book held, the model's alphas and the strategy's
 //! settings. The rule numbers in the comments are those of the rules list the engine is checked against.
 
+pub mod better;
 pub mod book;
 pub mod broker;
 pub mod calendar;
 pub mod collected;
 pub mod company;
 pub mod dry_run;
-pub mod earned;
 pub mod evening;
 pub mod features;
 pub mod folds;
@@ -34,6 +34,8 @@ pub mod timing;
 pub mod trading_day;
 
 use std::{fs::File, path::Path};
+
+use serde::de::DeserializeOwned;
 
 /// The program's name, in one place, because it may change.
 pub const PRODUCT: &str = env!("CARGO_PKG_NAME");
@@ -63,6 +65,14 @@ pub(crate) fn alone(folder: &Path) -> Result<File, Fault> {
     let done = locked.try_lock();
     done.map_err(|_| Fault::Rule("the folder can't be locked: another run may have it".into()))?;
     Ok(locked)
+}
+
+/// Reads an object. Serde would also take a list of the right values, and then nobody has said which is which.
+pub(crate) fn json_object<T: DeserializeOwned>(text: &[u8]) -> Result<T, Fault> {
+    if !text.trim_ascii_start().starts_with(b"{") {
+        return Err(Fault::Input("the JSON must be an object".into()));
+    }
+    Ok(serde_json::from_slice(text)?)
 }
 
 /// Only where it is. The readers' own words quote what is there, and settings and holdings don't belong in a log.
