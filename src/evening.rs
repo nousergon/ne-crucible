@@ -34,8 +34,8 @@ struct Row {
 /// `published` lists the days, and `features` makes the file with those of a day.
 ///
 /// The past ends with the first day that the recipe has scored. It is a fault if nothing is published after it, or if the
-/// other engine, whose scores are in `others`, has none of the newest days to compare with. That first day is one of them:
-/// on a recipe's first evening the only later day is today, and the other engine may not have got to it yet.
+/// other engine, whose scores are in `others`, has none of the newest published days to compare with. The first day counts
+/// if published. On a recipe's first evening the other engine may not have got to today yet.
 pub fn evening(
     published: impl Fn() -> Result<BTreeSet<Date>, Fault>,
     archive: &Archive,
@@ -78,7 +78,7 @@ fn catch_up(
             "the archive has features of {day}, which isn't published"
         )));
     }
-    scores.retain(|day, _| *day == past || published.contains(day));
+    scores.retain(|day, _| published.contains(day));
     let mut made = BTreeMap::new();
     for day in published.range(last.next()..) {
         let start = Instant::now();
@@ -98,7 +98,7 @@ fn catch_up(
         made.insert(*day, (learned, ms));
     }
 
-    if scores.len() == 1 {
+    if published.last().is_none_or(|day| *day <= past) {
         return Err(Fault::Input("nothing is published after the archive's past".into()));
     }
     let mut rows = Vec::new();
@@ -273,6 +273,21 @@ mod tests {
         let rows = evenings.run(&[0, 1], &first).unwrap();
         let alike: Vec<_> = rows.iter().map(|row| (row.day, row.alike)).collect();
         assert_eq!(alike, [(day(1), None), (day(0), Some(0.5))]);
+    }
+
+    #[test]
+    fn an_unpublished_first_day_counts_as_a_comparison() {
+        let (evenings, archive, first) = Evenings::new();
+        archive.score(&first, day(0)).unwrap();
+        other(&evenings.files, 0, r#"{"S1": 0.1, "S2": 0.3, "S3": 0.2}"#);
+        let fault = evenings.run(&[1, 2], &first).unwrap_err();
+        assert!(fault.contains("no scores of the newest days"));
+
+        other(&evenings.files, 0, "null");
+        other(&evenings.files, 1, r#"{"S1": 0.1, "S2": 0.3, "S3": 0.2}"#);
+        let rows = evenings.run(&[1], &first).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].day, day(1));
     }
 
     #[test]
