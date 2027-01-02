@@ -33,6 +33,7 @@ One row per module. A new module adds its row.
 | `src/opening.rs` | From the account before a session and the notes of the last one to what the day's book is made from |
 | `src/morning.rs` | From what is known before a session to the orders of the day |
 | `src/dry_run.rs` | A whole trading day that is over, from ne-data and the model's scores to the account after it, at the pretended broker |
+| `src/quotes.rs` | Which names have a price of now in a file that ne-data's `quotes` keeps writing. |
 | `src/orders.rs` | From weights to whole shares: what to sell and buy, in which order, and when to refuse |
 | `src/small_order.rs` | The one small order on a day without any |
 | `src/timing.rs` | Whether now is a good moment for an order, and why |
@@ -46,6 +47,7 @@ One row per module. A new module adds its row.
 | `src/broker/logged.rs` | A broker that writes each order down first, and counts one that may have gone as open |
 | `src/broker/look.rs` | Cash, holdings and orders of one moment, and what the orders take of the money and of the day's limit |
 | `src/broker/pretend.rs` | A broker that is only pretended, for tests and for days on which nothing may be sent |
+| `src/broker/quoted.rs` | The pretended broker for a day that is going on: at the prices of now, and written down after each change. Nothing calls it yet; the `live` command will |
 | `src/broker/market.rs` | Plays a trading day that is over once more: its clock, and the pretended broker at the prices of each minute |
 | `src/broker/protect.rs` | Ending the stops of a holding before it is sold, and keeping one on what is held |
 | `src/broker/run.rs` | A whole trading day: which order goes when, and what is there at the end |
