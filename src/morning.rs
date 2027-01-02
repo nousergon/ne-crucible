@@ -163,7 +163,6 @@ impl Morning {
             left_out: LeftOut {
                 steps: steps.filter(|(_, step)| *step != 0.0).collect(),
                 cash,
-                cash_kept: set.cash_sleeve_pct,
                 largest: set.max_position_pct.unwrap_or(1.0),
                 eligible: eligible.map(|(name, _)| name.clone()).collect(),
                 forecasts: alphas,
@@ -182,6 +181,8 @@ impl Morning {
                 prices: of.positions.iter().map(|(name, of)| (name.clone(), of.price)).collect(),
                 ours: BTreeSet::new(),
                 kept,
+                band: set.rebalance_band_pct.unwrap_or_default() * open.money,
+                cash_kept: set.cash_sleeve_pct,
                 max_order: rules.max_order,
                 max_session: rules.max_session,
                 forced,
@@ -452,14 +453,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_small_sale_that_the_book_needs_is_left_out() -> Result<(), Fault> {
-        // It weighs more than half of the book, which is the most.
-        let day = orders("0.95", 10.4, &bars())?;
-        assert_eq!(said(&day), [("AAA", Side::Sell, 2, false)]);
+    fn a_sale_of_less_than_the_band_goes_or_one_of_more_does_not() -> Result<(), Fault> {
+        // It weighs more than half of the book, which is the most, by two shares.
+        let sells = |band: &str| -> Result<Vec<u64>, Fault> {
+            let day = orders(band, 10.4, &bars())?;
+            let day = day.iter().filter(|of| of.order.name == "AAA");
+            Ok(day.map(|of| of.order.shares).collect())
+        };
+        assert_eq!((sells("0.02")?, sells("0.03")?), (vec![2], vec![]));
         // It is worth 600, and the book may be 595 in all, half of it in one name.
-        let yaml = SETTINGS.replace("BAND", "0.95");
+        let yaml = SETTINGS.replace("BAND", "0.02");
         let day = morning(&yaml, 595.0, 12.0, &bars())?.orders(&[("BBB".to_owned(), 10.0)].into())?;
-        assert_eq!(said(&day), [("AAA", Side::Sell, 26, false)]);
+        assert_eq!(said(&day)[0], ("AAA", Side::Sell, 26, false));
         // The holding is the whole book and stays, but it is worth a fraction of a cent too much.
         let mut yaml = SETTINGS.replace("BAND", "0.95");
         for (from, to) in [
