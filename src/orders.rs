@@ -70,16 +70,16 @@ pub struct Plan {
     pub small: Vec<Order>,
 }
 
-/// Why there is no plan at all, and what it is about.
+/// Why there is no plan at all. The text goes into a log, so it says no name.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Refused {
-    #[error("unknown holding: {0}")]
+    #[error("unknown holding")]
     UnknownHolding(String),
     #[error("over a limit: {0}")]
-    OverALimit(String),
-    #[error("no price: {0}")]
+    OverALimit(&'static str),
+    #[error("no price")]
     NoPrice(String),
-    #[error("buys a forced name: {0}")]
+    #[error("buys a forced name")]
     BuysAForcedName(String),
     /// Otherwise a missing amount of money would read as an order to sell all.
     #[error("not a usable number: {0}")]
@@ -130,11 +130,11 @@ pub(crate) fn known(what: &'static str, amount: f64) -> Result<(), Refused> {
 
 /// Each weight is usable, and together they are at most the whole book.
 fn fit(weights: &ByName<f64>) -> Result<(), Refused> {
-    if let Some((name, _)) = weights.iter().find(|(_, weight)| weight.is_nan() || **weight < 0.0) {
-        return Err(Refused::OverALimit(format!("the weight of {name}")));
+    if weights.values().any(|weight| weight.is_nan() || *weight < 0.0) {
+        return Err(Refused::OverALimit("the weight of a name"));
     }
     if weights.values().sum::<f64>() > 1.0 + ROUNDING {
-        return Err(Refused::OverALimit("all weights together".into()));
+        return Err(Refused::OverALimit("all weights together"));
     }
     Ok(())
 }
@@ -244,7 +244,7 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     });
     // Only what will go counts against the limit for the day.
     if all(&orders[at_once..]) + all(&buys) > of.max_session + ROUNDING {
-        return Err(Refused::OverALimit("all orders together".into()));
+        return Err(Refused::OverALimit("all orders together"));
     }
     // Each goes whole or not at all.
     small.retain(|order| {

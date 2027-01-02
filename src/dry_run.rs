@@ -534,13 +534,13 @@ fn trade(
     let planned = orders.len();
     let day = of.day.to_string();
     let mut journal = Journal::open(journal, &day)?;
+    let set = limits.of_run(of.day, &run_id)?;
     journal.begin(&Beginning {
         notes: morning.notes.clone(),
         orders: orders.clone(),
-        run: run_id.clone(),
+        settings: set.clone(),
     })?;
 
-    let set = limits.of_run(of.day, &run_id)?;
     // Without orders for the book the stops of the session before stay as they are.
     let unsent = if unpriced.is_empty() {
         let end = run(&mut market, &mut &clock, &mut journal, &set, orders);
@@ -746,6 +746,17 @@ pub(crate) mod tests {
             spread: None,
             eligible: vec![true; 3],
             stance_cap: vec![1.0; 3],
+        }
+    }
+
+    /// The evening before a day on which nothing splits.
+    pub(crate) fn unsplit(bars: Vec<Bar>) -> Eve {
+        Eve {
+            session: session(),
+            went: bars.clone(),
+            volumes: ["AAA", "BBB", "CCC"].map(|name| (name.to_owned(), 1.0)).into(),
+            bars,
+            splits_known: true,
         }
     }
 

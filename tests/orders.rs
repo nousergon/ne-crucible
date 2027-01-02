@@ -64,7 +64,14 @@ fn weights_become_other_orders_than_the_trader_makes() {
             let at_once: Vec<&String> = plan.orders[..plan.at_once].iter().map(|order| &order.name).collect();
             json!({"orders": plan.orders.iter().map(row).collect::<Vec<_>>(), "at_once": at_once})
         }
-        Err(refused) => json!({"refused": refused.to_string().split(':').next()}),
+        Err(refused) => {
+            let text = refused.to_string();
+            assert!(
+                !["AAA", "BBB", "CCC", "EEE"].iter().any(|name| text.contains(name)),
+                "a log names a stock"
+            );
+            json!({"refused": text.split(':').next()})
+        }
     });
 }
 

@@ -3,6 +3,7 @@
 //! It is a loop: look, do one thing, look again. Of money, holdings and orders it remembers nothing between two looks, so
 //! a start in the middle of the day is like any other step.
 
+use serde::{Deserialize, Serialize};
 use tracing::{info, info_span, warn};
 
 use super::{
@@ -32,7 +33,7 @@ pub trait World {
     fn halted(&mut self) -> Result<bool, Fault>;
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Settings {
     /// The only account that this may trade in.
     pub account: String,
@@ -168,7 +169,9 @@ impl Desk<'_> {
             }
             let ours = |(key, of): &(Option<Key>, Known)| of.open && of.stop.is_none() && key.is_some();
             let done = self.halted || day.waiting().next().is_none();
-            if done && !look.orders.iter().any(ours) {
+            // A holding may have no stop only because nobody knew its price for a while. Asked anew, because the last buy may
+            // have been filled since the stops were set.
+            if done && !look.orders.iter().any(ours) && self.protect()?.lacking.is_empty() {
                 break;
             }
             self.world.minute();
@@ -261,7 +264,7 @@ impl Desk<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
@@ -300,7 +303,7 @@ mod tests {
         Minutes { left: 20, free: 100 }
     }
 
-    fn settings() -> Result<Settings, Fault> {
+    pub(crate) fn settings() -> Result<Settings, Fault> {
         let moments = Moments {
             near_price_from: 14 * 3600,
             all_from: LATE,
@@ -533,6 +536,8 @@ mod tests {
         ended: bool,
         /// Somebody else sells so many shares of AAA, and that is open.
         others: u64,
+        /// Nobody knows the price of AAA for so many times.
+        unpriced: u32,
     }
 
     impl Unlucky {
@@ -562,7 +567,12 @@ mod tests {
                 self.inner.fill("BBB", 10)?;
             }
             self.fills = self.fills.and_then(|times| times.checked_sub(1));
-            self.inner.prices(names)
+            let mut prices = self.inner.prices(names)?;
+            if self.unpriced > 0 {
+                self.unpriced -= 1;
+                prices.remove("AAA");
+            }
+            Ok(prices)
         }
         fn orders(&mut self) -> Result<Vec<Known>, Fault> {
             let mut orders = self.inner.orders()?;
@@ -614,6 +624,7 @@ mod tests {
             fails: 0,
             ended: false,
             others: 0,
+            unpriced: 0,
         })
     }
 
@@ -632,6 +643,17 @@ mod tests {
                 false => Ok(false),
             }
         }
+    }
+
+    #[test]
+    fn a_holding_whose_price_comes_back_stays_without_a_stop() -> Result<(), Broken> {
+        let mut broker = unlucky(0.0)?;
+        broker.unpriced = 6;
+        // The end asks once more, so the stop must be there before.
+        let end = run(&mut broker, &mut world(), &mut journal()?, &settings()?, vec![])?;
+        assert!(broker.unpriced == 0 && end.without_stop.is_empty());
+        assert_eq!(stops(&mut broker)?, [("AAA".to_owned(), 10)]);
+        Ok(())
     }
 
     #[test]
