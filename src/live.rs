@@ -71,16 +71,15 @@ struct End {
 }
 
 /// Trades `day` while it goes on, and returns once the market has closed. The morning takes far more memory than the
-/// day, so it is a program of its own: this one with the same words, but `morning` as the command.
+/// day, so it is a program of its own: this one with the same words, but `morning` as the command, and after it until when
+/// the first prices may come.
 pub fn live(files: &Files, day: &str, morning: &str) -> Result<(), Fault> {
     let day = Date::parse(day)?;
     let mut world = Wall::new(day, files.folder.join(HALT), now, thread::sleep)?;
     world.wait();
-    if world.time().is_none() {
-        return Err(Fault::Input("the session is over".into()));
-    }
+    let begun = world.time().ok_or_else(|| Fault::Input("the session is over".into()))?;
     let done = Command::new(std::env::current_exe()?)
-        .arg(morning)
+        .args([morning, &(begun + FIRST).to_string()])
         .args(std::env::args_os().skip(2))
         .status()?;
     if !done.success() {
@@ -109,11 +108,13 @@ fn claim(folder: &Path) -> Result<(), Fault> {
 }
 
 /// Writes down the day's orders and by which settings they go, once for a folder. Only `live` starts it, when the market has
-/// opened. `floor` is as for a dry run.
-pub fn morning(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
+/// opened. `late` is for `plan`, and `floor` is as for a dry run.
+pub fn morning(files: &Files, late: &str, day: &str, floor: f64) -> Result<(), Fault> {
     let day = Date::parse(day)?;
     let mut world = Wall::new(day, files.folder.join(HALT), now, thread::sleep)?;
-    let late = world.time().map(|now| now + FIRST);
+    let late = late
+        .parse()
+        .map_err(|_| Fault::Input("the time for the first prices isn't one".into()))?;
     claim(files.folder)?;
     let (rules, limits) = rules(files.settings)?;
     let eve = Eve::read(files.store, files.scores, files.settings, day, floor)?;
@@ -191,7 +192,7 @@ fn plan(
     (eve, (cash, positions, notes)): Opens,
     rules: &Rules,
     set: &run::Settings,
-    late: Option<Time>,
+    late: Time,
     world: &mut dyn World,
 ) -> Result<(), Fault> {
     let shares = positions.iter().map(|(name, of)| (name.clone(), of.shares)).collect();
@@ -227,7 +228,7 @@ fn plan(
         let next = live.prices(&needed)?;
         // The clock is read after them, so none that came too late counts.
         let now = (&world).time();
-        if now.is_none() || now >= late {
+        if now.is_none_or(|now| now >= late) {
             break;
         }
         prices = next;
@@ -344,7 +345,7 @@ mod tests {
         let day = Date::parse(DAY).unwrap();
         let set = limits.of_run(day, "run").unwrap();
         claim(folder).unwrap();
-        plan(folder, day, opens, &rules, &set, Some(OPEN + FIRST), &mut world).unwrap();
+        plan(folder, day, opens, &rules, &set, OPEN + FIRST, &mut world).unwrap();
         go_on(folder, day, &mut world).unwrap();
         serde_json::from_slice(&fs::read(folder.join(END)).unwrap()).unwrap()
     }

@@ -409,15 +409,17 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
             dry_run(&files, day, liquidity_floor()?)?;
             return Ok(Outcome::Same);
         }
-        [command, store, day, scores, settings, folder] if command == "live" || command == LIVE_MORNING => {
+        [command, late @ .., store, day, scores, settings, folder]
+            if (command == "live" && late.is_empty()) || (command == LIVE_MORNING && late.len() == 1) =>
+        {
             let files = live::Files {
                 store: Path::new(store),
                 scores: Path::new(scores),
                 settings: Path::new(settings),
                 folder: Path::new(folder),
             };
-            match &**command {
-                LIVE_MORNING => morning(&files, day, liquidity_floor()?)?,
+            match late {
+                [late] => morning(&files, late, day, liquidity_floor()?)?,
                 _ => live(&files, day, LIVE_MORNING)?,
             }
             return Ok(Outcome::Same);
