@@ -63,6 +63,7 @@ impl Limits {
             max_order: self.max_order,
             max_session: self.max_session,
             stop_below: self.stop_below,
+            floors: ByName::new(),
             tries: 1,
             run: run.to_owned(),
         })
@@ -534,7 +535,8 @@ fn trade(
     let planned = orders.len();
     let day = of.day.to_string();
     let mut journal = Journal::open(journal, &day)?;
-    let set = limits.of_run(of.day, &run_id)?;
+    let mut set = limits.of_run(of.day, &run_id)?;
+    set.floors = morning.floors();
     journal.begin(&Beginning {
         notes: morning.notes.clone(),
         orders: orders.clone(),

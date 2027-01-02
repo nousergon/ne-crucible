@@ -109,6 +109,32 @@ impl TradingDay {
         self.now = (at, prices);
     }
 
+    /// What is held and has come down to its floor is sold whole now, whatever the plan had for it. Near the close every order
+    /// goes, and then the stop is enough. Its floor goes with that, so a sale that can't be sent isn't tried for ever.
+    pub fn fallen(&mut self, held: &ByName<u64>, floors: &mut ByName<f64>) {
+        floors.retain(|name, floor| {
+            let last = price(&self.now.1, name).filter(|last| last <= floor && !self.late());
+            let shares = held.get(name).copied().unwrap_or(0);
+            let (Some(sized), 1..) = (last, shares) else {
+                return true;
+            };
+            self.waits.retain(|of| of.order.name != *name);
+            let (name, side) = (name.clone(), Side::Sell);
+            let fell = Waiting {
+                order: Order { name, side, shares },
+                sized,
+                support: None,
+                at_once: true,
+            };
+            self.waits.insert(0, fell);
+            false
+        });
+    }
+
+    pub fn late(&self) -> bool {
+        self.timing.all_go(self.now.0)
+    }
+
     /// The next order that goes in this minute, or nothing. `cash` is what there is now, and `gone` all orders that take
     /// of it or of the limit for the day. Ask again once the order is at the broker.
     ///
@@ -154,7 +180,7 @@ impl TradingDay {
         self.waits.iter().enumerate().find_map(|(i, of)| {
             let reason = self.reason(of).filter(|_| of.order.side == Side::Buy)?;
             // A buy that is too dear waits for the money of a sell, if it may wait at all.
-            let may_wait = !of.at_once && !self.timing.all_go(self.now.0);
+            let may_wait = !of.at_once && !self.late();
             if may_wait && sell_waits && worth(of) > money + ROUNDING {
                 return None;
             }

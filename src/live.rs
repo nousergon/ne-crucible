@@ -235,10 +235,10 @@ fn plan(
         (&world).pause();
     }
     let unpriced: Vec<&String> = needed.iter().filter(|name| !prices.contains_key(*name)).collect();
-    let orders = if unpriced.is_empty() {
-        morning.orders(&prices)?
+    let (orders, floors) = if unpriced.is_empty() {
+        (morning.orders(&prices)?, morning.floors())
     } else {
-        Vec::new()
+        Default::default()
     };
     let unpriced = unpriced.into_iter().cloned().collect::<Vec<_>>().join(" ");
     // As in a dry run. Others don't matter here.
@@ -257,9 +257,9 @@ fn plan(
         say!(warn)
     }
     Journal::open(&folder.join(JOURNAL), &day.to_string())?.begin(&Beginning {
+        settings: run::Settings { floors, ..set.clone() },
         notes: morning.notes,
         orders,
-        settings: set.clone(),
     })
 }
 
@@ -414,7 +414,8 @@ mod tests {
 
     #[test]
     fn a_name_without_a_price_leaves_its_share_to_the_others() {
-        let wanted = |_| [("AAA", 10.0), ("CCC", 10.0)];
+        // So far down AAA would be sold whole on another day.
+        let wanted = |_| [("AAA", 8.0), ("CCC", 10.0)];
         let held = |_| [("BBB", 10.0), ("CCC", 10.0)];
         for (prices, lacks) in [(wanted as fn(Time) -> _, "BBB"), (held, "AAA")] {
             let folder = folder();
