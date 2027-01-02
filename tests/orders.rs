@@ -224,12 +224,15 @@ fn the_small_order_of_a_quiet_day_is_another() {
             Small::Taken(plan) => row(&plan.orders[0]),
         }
     });
-    // The holding is a step below its weight, so its order would close that gap too and be larger than allowed.
+    // The holding is below its weight. A step counts from what is held, so its order doesn't close that gap too.
     let behind = json!({"money": 100000.0, "band": 0.02, "max_order": 30000.0, "max_session": 90000.0, "gap": 0.2,
         "weights": {"AAA": 0.1}, "held": {"AAA": 90}, "kept": ["AAA"], "prices": {"AAA": 100.0}, "band_least": 1000.0,
         "steps": {"AAA": 0.015}, "cash": 0.9, "cash_kept": 0.0, "largest": 0.5, "eligible": ["AAA"],
         "forecasts": {"AAA": 0.1}, "buy_multiplier": 1.0});
-    assert_eq!(small_order(&inputs(&behind), &read(&behind)), Ok(Small::Nothing));
+    let Ok(Small::Taken(plan)) = small_order(&inputs(&behind), &read(&behind)) else {
+        panic!("no order");
+    };
+    assert_eq!(plan.orders[0].shares, 15);
     // The computer finds a bit less for the first of two equal steps.
     let mut equal = behind.clone();
     equal["held"] = json!({"AAA": 100, "BBB": 100});

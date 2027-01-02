@@ -4,14 +4,14 @@ use std::collections::BTreeSet;
 
 use serde::Deserialize;
 
-use crate::orders::{ByName, Inputs, Plan, Refused, SHARE_ROUNDING, Side, known, largest_first, limits, plan};
+use crate::orders::{ByName, Inputs, Plan, Refused, SHARE_ROUNDING, Side, known, largest_first, limits, plan, price};
 
 const DUST: f64 = 1e-6;
 
 /// What the portfolio left out, and what a buy must respect. All but the last four are weights.
 #[derive(Clone, Debug, Deserialize)]
 pub struct LeftOut {
-    /// Changes that were too small, as in `Book::left_out`. Above 0 is a buy.
+    /// Changes that were too small, from what is held to what the book would hold with them. Above 0 is a buy.
     pub steps: ByName<f64>,
     pub cash: f64,
     /// So much cash must stay.
@@ -60,7 +60,17 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
     largest_first(&mut steps, SHARE_ROUNDING);
     for (_, name, step) in steps {
         known("a step", step)?;
-        let weight = of.weights.get(name).copied().unwrap_or(0.0);
+        // The book's weight isn't what is held if it left out a change after the weight was set.
+        let held = of
+            .held
+            .get(name)
+            .copied()
+            .filter(|held| *held > 0)
+            .zip(price(&of.prices, name));
+        let weight = match held {
+            Some((held, price)) => held as f64 * price / of.money,
+            None => of.weights.get(name).copied().unwrap_or(0.0),
+        };
         let size = step.abs().min(left.band.max(left.band_least / of.money));
         let (side, size) = if step < 0.0 {
             (Side::Sell, size.min(weight))
@@ -86,12 +96,9 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
         changed.kept.remove(name);
         // A step that the plan refuses, such as one of a name without a price, is passed over like any other.
         let Ok(changed) = plan(&changed) else { continue };
-        let most = size * of.money * (1.0 + DUST);
-        let fits = |shares: u64| of.prices.get(name).is_some_and(|price| shares as f64 * price <= most);
         if let [order] = changed.orders.as_slice()
             && order.name == *name
             && order.side == side
-            && fits(order.shares)
         {
             return Ok(Small::Taken(changed));
         }

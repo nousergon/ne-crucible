@@ -147,15 +147,14 @@ impl Morning {
         let mut kept = BTreeSet::new();
         let mut steps: ByName<f64> = by_name(&names.names, &book.left_out);
         for ((name, stock), weight) in names.names.iter().zip(&names.stocks).zip(&book.weights) {
-            let step = *weight - stock.held;
-            if fits && step.abs() < DUST {
+            let Some(of) = of.positions.get(name) else {
+                continue;
+            };
+            let wanted = shares(weight * open.money, of.price);
+            if (fits && (*weight - stock.held).abs() < DUST) || too_small(wanted, of.shares, of.price, least) {
                 kept.insert(name.clone());
-            } else if let Some(of) = of.positions.get(name)
-                && too_small(shares(weight * open.money, of.price), of.shares, of.price, least)
-            {
-                kept.insert(name.clone());
-                // The one order of a quiet day may take it.
-                steps.insert(name.clone(), step);
+                // All that is left out of the change, for the one order of a quiet day. It is counted from what is held.
+                *steps.entry(name.clone()).or_default() += weight - worth(of) / open.money;
             }
         }
         let mut weights: ByName<f64> = by_name(&names.names, &book.weights);
@@ -485,6 +484,11 @@ pub(crate) mod tests {
             yaml = yaml.replace(from, to);
         }
         let day = morning(&yaml, 499.9999, 10.0, &bars())?.orders(&[("BBB".to_owned(), 10.0)].into())?;
+        assert_eq!(said(&day), [("AAA", Side::Sell, 1, false)]);
+        // With one the day would have no order, and its only one takes the sale that the band left out: what is held is worth a share
+        // more than the book may be.
+        let yaml = yaml.replace("rebalance_band_pct: null", "rebalance_band_pct: 0.05");
+        let day = morning(&yaml, 490.0, 10.0, &bars())?.orders(&[("BBB".to_owned(), 10.0)].into())?;
         assert_eq!(said(&day), [("AAA", Side::Sell, 1, false)]);
         Ok(())
     }
