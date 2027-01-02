@@ -144,7 +144,7 @@ impl Ticket {
 }
 
 /// An order that the broker knows.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Known {
     /// As the broker keeps it. `Key::read` says whether it is ours.
     pub key: String,
