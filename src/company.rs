@@ -108,11 +108,17 @@ const AVERAGE_SHARES: &[&str] = &["WeightedAverageNumberOfDilutedSharesOutstandi
 /// within it. Then all that is due within a year, short-term debt alone, and commercial paper, which is a part of that.
 const DEBT: [&[&str]; 6] = [
     &["LongTermDebt"],
-    &["LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations"],
-    &["LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent"],
+    &["LongTermDebtNoncurrent"],
+    &["LongTermDebtCurrent"],
     &["DebtCurrent"],
     &["ShortTermBorrowings"],
     &["CommercialPaper"],
+];
+/// Long-term debt that is due later, and what is due within a year, with what is owed for leases that count as debt. Most
+/// companies mean the same by it, but some say both.
+const WITH_LEASES: [&[&str]; 2] = [
+    &["LongTermDebtAndCapitalLeaseObligations"],
+    &["LongTermDebtAndCapitalLeaseObligationsCurrent"],
 ];
 /// All of it in one number, the second with what is owed for leases that count as debt.
 const ALL_DEBT: [&[&str]; 2] = [
@@ -147,6 +153,7 @@ fn plain(concept: &str) -> &str {
 pub fn reads(concept: &str) -> bool {
     READ.iter()
         .chain(&DEBT)
+        .chain(&WITH_LEASES)
         .chain(&ALL_DEBT)
         .any(|names| names.contains(&plain(concept)))
 }
@@ -276,7 +283,8 @@ impl Known<'_> {
     /// The parts come from what is named. A company without short-term debt, or with none due soon, doesn't say so, so what
     /// isn't named counts as none, but long-term debt must be named. Then every number about debt must be what the parts
     /// say. If they don't fit, as where a company uses a name in its own way, the sum of all that it names counts, unless a
-    /// part is above it. Otherwise nobody knows.
+    /// part is above it. At last the sums with leases are left out, unless one is below the part that it holds. Otherwise
+    /// nobody knows.
     fn debt(&self) -> Option<f64> {
         let day = self.day?;
         // Nothing, if one of them can't be used.
@@ -286,12 +294,28 @@ impl Known<'_> {
             let all_usable = self.named(names, day).all(usable);
             all_usable.then(|| self.named(names, day).filter_map(values).collect::<Vec<_>>())
         };
-        let parts = DEBT.map(said);
-        if parts.iter().any(Option::is_none) {
+        let (plain, leases) = (DEBT.map(said), WITH_LEASES.map(said));
+        if plain.iter().chain(&leases).any(Option::is_none) {
             return None;
         }
-        let parts = parts.map(Option::unwrap_or_default);
-        Self::of_parts(&parts).or_else(|| {
+        let (plain, leases) = (
+            plain.map(Option::unwrap_or_default),
+            leases.map(Option::unwrap_or_default),
+        );
+        let mut parts = plain.clone();
+        parts[1].extend(&leases[0]);
+        parts[2].extend(&leases[1]);
+        let without_leases = || {
+            let parts = Self::of_parts(&plain)?;
+            let below = |sum: f64, other: f64| other - sum > ROUNDED * other;
+            // Two that differ are as doubtful as one below its part.
+            let doubtful = leases.iter().zip(parts).any(|(sums, part)| {
+                let others = || sums.iter().chain([&part]);
+                sums.iter().any(|sum| others().any(|other| below(*sum, *other)))
+            });
+            (!doubtful).then_some(parts)
+        };
+        let whole = || {
             let all = ALL_DEBT
                 .map(said)
                 .into_iter()
@@ -300,11 +324,16 @@ impl Known<'_> {
             let near = |value: &f64| most - value <= ROUNDED * most;
             let within = |value: &f64| value - most <= ROUNDED * most;
             (all.iter().all(near) && parts.iter().flatten().all(within)).then_some(most)
-        })
+        };
+        let all = |parts: [f64; 3]| parts.iter().sum();
+        Self::of_parts(&parts)
+            .map(all)
+            .or_else(whole)
+            .or_else(|| without_leases().map(all))
     }
 
-    /// What the numbers about parts of the debt, in the order of `DEBT`, say together.
-    fn of_parts(said: &[Vec<f64>; 6]) -> Option<f64> {
+    /// The three parts, as the numbers about them in the order of `DEBT` say together: due later, due soon, and short-term.
+    fn of_parts(said: &[Vec<f64>; 6]) -> Option<[f64; 3]> {
         let most = |values: &Vec<f64>| values.iter().copied().reduce(f64::max);
         let [long, later, soon, due, short, paper] = said.each_ref().map(most);
         let without = |sum: Option<f64>, part: Option<f64>| Some(sum? - part?);
@@ -325,7 +354,7 @@ impl Known<'_> {
         let least = [(later, 0.0), (soon, 0.0), (short, paper)];
         let fits =
             said.iter().zip(parts).all(agree) && least.iter().all(|(part, least)| part >= least || near(*part, *least));
-        fits.then_some(all)
+        fits.then_some([later, soon, short])
     }
 
     /// By how much the newest whole year is above the one so many years before, for each year between.
@@ -888,8 +917,8 @@ mod tests {
         let facts: Vec<Fact> = whole().into_iter().chain(papers).chain([later]).collect();
         assert!(!figure(&facts, DEBT_TO_EQUITY).is_nan());
         // Beside a number that can't be used or says something else, one that can isn't sure either.
-        for names in DEBT {
-            for name in names {
+        for names in DEBT.iter().chain(&WITH_LEASES) {
+            for name in *names {
                 let foreign = Fact {
                     unit: "EUR".into(),
                     ..at(name, 1.0)
@@ -910,6 +939,7 @@ mod tests {
     #[test]
     fn a_debt_that_a_report_sums_up_is_unknown_or_below_its_parts() {
         let [all, leases] = ALL_DEBT.map(|names| names[0]);
+        let [later_leases, soon_leases] = WITH_LEASES.map(|names| names[0]);
         let debt = |named: &[(&str, f64)]| {
             let mut facts = without(DEBT[0][0]);
             facts.extend(named.iter().map(|(name, value)| at(name, *value)));
@@ -930,6 +960,27 @@ mod tests {
             // A sum that can't be used leaves the parts as they are, and no other sum takes its place.
             (&[(all, -1.0), later, soon], Some(110.0)),
             (&[(all, -1.0), (leases, 120.0)], None),
+            // Sums with leases, 15 and 3 of them, beside the parts alone. A company may also say with them all that is long-term.
+            (&[later, soon, (later_leases, 115.0), (soon_leases, 13.0)], Some(110.0)),
+            (&[later, soon, (later_leases, 110.0)], Some(110.0)),
+            (&[long, (later_leases, 130.0)], Some(100.0)),
+            (&[later, soon, (later_leases, 90.0)], None),
+            (&[later, soon, (soon_leases, 8.0)], None),
+            (&[later, soon, (later_leases, -1.0)], None),
+            // Here the parts that they are below follow from other numbers.
+            (&[("LongTermDebt", 110.0), later, (soon_leases, 5.0)], None),
+            (&[("LongTermDebt", 110.0), soon, (later_leases, 90.0)], None),
+            (
+                &[
+                    later,
+                    ("DebtCurrent", 15.0),
+                    ("ShortTermBorrowings", 5.0),
+                    (soon_leases, 8.0),
+                ],
+                None,
+            ),
+            (&[("LongTermDebt", 110.0), later, (soon_leases, 13.0)], Some(110.0)),
+            (&[later, soon, (later_leases, 130.0), (all, 140.0)], Some(140.0)),
         ] {
             assert_eq!(debt(named), expected, "{named:?}");
         }
