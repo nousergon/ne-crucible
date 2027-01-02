@@ -4,7 +4,7 @@
 //! It begins with the account that the engine this replaces had that morning, so what the two do differently on the day is
 //! of that day alone. All its files are in one folder for the day.
 
-use std::{fs, io, path::Path, process::Command, thread};
+use std::{collections::BTreeSet, fs, io, path::Path, process::Command, thread};
 
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -218,8 +218,6 @@ fn plan(
         },
         rules,
     )?;
-    // As in a dry run a holding needs one too, and without all of them nothing is bought or sold for the book, because the
-    // others would get that name's share.
     let mut needed = morning.unpriced();
     needed.extend(positions.keys().cloned());
     replace(&folder.join(NAMES), &serde_json::to_vec(&needed)?)?;
@@ -234,17 +232,14 @@ fn plan(
         prices = next;
         (&world).pause();
     }
-    let unpriced: Vec<&String> = needed.iter().filter(|name| !prices.contains_key(*name)).collect();
-    let (orders, floors) = if unpriced.is_empty() {
-        (morning.orders(&prices)?, morning.floors())
-    } else {
-        Default::default()
-    };
-    let unpriced = unpriced.into_iter().cloned().collect::<Vec<_>>().join(" ");
+    let without: BTreeSet<_> = needed.into_iter().filter(|name| !prices.contains_key(name)).collect();
+    let orders = morning.orders(&prices, &without)?;
+    let floors = morning.floors();
+    let unpriced = without.into_iter().collect::<Vec<_>>().join(" ");
     // As in a dry run. Others don't matter here.
     let unknown = morning.unknown.iter().filter(|name| positions.contains_key(*name));
     let unknown = unknown.cloned().collect::<Vec<_>>().join(" ");
-    let fine = unpriced.is_empty() && unknown.is_empty() && !morning.fallback && eve.splits_known;
+    let fine = !orders.is_empty() && unpriced.is_empty() && unknown.is_empty() && !morning.fallback && eve.splits_known;
     macro_rules! say {
         ($how:ident) => {
             $how!(%day, run = set.run, planned = orders.len(), worth_before = account.worth, fallback = morning.fallback,
@@ -341,7 +336,8 @@ mod tests {
             halts,
             prices,
         };
-        let (rules, limits) = rules().unwrap();
+        let (mut rules, limits) = rules().unwrap();
+        rules.book.max_position_pct = Some(0.45);
         let day = Date::parse(DAY).unwrap();
         let set = limits.of_run(day, "run").unwrap();
         claim(folder).unwrap();
@@ -413,21 +409,63 @@ mod tests {
     }
 
     #[test]
-    fn a_name_without_a_price_leaves_its_share_to_the_others() {
-        // So far down AAA would be sold whole on another day.
-        let wanted = |_| [("AAA", 8.0), ("CCC", 10.0)];
-        let held = |_| [("BBB", 10.0), ("CCC", 10.0)];
-        for (prices, lacks) in [(wanted as fn(Time) -> _, "BBB"), (held, "AAA")] {
+    fn a_name_without_a_price_leaves_its_share_in_cash() {
+        let both = |_| [("AAA", 10.0), ("BBB", 10.0)];
+        let one = |_| [("AAA", 10.0), ("BBB", 0.0)];
+        let neither = |_| [("AAA", 0.0), ("BBB", 0.0)];
+        let dear = |_| [("AAA", 500.0), ("BBB", 500.0)];
+        for (prices, lacks, planned, cash) in [
+            (both as fn(Time) -> _, "", 2, 100.0),
+            (one, "BBB", 1, 550.0),
+            (neither, "AAA BBB", 0, 1000.0),
+            (dear, "", 0, 1000.0),
+        ] {
             let folder = folder();
-            let (eve, (cash, mut positions, notes)) = opens().unwrap();
-            let (shares, cost, price) = (1, 10.0, 10.0);
-            positions.insert("AAA".into(), Position { shares, cost, price });
-            let end = traded(&folder, 240, Time::MAX, prices, (eve, (cash, positions, notes)));
-            assert!(end.rows.iter().all(|row| row.stop.is_some()) && end.cash == 1000.0);
-            assert_eq!(end.without_stop.is_empty(), lacks != "AAA");
-            let names: Vec<String> = serde_json::from_slice(&fs::read(folder.join(NAMES)).unwrap()).unwrap();
-            assert!(names.contains(&lacks.to_owned()));
+            let path = folder.join("log");
+            let writer = fs::File::create(&path).unwrap();
+            let log = tracing_subscriber::fmt().json().with_writer(writer).finish();
+            let end =
+                tracing::subscriber::with_default(log, || traded(&folder, 240, Time::MAX, prices, opens().unwrap()));
+            assert_eq!(end.cash, cash);
+            assert_eq!(end.held.len(), planned);
+            if planned > 0 {
+                assert_eq!(end.held["AAA"], 45);
+            }
+            if planned == 2 {
+                assert_eq!(end.held["BBB"], 45);
+            }
+            let log = fs::read_to_string(path).unwrap();
+            let mut lines = log
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+            let line = lines
+                .find(|line| line["fields"]["message"] == "the day's orders")
+                .unwrap();
+            assert_eq!(line["fields"]["unpriced"], lacks);
+            assert_eq!(line["fields"]["planned"], planned);
+            assert_eq!(line["level"], if planned == 2 { "INFO" } else { "WARN" });
             fs::remove_dir_all(folder).unwrap();
         }
+    }
+
+    #[test]
+    fn a_holding_without_a_price_loses_its_floor_or_stops_a_buy() {
+        let folder = folder();
+        let (eve, (cash, mut positions, notes)) = opens().unwrap();
+        // Hard risk and the gap from the close would each sell it whole at the old price.
+        let (shares, cost, price) = (1, 25.0, 8.0);
+        positions.insert("AAA".into(), Position { shares, cost, price });
+        // A price comes in time for a stop, too late for the book.
+        let prices = |now| [("AAA", if now < OPEN + FIRST { 0.0 } else { 10.0 }), ("BBB", 10.0)];
+        let end = traded(&folder, 240, Time::MAX, prices, (eve, (cash, positions, notes)));
+        let names: Vec<String> = serde_json::from_slice(&fs::read(folder.join(NAMES)).unwrap()).unwrap();
+        assert!(names.iter().any(|name| name == "AAA"));
+        assert_eq!(end.held["AAA"], 1);
+        assert_eq!(end.held["BBB"], 45);
+        assert!(end.without_stop.is_empty());
+        let journal = Journal::open(&folder.join(JOURNAL), DAY).unwrap();
+        let (today, _) = journal.beginnings().unwrap();
+        assert!(today.unwrap().settings.floors.contains_key("AAA"));
+        fs::remove_dir_all(folder).unwrap();
     }
 }

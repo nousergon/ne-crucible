@@ -519,8 +519,7 @@ fn trade(
         volumes: of.volumes,
     };
     let morning = Morning::new(&before, rules)?;
-    // As on a real day nothing is bought or sold for the book if a name that needs a price has none, because the others would
-    // then get its share. The stops still protect what is held.
+    // A dry run needs every price to trade the book. The stops still protect what is held.
     let needed = morning.unpriced();
     let unpriced = needed
         .iter()
@@ -528,7 +527,7 @@ fn trade(
         .filter(|name| !priced.contains(*name));
     let unpriced: Vec<String> = unpriced.cloned().collect();
     let orders = if unpriced.is_empty() {
-        morning.orders(&market.prices(&needed)?)?
+        morning.orders(&market.prices(&needed)?, &BTreeSet::new())?
     } else {
         Vec::new()
     };

@@ -172,8 +172,10 @@ The day begins with the account that the engine this replaces had that morning, 
 
 A day that broke off is over. What it had seen of the prices is gone, so `live` refuses a folder in which a day was begun, and
 the files say how far it came. If a name that the book wants or holds has no price within five minutes of the open, or of a
-later start of `live`, what it calculates before included, there are no orders for the book on the day, only stops. An order
-whose name has no price at its moment waits for the next one. What is held and has no price at the close is named in `end.json`.
+later start of `live`, including calculation time, only that name goes without a book order for the day. It keeps its shares
+and its stop floor, and money meant to buy it stays in cash. `the day's orders` warns if any names are `unpriced` or if no orders
+are planned. An order whose name has no price at its moment waits for the next one. What is held and has no price at the
+close is named in `end.json`.
 The morning takes far more memory than the day, so `live` starts it as a program of its own, `live-morning`, which is of no use
 alone.
 

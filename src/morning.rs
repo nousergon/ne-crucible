@@ -196,8 +196,7 @@ impl Morning {
         })
     }
 
-    /// The names that need a price now, beside those held. Without one of them there are no orders, because the one small
-    /// order of a quiet day would otherwise go to another name.
+    /// The names that need a price now, beside those held.
     pub fn unpriced(&self) -> BTreeSet<String> {
         let weights = self.wanted.weights.iter().filter(|(_, weight)| **weight > 0.0);
         let names = weights.map(|(name, _)| name).chain(self.left_out.steps.keys());
@@ -217,19 +216,32 @@ impl Morning {
     }
 
     /// `prices` of the names that had none. Those held keep the price that the book was made with.
-    pub fn orders(&self, prices: &ByName<f64>) -> Result<Vec<Waiting>, Fault> {
+    /// Names in `without` keep their shares and leave any money for new shares in cash.
+    pub fn orders(&self, prices: &ByName<f64>, without: &BTreeSet<String>) -> Result<Vec<Waiting>, Fault> {
         let mut wanted = self.wanted.clone();
+        let mut left = self.left_out.clone();
+        for name in without {
+            left.steps.remove(name);
+            // A holding still takes up room in the book. Neither a gap nor hard risk may sell it.
+            if wanted.held.contains_key(name) {
+                wanted.kept.insert(name.clone());
+                wanted.forced.remove(name);
+                wanted.closes.remove(name);
+            } else {
+                wanted.weights.remove(name);
+            }
+        }
         for (name, price) in prices {
             wanted.prices.entry(name.clone()).or_insert(*price);
         }
         if let Some(name) = self
             .unpriced()
             .into_iter()
-            .find(|name| price(&wanted.prices, name).is_none())
+            .find(|name| !without.contains(name) && price(&wanted.prices, name).is_none())
         {
             return Err(Refused::NoPrice(name).into());
         }
-        let plan = match small_order(&wanted, &self.left_out)? {
+        let plan = match small_order(&wanted, &left)? {
             Small::Taken(plan) => plan,
             Small::NotNeeded | Small::Nothing => plan(&wanted)?,
         };
@@ -307,12 +319,15 @@ pub(crate) mod tests {
     fn orders(band: &str, price: f64, bars: &[Bar]) -> Result<Vec<Waiting>, Fault> {
         let morning = morning(&SETTINGS.replace("BAND", band), 1000.0, price, bars)?;
         assert_eq!(morning.unpriced(), ["BBB".to_owned()].into());
-        assert!(
-            morning.orders(&ByName::new()).is_err(),
-            "a name without a price is passed over"
-        );
+        assert!(matches!(
+            morning.orders(&ByName::new(), &BTreeSet::new()),
+            Err(Fault::Refused(Refused::NoPrice(name))) if name == "BBB"
+        ));
         // Another price of a name held doesn't count, or its order wouldn't fit the book.
-        morning.orders(&[("AAA".to_owned(), 1.0), ("BBB".to_owned(), 10.0)].into())
+        morning.orders(
+            &[("AAA".to_owned(), 1.0), ("BBB".to_owned(), 10.0)].into(),
+            &BTreeSet::new(),
+        )
     }
 
     fn morning(yaml: &str, money: f64, price: f64, bars: &[Bar]) -> Result<Morning, Fault> {
@@ -389,7 +404,16 @@ pub(crate) mod tests {
         // Unless it may only have split.
         let day = morning_if(false, &SETTINGS.replace("BAND", "null"), 1000.0, 8.0, &bars)?;
         let prices = day.unpriced().into_iter().map(|name| (name, 10.0)).collect();
-        assert!(day.orders(&prices)?.iter().all(|of| !of.at_once));
+        assert!(day.orders(&prices, &BTreeSet::new())?.iter().all(|of| !of.at_once));
+        Ok(())
+    }
+
+    #[test]
+    fn a_quiet_day_trades_a_holding_without_a_price() -> Result<(), Fault> {
+        let day = morning(&SETTINGS.replace("BAND", "0.95"), 1000.0, 9.0, &bars())?;
+        let without = ["AAA".to_owned(), "BBB".to_owned()].into();
+        assert!(day.left_out.steps.contains_key("AAA"));
+        assert!(day.orders(&ByName::new(), &without)?.is_empty());
         Ok(())
     }
 
@@ -421,7 +445,7 @@ pub(crate) mod tests {
             let day = morning(&yaml, 1000.0, 10.0, &some)?;
             assert_eq!(day.unknown, ["AAA", "BBB", "CCC"].map(str::to_owned).into());
             let sales = |of: &Waiting| of.order.side == Side::Sell;
-            assert!(day.orders(&ByName::new())?.iter().all(sales));
+            assert!(day.orders(&ByName::new(), &BTreeSet::new())?.iter().all(sales));
         }
         Ok(())
     }
@@ -441,7 +465,7 @@ pub(crate) mod tests {
             let day = morning(&yaml, 1000.0, 10.4, bars)?;
             let prices = day.unpriced().into_iter().map(|name| (name, 10.0)).collect();
             Ok(day
-                .orders(&prices)?
+                .orders(&prices, &BTreeSet::new())?
                 .into_iter()
                 .map(|of| of.order)
                 .find(|of| of.side == Side::Sell))
@@ -456,7 +480,8 @@ pub(crate) mod tests {
         // It is worth half of the book, and may be a twentieth of a cent less.
         let yaml = SETTINGS.replace("BAND", "null");
         let yaml = yaml.replace("max_position_pct: 0.5", "max_position_pct: 0.4999995");
-        let day = morning(&yaml, 1000.0, 10.0, &bars())?.orders(&[("BBB".to_owned(), 10.0)].into())?;
+        let day =
+            morning(&yaml, 1000.0, 10.0, &bars())?.orders(&[("BBB".to_owned(), 10.0)].into(), &BTreeSet::new())?;
         assert!(!day.is_empty() && day.iter().all(|of| of.order.name != "AAA"));
         Ok(())
     }
@@ -472,7 +497,7 @@ pub(crate) mod tests {
         assert_eq!((sells("0.02")?, sells("0.03")?), (vec![2], vec![]));
         // It is worth 600, and the book may be 595 in all, half of it in one name.
         let yaml = SETTINGS.replace("BAND", "0.02");
-        let day = morning(&yaml, 595.0, 12.0, &bars())?.orders(&[("BBB".to_owned(), 10.0)].into())?;
+        let day = morning(&yaml, 595.0, 12.0, &bars())?.orders(&[("BBB".to_owned(), 10.0)].into(), &BTreeSet::new())?;
         assert_eq!(said(&day)[0], ("AAA", Side::Sell, 26, false));
         // The holding is the whole book and stays, but it is worth a fraction of a cent too much.
         let mut yaml = SETTINGS.replace("BAND", "0.95");
@@ -483,7 +508,8 @@ pub(crate) mod tests {
         ] {
             yaml = yaml.replace(from, to);
         }
-        let day = morning(&yaml, 499.9999, 10.0, &bars())?.orders(&[("BBB".to_owned(), 10.0)].into())?;
+        let day =
+            morning(&yaml, 499.9999, 10.0, &bars())?.orders(&[("BBB".to_owned(), 10.0)].into(), &BTreeSet::new())?;
         assert_eq!(said(&day), [("AAA", Side::Sell, 1, false)]);
         Ok(())
     }
