@@ -85,6 +85,8 @@ fn money_or_a_limit_that_is_no_number_sells_or_buys_everything() {
         refuses("money", Inputs { money: n, ..of() });
         refuses("gap", Inputs { gap: n, ..of() });
     }
+    // Each order would be cut to less than it is worth to send.
+    refuses("band", Inputs { band: 501.0, ..of() });
     // So near a stop would sell what hasn't fallen at all.
     refuses("gap", Inputs { gap: 1e-9, ..of() });
     let mut bad = good;
@@ -163,6 +165,14 @@ fn a_sale_under_the_band_is_paid_from_the_cash_that_must_stay() {
     // A change as large as the band isn't under it.
     assert_eq!(of(20.0 + 1e-9, 2), sells);
     assert_eq!(of(21.0, 2), [json!(["BBB", "buy", 38])]);
+    // BBB would get less than the band, so what there is goes to CCC.
+    let of = inputs(
+        &json!({"money": 1000.0, "max_order": 500.0, "max_session": 900.0, "gap": 0.2, "band": 40.0, "cash_kept": 0.02,
+        "weights": {"AAA": 0.47, "BBB": 0.5, "CCC": 0.01}, "held": {"AAA": 50, "BBB": 46},
+        "prices": {"AAA": 10.0, "BBB": 10.0, "CCC": 10.0}}),
+    );
+    let orders: Vec<Value> = plan(&of).unwrap().orders.iter().map(row).collect();
+    assert_eq!(orders, [json!(["CCC", "buy", 1])]);
     // A book that keeps less than that is bought whole.
     let of = inputs(
         &json!({"money": 1000.0, "max_order": 500.0, "max_session": 900.0, "gap": 0.2, "cash_kept": 0.1,

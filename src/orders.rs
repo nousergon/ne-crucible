@@ -157,6 +157,10 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     if of.money == 0.0 {
         return Err(Refused::NotUsable("money"));
     }
+    // An order cut at the largest one could be under the band then.
+    if of.band > of.max_order {
+        return Err(Refused::NotUsable("band"));
+    }
     if of.gap < NEAREST_STOP {
         return Err(Refused::NotUsable("gap"));
     }
@@ -240,20 +244,17 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     });
     let mut room = of.weights.values().sum::<f64>().max(1.0 - of.cash_kept) * of.money - stays.sum::<f64>()
         + ROUNDING * of.held.len() as f64;
-    for buy in &mut buys {
-        buy.shares = buy.shares.min(shares(room, worth(&buy.name, 1)));
-        room -= worth(&buy.name, buy.shares);
-    }
-    // What is left of a purchase may be under the band now.
-    let still = |buy: &Order| {
-        !too_small(
-            held(&buy.name) + buy.shares,
-            held(&buy.name),
-            worth(&buy.name, 1),
-            of.band,
-        )
-    };
-    buys.retain(|buy| buy.shares > 0 && still(buy));
+    buys.retain_mut(|buy| {
+        let (held, price) = (held(&buy.name), worth(&buy.name, 1));
+        let most = shares(room, price);
+        // What is left of it may be under the band now. Then its money is there for the next one.
+        let goes = buy.shares <= most || (most > 0 && !too_small(held + most, held, price, of.band));
+        buy.shares = buy.shares.min(most);
+        if goes {
+            room -= worth(&buy.name, buy.shares);
+        }
+        goes
+    });
     // Only what will go counts against the limit for the day.
     if all(&orders[at_once..]) + all(&buys) > of.max_session + ROUNDING {
         return Err(Refused::OverALimit("all orders together".into()));
