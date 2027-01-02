@@ -56,4 +56,4 @@ One row per module. A new module adds its row.
 | `src/why.rs` | What each stock made for the book in a day or in several, and the largest gains and losses |
 | `src/recipe.rs` | Reading what a model learns, from what and how often, with the recipes behind it |
 | `src/stops.rs` | Which stops at the broker to cancel and to place |
-| `src/recorded.rs` | Reading a recorded day of Crucible, sharing the Parquet price-row mapping, and comparing a book built here with its recorded one |
+| `src/recorded.rs` | Reading a recorded day of Crucible and the account it had before a session, sharing the Parquet price-row mapping, and comparing a book built here with its recorded one |

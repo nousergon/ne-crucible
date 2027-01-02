@@ -239,6 +239,15 @@ impl Date {
         Self(self.0 + days)
     }
 
+    /// The last trading day before this day.
+    pub fn session_before(self) -> Result<Self, Fault> {
+        let mut before = self.days_later(-1);
+        while !before.is_trading_day()? {
+            before = before.days_later(-1);
+        }
+        Ok(before)
+    }
+
     /// The newest last day of a quarter that is not after this day.
     pub fn newest_quarter_end(self) -> Self {
         let (year, month, _) = self.next().civil();

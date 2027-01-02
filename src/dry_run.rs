@@ -34,12 +34,12 @@ use crate::{
 };
 
 /// No broker has it, so nothing of a dry run passes for an order of a real account.
-const ACCOUNT: &str = "DRY-RUN";
+pub(crate) const ACCOUNT: &str = "DRY-RUN";
 
 /// `dry_run.yaml`: what the day's book leaves open.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Limits {
+pub(crate) struct Limits {
     /// Of the first day.
     cash: f64,
     /// The most money that the book uses.
@@ -51,6 +51,71 @@ struct Limits {
     cash_kept: f64,
     stop_below: f64,
     moments: Moments,
+}
+
+impl Limits {
+    /// How the orders of a session go at a pretended broker. It does everything at once, so one try is enough.
+    pub(crate) fn of_run(&self, day: Date, run: &str) -> Result<run::Settings, Fault> {
+        Ok(run::Settings {
+            account: ACCOUNT.into(),
+            timing: Timing::new(self.moments.clone(), OPEN, close(day)?)?,
+            cash_kept: self.cash_kept,
+            max_order: self.max_order,
+            max_session: self.max_session,
+            stop_below: self.stop_below,
+            tries: 1,
+            run: run.to_owned(),
+        })
+    }
+}
+
+/// The operator's settings for a day's book and its orders.
+pub(crate) fn rules(folder: &Path) -> Result<(Rules, Limits), Fault> {
+    let book = setting(folder, "s_params.yaml")?;
+    let limits: Limits = serde_yaml_ng::from_str(&setting(folder, "dry_run.yaml")?)?;
+    let rules = Rules {
+        book: settings::settings(&book)?,
+        money: limits.money,
+        recipe: settings::recipe(&setting(folder, RECIPE)?)?,
+        hard_risk: hard_risk::limits(&book)?,
+        max_order: limits.max_order,
+        max_session: limits.max_session,
+        gap: limits.gap,
+        least_small: limits.least_small,
+    };
+    Ok((rules, limits))
+}
+
+/// What ne-data and the model say of a day before it begins.
+pub(crate) struct Eve {
+    pub session: Session,
+    /// Until the session before, as the vendor wrote them then.
+    went: Vec<Bar>,
+    /// The same in shares of the day, as far as the morning knows what splits.
+    pub bars: Vec<Bar>,
+    pub splits_known: bool,
+    pub volumes: ByName<f64>,
+}
+
+impl Eve {
+    /// `floor` is the dollar volume a name must trade in a day to count as liquid.
+    pub(crate) fn read(store: &Path, scores: &Path, settings: &Path, day: Date, floor: f64) -> Result<Self, Fault> {
+        let known = day.session_before()?.to_string();
+        let built = collected::day(store, &known)?;
+        let features = features::build(&built.bars, &known, &built.companies, floor)?;
+        let members = rankings::members(&features, &rankings::cut(&setting(settings, "u_arm.yaml")?)?)?;
+        let scores = model::read_scores(scores, &known)?;
+        // Also of what is in no index, such as the benchmark and a holding that has left.
+        let went = collected::bars(&collected::newest(store, &known)?)?;
+        let mut bars = went.clone();
+        Ok(Self {
+            session: session::build(&scores, &members, &built.bars, &features, &known),
+            splits_known: collected::in_shares_of(store, day, &mut bars)?,
+            volumes: features.volumes()?,
+            went,
+            bars,
+        })
+    }
 }
 
 /// A holding between two days.
@@ -265,47 +330,20 @@ pub fn benchmark(settings: &Path) -> Result<String, Fault> {
 /// Trades `day`. `floor` is the dollar volume a name must trade in a day to count as liquid.
 pub fn dry_run(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
     let on = Date::parse(day)?;
-    let mut before = on.days_later(-1);
-    while !before.is_trading_day()? {
-        before = before.days_later(-1);
-    }
-    let last = files.last.map(|path| read(path, before)).transpose()?;
-    let of = |name: &str| setting(files.settings, name);
-    let (book, recipe) = (of("s_params.yaml")?, of(RECIPE)?);
-    let limits: Limits = serde_yaml_ng::from_str(&of("dry_run.yaml")?)?;
-    let rules = Rules {
-        book: settings::settings(&book)?,
-        money: limits.money,
-        recipe: settings::recipe(&recipe)?,
-        hard_risk: hard_risk::limits(&book)?,
-        max_order: limits.max_order,
-        max_session: limits.max_session,
-        gap: limits.gap,
-        least_small: limits.least_small,
-    };
-
-    let known = before.to_string();
-    let built = collected::day(files.store, &known)?;
-    let features = features::build(&built.bars, &known, &built.companies, floor)?;
-    let members = rankings::members(&features, &rankings::cut(&of("u_arm.yaml")?)?)?;
-    let scores = model::read_scores(files.scores, &known)?;
-    let session = session::build(&scores, &members, &built.bars, &features, &known);
-    let volumes = features.volumes()?;
-    // Also of what is in no index, such as the benchmark and a holding that has left.
-    let went = collected::bars(&collected::newest(files.store, &known)?)?;
-    let mut bars = went.clone();
-    let splits_known = collected::in_shares_of(files.store, on, &mut bars)?;
+    let last = files.last.map(|path| read(path, on.session_before()?)).transpose()?;
+    let (rules, limits) = rules(files.settings)?;
+    let eve = Eve::read(files.store, files.scores, files.settings, on, floor)?;
     let published = collected::newest(files.store, day)?;
     let mut prices = collected::bars(&published)?;
     prices.retain(|bar| bar.day == day);
 
     let known = Known {
         day: on,
-        session: &session,
-        went: &went,
-        bars: &bars,
-        splits_known,
-        volumes: &volumes,
+        session: &eve.session,
+        went: &eve.went,
+        bars: &eve.bars,
+        splits_known: eve.splits_known,
+        volumes: &eve.volumes,
         night: &collected::over_night(&published, on)?,
         prices: &prices,
     };
@@ -502,17 +540,7 @@ fn trade(
         run: run_id.clone(),
     })?;
 
-    let set = run::Settings {
-        account: ACCOUNT.into(),
-        timing: Timing::new(limits.moments.clone(), OPEN, close)?,
-        cash_kept: limits.cash_kept,
-        max_order: limits.max_order,
-        max_session: limits.max_session,
-        stop_below: limits.stop_below,
-        // The pretended broker does everything at once.
-        tries: 1,
-        run: run_id.clone(),
-    };
+    let set = limits.of_run(of.day, &run_id)?;
     // Without orders for the book the stops of the session before stay as they are.
     let unsent = if unpriced.is_empty() {
         let end = run(&mut market, &mut &clock, &mut journal, &set, orders);
@@ -694,6 +722,33 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    /// The settings of the book and of the orders.
+    pub(crate) fn rules() -> Result<(Rules, Limits), Fault> {
+        let yaml = SETTINGS.replace("BAND", "0.02");
+        let limits = limits();
+        let rules = Rules {
+            book: settings::settings(&yaml)?,
+            money: limits.money,
+            recipe: settings::recipe(RECIPE)?,
+            hard_risk: hard_risk::limits(&yaml)?,
+            max_order: limits.max_order,
+            max_session: limits.max_session,
+            gap: limits.gap,
+            least_small: limits.least_small,
+        };
+        Ok((rules, limits))
+    }
+
+    fn session() -> Session {
+        Session {
+            tickers: ["AAA", "BBB", "CCC"].map(str::to_owned).into(),
+            alpha: vec![0.3, 0.2, 0.0],
+            spread: None,
+            eligible: vec![true; 3],
+            stance_cap: vec![1.0; 3],
+        }
+    }
+
     /// Trades a day on which each of these names had these prices, and every other one 10 all day.
     fn traded(day: &str, last: Option<&Done>, bars: &[Bar], prices: &[(&str, [f64; 3])]) -> Result<Done, Fault> {
         traded_after(&[], true, day, last, bars, prices)
@@ -708,18 +763,7 @@ pub(crate) mod tests {
         bars: &[Bar],
         prices: &[(&str, [f64; 3])],
     ) -> Result<Done, Fault> {
-        let yaml = SETTINGS.replace("BAND", "0.02");
-        let limits = limits();
-        let rules = Rules {
-            book: settings::settings(&yaml)?,
-            money: limits.money,
-            recipe: settings::recipe(RECIPE)?,
-            hard_risk: hard_risk::limits(&yaml)?,
-            max_order: limits.max_order,
-            max_session: limits.max_session,
-            gap: limits.gap,
-            least_small: limits.least_small,
-        };
+        let (rules, limits) = rules()?;
         let names = ["AAA", "BBB", "CCC"].map(str::to_owned);
         let mut today: ByName<Bar> = names
             .iter()
@@ -741,13 +785,7 @@ pub(crate) mod tests {
         }
         let known = Known {
             day: Date::parse(day)?,
-            session: &Session {
-                tickers: names.to_vec(),
-                alpha: vec![0.3, 0.2, 0.0],
-                spread: None,
-                eligible: vec![true; 3],
-                stance_cap: vec![1.0; 3],
-            },
+            session: &session(),
             went,
             bars: &bars,
             splits_known: announced,

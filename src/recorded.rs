@@ -18,10 +18,13 @@ use parquet::{
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
-    Fault, company,
+    Fault,
+    calendar::Date,
+    company,
     features::{Bar, Company, Features, Funds, VOLUME},
     lineup::{Known, Lineup, lineup},
-    orders::{shares, too_small},
+    opening::{Notes, Position},
+    orders::{ByName, shares, too_small},
     portfolio::{Book, Stock},
     settings::{self, Recipe, Settings},
 };
@@ -596,6 +599,78 @@ struct RiskRecord {
     carried_from: Option<String>,
 }
 
+/// What the record says of the account before a session, beside the rest of the book.
+#[derive(Deserialize)]
+struct Morning {
+    trading_day: String,
+    session_date: String,
+    rows: Vec<Opened>,
+}
+
+#[derive(Deserialize)]
+struct Opened {
+    ticker: String,
+    previous_shares: Option<i64>,
+    avg_cost_usd: Option<f64>,
+    share_price_usd: Option<f64>,
+    held_sessions: Option<u32>,
+}
+
+/// What the engine this replaces had before the session of `day`, `before` being the one before it: cash, holdings at the
+/// prices of that moment, and the notes that go with them. `folder` has three of its records: the order book that it made
+/// for the session, the hard-risk decision of the same morning, and that of an earlier one.
+pub fn opening(folder: &Path, before: Date, day: Date) -> Result<(f64, ByName<Position>, Notes), Fault> {
+    let wrong = |what: &str| Fault::Input(format!("the recorded morning {what}"));
+    let book: Morning = json(&folder.join("order_book.json"))?;
+    let risk: RiskRecord = json(&folder.join("hard_risk.json"))?;
+    let last: RiskRecord = json(&folder.join("previous_hard_risk.json"))?;
+    let known = before.to_string();
+    if book.session_date != day.to_string() || book.trading_day != known || risk.trading_day != known {
+        return Err(wrong("is of another session"));
+    }
+    if Date::parse(&last.trading_day)? >= before {
+        return Err(wrong("carries on from no earlier session"));
+    }
+    let (mut positions, mut since, mut worth) = (ByName::new(), BTreeMap::new(), 0.0);
+    for of in book.rows {
+        let Some(shares) = of.previous_shares.filter(|shares| *shares != 0) else {
+            continue;
+        };
+        let shares = u64::try_from(shares).map_err(|_| wrong("has a name sold short"))?;
+        let priced = of.avg_cost_usd.zip(of.share_price_usd);
+        let (cost, price) = priced.ok_or_else(|| wrong("has a holding without a cost or a price"))?;
+        worth += shares as f64 * price;
+        // It counts the session itself too. One that the session before bought isn't in its notes.
+        let bought = match of.held_sessions {
+            Some(0 | 1) => return Err(wrong("has a holding of before the session that it says came with it")),
+            Some(sessions) => Some(earlier(day, sessions - 1)?),
+            None => None,
+        };
+        if bought != Some(before) {
+            since.insert(of.ticker.clone(), bought);
+        }
+        if positions.insert(of.ticker, Position { shares, cost, price }).is_some() {
+            return Err(wrong("names a holding twice"));
+        }
+    }
+    let notes = Notes {
+        day: before,
+        peak: last.peak_nav_usd,
+        lockouts: last.lockouts,
+        since,
+    };
+    Ok((risk.nav_usd - worth, positions, notes))
+}
+
+/// The day so many sessions before `day`.
+fn earlier(day: Date, sessions: u32) -> Result<Date, Fault> {
+    let mut on = day;
+    for _ in 0..sessions {
+        on = on.session_before()?;
+    }
+    Ok(on)
+}
+
 /// Decides a recorded day's hard risk again and returns what differs from the recorded decision, empty when
 /// nothing does. The names held are those the recorded losses list: with the loss floor on, a held name without
 /// a usable price stops the session, so a recorded session priced every one.
@@ -698,5 +773,52 @@ mod tests {
             assert_eq!(rows(&file, &[], &["price"]).is_ok(), right);
         }
         fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn a_recorded_morning_of_another_day_or_with_other_ages_opens_the_day() {
+        let folder = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&folder).unwrap();
+        let risk = |day: &str, worth: f64| {
+            serde_json::json!({"trading_day": day, "loss_from_cost": {}, "nav_usd": worth, "peak_nav_usd": 2000.0,
+                "forced": {}, "new_exits": {}, "drawdown": null, "buy_multiplier": 1.0, "circuit_breaker": false,
+                "lockouts": {"OUT": {"exit_day": "2026-03-02", "reason": "", "through": "2026-03-04"}}, "carried_from": null})
+        };
+        let row = |name: &str, shares: Option<i64>, sessions: Option<u32>| {
+            serde_json::json!({"ticker": name, "previous_shares": shares, "avg_cost_usd": 8.0, "share_price_usd": 10.0,
+                "held_sessions": sessions})
+        };
+        let write = |name: &str, what: serde_json::Value| fs::write(folder.join(name), what.to_string()).unwrap();
+        let book = |rows: Vec<serde_json::Value>| serde_json::json!({"trading_day": "2026-03-03", "session_date": "2026-03-04", "rows": rows});
+        write("hard_risk.json", risk("2026-03-03", 1500.0));
+        write("previous_hard_risk.json", risk("2026-03-02", 9.0));
+        let rows = vec![
+            row("LAST", Some(20), Some(2)),
+            row("OLD", Some(30), Some(4)),
+            row("UNKNOWN", Some(50), None),
+            row("NEVER", Some(0), None),
+            row("FUND", None, None),
+        ];
+        write("order_book.json", book(rows));
+        let (before, day) = (Date::parse("2026-03-03").unwrap(), Date::parse("2026-03-04").unwrap());
+        let (cash, positions, notes) = opening(&folder, before, day).unwrap();
+        assert_eq!((cash, positions.len(), positions["OLD"].cost), (500.0, 3, 8.0));
+        assert!((notes.peak, notes.lockouts.len()) == (2000.0, 1));
+        // The session before bought LAST, so its notes don't have it. Three sessions ago was the Friday.
+        let friday = Some(Date::parse("2026-02-27").unwrap());
+        assert_eq!(
+            notes.since,
+            [("OLD".to_owned(), friday), ("UNKNOWN".to_owned(), None)].into()
+        );
+
+        assert!(opening(&folder, day, day.next()).is_err());
+        for bad in [row("A", Some(-1), None), row("A", Some(1), Some(1))] {
+            write("order_book.json", book(vec![bad]));
+            assert!(opening(&folder, before, day).is_err());
+        }
+        write("order_book.json", book(vec![]));
+        write("previous_hard_risk.json", risk("2026-03-03", 9.0));
+        assert!(opening(&folder, before, day).is_err());
+        fs::remove_dir_all(folder).unwrap();
     }
 }

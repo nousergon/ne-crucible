@@ -3,13 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use super::{Account, Broker, Key, Known, Ticket};
 use crate::{
     Fault,
     orders::{ByName, Order, Side, is_price},
 };
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Pretend {
     pub id: String,
     pub cash: f64,
