@@ -749,6 +749,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// The evening before a day on which nothing splits.
+    pub(crate) fn unsplit(bars: Vec<Bar>) -> Eve {
+        Eve {
+            session: session(),
+            went: bars.clone(),
+            volumes: ["AAA", "BBB", "CCC"].map(|name| (name.to_owned(), 1.0)).into(),
+            bars,
+            splits_known: true,
+        }
+    }
+
     /// Trades a day on which each of these names had these prices, and every other one 10 all day.
     fn traded(day: &str, last: Option<&Done>, bars: &[Bar], prices: &[(&str, [f64; 3])]) -> Result<Done, Fault> {
         traded_after(&[], true, day, last, bars, prices)

@@ -17,7 +17,7 @@ use crate::{Fault, calendar::Date, orders::ByName, quotes, timing::Time};
 /// Read here: the newest prices, as ne-data's `quotes --names` prints them. Somebody else keeps it new.
 const QUOTES: &str = "quotes.json";
 /// The pretended broker, after each change.
-const BROKER: &str = "broker.json";
+pub const BROKER: &str = "broker.json";
 
 /// The pretended broker at the prices of now. Each answer is of one moment: it reads the prices, then the clock, once, and all
 /// that it changes is of then. It never goes by what was before. After the close it refuses each order and fills none. One can

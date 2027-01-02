@@ -17,7 +17,7 @@ Needs [rustup](https://rustup.rs) and `make`. The first `cargo` command installs
 names the commit that wrote it. Each comparing step takes `DAYS_FOLDER DAY...`, prints one JSON line per day and a last
 line, done or failed, and exits 0 if every day is the same, 1 if at least one day differs and every day was built,
 or 2 if at least one day was not built or for a usage error. The failed line says how many days differ and how
-many were not built. `features`, `members`, `session`, `chain`, `write-features` and `dry-run` need
+many were not built. `features`, `members`, `session`, `chain`, `write-features`, `dry-run` and `live` need
 `NE_CRUCIBLE_LIQUIDITY_FLOOR_USD`, the dollar volume a liquid name must trade in a day.
 `account` needs `NE_CRUCIBLE_GATEWAY` (host and port of IB Gateway), `NE_CRUCIBLE_GATEWAY_CLIENT` (a number
 that no other program there has) and `NE_CRUCIBLE_ACCOUNT`.
@@ -38,6 +38,7 @@ the day is the same) and `ms`. `compare` and `chain` also have `orders`, `shares
 | `write-features DAY_FOLDER OUT_FILE` | Writes the features file the Python model reads |
 | `write-features STORE DAY OUT_FILE` | The same for the stocks that are in an index on the day, from a copy of ne-data's store and nothing else |
 | `dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE]` | Trades a day that is over at a pretended broker, from what was known before it. See below |
+| `live STORE DAY SCORES SETTINGS DAY_FOLDER` | Trades `DAY` while it goes on, by the real clock and the prices of now, at a pretended broker. [A day that is going on](#a-day-that-is-going-on) |
 | `score ARCHIVE RECIPES NAME [DAY]` | Scores a day's stocks. Without `DAY`, fills missing scores by `NAME`, oldest first, without replacing existing scores. Score the recipes it learns from first. A missing input day stops the run before it writes anything. A formula starts when features and all its input scores are available. A learned recipe starts later by the sum of its minimum training days, label horizon and refit cadence, all in trading days. [Scores](#scores) says how |
 | `choose ARCHIVE RECIPES NAME OTHER...` | For the monthly choice, compares each `OTHER` with the current `NAME` on archived scores (`lived`) and cross-validation (`tried`). It reports `better` as 1 only for a lead in both and `faded` as 1 when `NAME` ranks clearly worse than chance on `lived`. It changes neither the archive nor the recipe in use |
 | `evening STORE ARCHIVE RECIPES NAME OTHER_SCORES` | Makes the features and scores of each published day that isn't scored by `NAME` in the archive, the oldest first. It goes on from the first day that `score` has scored by `NAME`: what is before that is the past, and must be there. Then it logs a line `in the archive` for each of the newest ten days: how many stocks, how alike another engine's `OTHER_SCORES/DAY.json` rank them (`alike`, `stocks_in_both`), and of a day that it made `rows_learned` and `ms`. Run again after a failure, it goes on where it stopped |
@@ -149,6 +150,30 @@ The next session takes that file as its `LAST_FILE`, and no other day does. With
 The stops go on over night. What they sell at the next open is gone before that day's orders are planned. If a name that is held or wanted has no price on the
 day, nothing is bought or sold for the book, and the stops stay as they were. A day without an `OUT_FILE` can be run again,
 and one that is there is never replaced.
+
+## A day that is going on
+
+`live` trades `DAY` from the open to the close by the real clock, with everything that a real day has but the broker, which is
+pretended and fills each order at the newest price. Nothing is sent. `STORE`, `SCORES` and `SETTINGS` are as in a dry run, before
+the day is published. `cash` in `dry_run.yaml` isn't used.
+
+The day begins with the account that the engine this replaces had that morning, so the two can be compared day by day.
+`DAY_FOLDER` is for this day alone:
+
+| File | What it is |
+|---|---|
+| `order_book.json`, `hard_risk.json`, `previous_hard_risk.json` | Given: that engine's records of the morning, and its hard-risk decision of the session before |
+| `names.json` | Written once: the names whose prices the day needs |
+| `quotes.json` | Given and renewed about every minute: their prices, as ne-data's `quotes --names names.json` prints them. Replace the file whole. Prices of another day, `suspect` ones, and a file that is five minutes old don't count |
+| `halt.json` | Given to stop all orders: `{"mode": "freeze"}`, or `{"mode": "hold", "day": "2026-03-06"}` for one day. The stops go on |
+| `journal/`, `broker.json` | The plan, each order before it goes, and the pretended account |
+| `end.json` | Written after the close: the account, each order, and what was not sent |
+
+A day that broke off is over. What it had seen of the prices is gone, so `live` refuses a folder in which a day was begun, and
+the files say how far it came. If a name that the book wants or holds has no price within five minutes of the start, there are
+no orders for the book on the day, only stops. An order whose name has no price at its moment waits for the next one. What is
+held and has no price at the close is named in `end.json`. The morning takes far more memory than the day, so `live` starts it
+as a program of its own, `live-morning`, which is of no use alone.
 
 ## Release
 
