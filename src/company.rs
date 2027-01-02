@@ -279,24 +279,28 @@ impl Known<'_> {
     /// part is above it. Otherwise nobody knows.
     fn debt(&self) -> Option<f64> {
         let day = self.day?;
-        let mut named = DEBT.iter().chain(&ALL_DEBT).flat_map(|names| self.named(names, day));
-        let usable = |fact: &Fact| fact.can_be() && fact.unit == "USD" && fact.start.is_none() && fact.value >= 0.0;
-        if !named.all(usable) {
-            return None;
-        }
+        // Nothing, if one of them can't be used.
         let said = |names: &[&str]| {
-            let of_day = self.named(names, day).filter(|fact| fact.end == day);
-            of_day.map(|fact| fact.value).collect::<Vec<_>>()
+            let usable = |fact: &Fact| fact.can_be() && fact.unit == "USD" && fact.start.is_none() && fact.value >= 0.0;
+            let values = |fact: &Fact| (fact.end == day).then_some(fact.value);
+            let all_usable = self.named(names, day).all(usable);
+            all_usable.then(|| self.named(names, day).filter_map(values).collect::<Vec<_>>())
         };
         let parts = DEBT.map(said);
-        let sum = || {
-            let all = ALL_DEBT.map(said).into_iter().find(|all| !all.is_empty())?;
+        if parts.iter().any(Option::is_none) {
+            return None;
+        }
+        let parts = parts.map(Option::unwrap_or_default);
+        Self::of_parts(&parts).or_else(|| {
+            let all = ALL_DEBT
+                .map(said)
+                .into_iter()
+                .find(|all| all.as_ref().is_none_or(|all| !all.is_empty()))??;
             let most = all.iter().copied().fold(0.0, f64::max);
             let near = |value: &f64| most - value <= ROUNDED * most;
             let within = |value: &f64| value - most <= ROUNDED * most;
             (all.iter().all(near) && parts.iter().flatten().all(within)).then_some(most)
-        };
-        Self::of_parts(&parts).or_else(sum)
+        })
     }
 
     /// What the numbers about parts of the debt, in the order of `DEBT`, say together.
@@ -923,7 +927,9 @@ mod tests {
             (&[long, later, soon, (all, 90.0)], None),
             (&[long, later, soon], None),
             (&[(all, 110.0), (all, 120.0)], None),
-            (&[(all, -1.0)], None),
+            // A sum that can't be used leaves the parts as they are, and no other sum takes its place.
+            (&[(all, -1.0), later, soon], Some(110.0)),
+            (&[(all, -1.0), (leases, 120.0)], None),
         ] {
             assert_eq!(debt(named), expected, "{named:?}");
         }
