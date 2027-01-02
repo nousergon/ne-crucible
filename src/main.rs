@@ -5,6 +5,7 @@
 //! broker once, `write-features` makes a day's features, `score` scores one day or fills missing scores, `evening`
 //! makes both features and scores for days that are still missing, `inputs` says which inputs of the model broke, and
 //! `book` trades them in the new engine's own book and reports how it has done. `spread` says how that book is spread.
+//! `live` trades a day while it goes on, at a pretended broker.
 
 use std::{collections::BTreeMap, error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
 
@@ -21,6 +22,7 @@ use ne_crucible::{
     features::{self, Bar, Company},
     gaps,
     learn::Archive,
+    live::{self, live, morning},
     model,
     portfolio::Day,
     rankings,
@@ -33,7 +35,9 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME [DAY] | choose ARCHIVE RECIPES NAME OTHER... | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | inputs ARCHIVE RECIPES NAME | book STORE ARCHIVE RECIPES NAME SETTINGS | spread STORE ARCHIVE | account";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME [DAY] | choose ARCHIVE RECIPES NAME OTHER... | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | inputs ARCHIVE RECIPES NAME | book STORE ARCHIVE RECIPES NAME SETTINGS | spread STORE ARCHIVE | live STORE DAY SCORES SETTINGS DAY_FOLDER | account";
+/// What `live` begins with. It starts that itself.
+const LIVE_MORNING: &str = "live-morning";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// A Python with the libraries of `model/`, if it isn't the one that a release is installed with.
@@ -403,6 +407,21 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
                 out: Path::new(out),
             };
             dry_run(&files, day, liquidity_floor()?)?;
+            return Ok(Outcome::Same);
+        }
+        [command, late @ .., store, day, scores, settings, folder]
+            if (command == "live" && late.is_empty()) || (command == LIVE_MORNING && late.len() == 1) =>
+        {
+            let files = live::Files {
+                store: Path::new(store),
+                scores: Path::new(scores),
+                settings: Path::new(settings),
+                folder: Path::new(folder),
+            };
+            match late {
+                [late] => morning(&files, late, day, liquidity_floor()?)?,
+                _ => live(&files, day, LIVE_MORNING)?,
+            }
             return Ok(Outcome::Same);
         }
         [command, archive, recipes, name, day @ ..] if command == "score" && day.len() < 2 => {
