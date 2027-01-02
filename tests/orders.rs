@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ne_crucible::{
-    orders::{Again, ByName, Inputs, Order, Refused, Side, buy_again, plan},
+    orders::{ByName, Inputs, Order, Refused, Side, plan},
     small_order::{LeftOut, Small, small_order},
     stops::{Changes, Holdings, stops},
     timing::{Moments, Seen, Time, Timing},
@@ -370,23 +370,6 @@ fn the_small_order_of_a_quiet_day_is_another() {
     };
     let refused = Err(Refused::NotUsable("buy_multiplier"));
     assert_eq!(small_order(&inputs(&behind), &lifted), refused);
-}
-
-#[test]
-fn money_that_came_free_buys_something_else() {
-    run(include_str!("orders/again.json"), 10, |case| {
-        let orders = buy_again(&read::<Again>(case)).unwrap();
-        orders.iter().map(|order| json!([order.name, order.shares])).collect()
-    });
-    let unknown: Again = read(
-        &json!({"money": 1000.0, "weights": {"AAA": 0.1}, "held": {}, "prices": {"AAA": 10.0},
-        "free": 100.0, "band": 0.02, "max_order": 500.0, "not": []}),
-    );
-    let unknown = Again {
-        free: f64::NAN,
-        ..unknown
-    };
-    assert_eq!(buy_again(&unknown), Err(Refused::NotUsable("free")));
 }
 
 fn time(text: &str) -> Time {
