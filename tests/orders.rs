@@ -92,10 +92,10 @@ fn money_or_a_limit_that_is_no_number_sells_or_buys_everything() {
 
 #[test]
 fn a_change_under_the_band_goes_or_a_quiet_day_has_no_order() {
-    // AAA should lose three shares and BBB gain two, CCC leaves the book and DDD enters it, each with one share.
+    // AAA should lose two shares and BBB gain two, CCC leaves the book and DDD enters it, each with one share.
     let of = inputs(
-        &json!({"money": 1000.0, "max_order": 500.0, "max_session": 900.0, "gap": 0.2, "band": 30.0,
-        "weights": {"AAA": 0.27, "BBB": 0.22, "CCC": 0.0, "DDD": 0.01}, "held": {"AAA": 30, "BBB": 20, "CCC": 1},
+        &json!({"money": 1000.0, "max_order": 500.0, "max_session": 900.0, "gap": 0.2, "band": 20.0,
+        "weights": {"AAA": 0.28, "BBB": 0.22, "CCC": 0.0, "DDD": 0.01}, "held": {"AAA": 30, "BBB": 20, "CCC": 1},
         "prices": {"AAA": 10.0, "BBB": 10.0, "CCC": 10.0, "DDD": 10.0}}),
     );
     let left = LeftOut {
@@ -110,15 +110,17 @@ fn a_change_under_the_band_goes_or_a_quiet_day_has_no_order() {
         band_least: 0.0,
     };
     let orders = |of: &Inputs| plan(of).unwrap().orders.iter().map(row).collect::<Vec<_>>();
-    let whole = [
-        json!(["AAA", "sell", 3]),
-        json!(["CCC", "sell", 1]),
-        json!(["DDD", "buy", 1]),
-    ];
-    assert_eq!(orders(&of), whole);
+    let all = [
+        ("AAA", "sell", 2),
+        ("CCC", "sell", 1),
+        ("BBB", "buy", 2),
+        ("DDD", "buy", 1),
+    ]
+    .map(|of| json!(of));
+    assert_eq!(orders(&of), all);
     let mut quiet = of;
-    quiet.band = 31.0;
-    assert_eq!(orders(&quiet), whole[1..]);
+    quiet.band = 21.0;
+    assert_eq!(orders(&quiet), [all[1].clone(), all[3].clone()]);
     assert_eq!(small_order(&quiet, &left), Ok(Small::NotNeeded));
     for name in ["CCC", "DDD"] {
         quiet.weights.remove(name);
@@ -128,7 +130,13 @@ fn a_change_under_the_band_goes_or_a_quiet_day_has_no_order() {
         Small::Taken(plan) => plan.orders.iter().map(row).collect(),
         other => vec![json!(format!("{other:?}"))],
     };
-    assert_eq!(taken(&quiet), whole[..1]);
+    assert_eq!(taken(&quiet), all[..1]);
+    // Without the band it would refuse the plan.
+    let most = Inputs {
+        max_session: 19.0,
+        ..quiet.clone()
+    };
+    assert_eq!(taken(&most), [json!("Nothing")]);
     // The smaller one pays no more than there is.
     quiet.kept.insert("AAA".into());
     assert_eq!(taken(&quiet), [json!(["BBB", "buy", 2])]);
@@ -136,6 +144,23 @@ fn a_change_under_the_band_goes_or_a_quiet_day_has_no_order() {
     assert_eq!(taken(&quiet), [json!(["BBB", "buy", 1])]);
     quiet.held.insert("AAA".into(), 80);
     assert_eq!(taken(&quiet), [json!("Nothing")]);
+}
+
+#[test]
+fn a_sale_under_the_band_is_paid_from_the_cash_that_must_stay() {
+    // The book keeps 100 in cash. AAA is two shares over its weight, and BBB is bought for the rest.
+    let of = |band: f64, more: u64| {
+        let of = inputs(
+            &json!({"money": 1000.0, "max_order": 500.0, "max_session": 900.0, "gap": 0.2, "band": band,
+            "weights": {"AAA": 0.5, "BBB": 0.4}, "held": {"AAA": 50 + more}, "prices": {"AAA": 10.0, "BBB": 10.0}}),
+        );
+        plan(&of).unwrap().orders.iter().map(row).collect::<Vec<_>>()
+    };
+    let sells = [json!(["AAA", "sell", 2]), json!(["BBB", "buy", 40])];
+    assert_eq!(of(0.0, 2), sells);
+    // A change as large as the band isn't under it.
+    assert_eq!(of(20.0 + 1e-9, 2), sells);
+    assert_eq!(of(21.0, 2), [json!(["BBB", "buy", 38])]);
 }
 
 #[test]

@@ -139,7 +139,7 @@ fn fit(weights: &ByName<f64>) -> Result<(), Refused> {
 
 /// E25: a change of a holding that the book goes on with. What comes or goes whole always has an order.
 pub fn too_small(wanted: u64, held: u64, price: f64, band: f64) -> bool {
-    held > 0 && wanted > 0 && (wanted.abs_diff(held) as f64) * price < band
+    held > 0 && wanted > 0 && (wanted.abs_diff(held) as f64) * price < band - ROUNDING
 }
 
 pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
@@ -225,7 +225,9 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     // What a sale leaves behind, because it was cut at the largest order, takes the place of buys. If that alone is more
     // than the money, the rest goes on the next days.
     let stays = of.held.keys().map(|name| worth(name, held(name))).sum::<f64>() - all(&orders);
-    let mut room = of.money - stays;
+    // The same holds for a sale that the band left out. The book counts on its money, and what it keeps as cash isn't to pay instead.
+    let (to_buy, to_sell): (Vec<Order>, Vec<Order>) = small.iter().cloned().partition(|order| order.side == Side::Buy);
+    let mut room = (of.money - stays).min(all(&buys) + all(&to_buy) - all(&to_sell));
     for buy in &mut buys {
         buy.shares = buy.shares.min(shares(room, worth(&buy.name, 1)));
         room -= worth(&buy.name, buy.shares);
@@ -235,15 +237,10 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     if all(&orders[at_once..]) + all(&buys) > of.max_session + ROUNDING {
         return Err(Refused::OverALimit("all orders together".into()));
     }
-    for order in &mut small {
-        let most = if order.side == Side::Buy {
-            room.min(of.max_session)
-        } else {
-            of.max_session
-        };
-        order.shares = order.shares.min(shares(most, worth(&order.name, 1)));
+    for order in small.iter_mut().filter(|order| order.side == Side::Buy) {
+        order.shares = order.shares.min(shares(room, worth(&order.name, 1)));
     }
-    small.retain(|order| order.shares > 0);
+    small.retain(|order| order.shares > 0 && worth(&order.name, order.shares) <= of.max_session + ROUNDING);
     orders.append(&mut buys);
     Ok(Plan { orders, at_once, small })
 }
