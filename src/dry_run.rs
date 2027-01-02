@@ -415,7 +415,7 @@ fn read(path: &Path, day: Date) -> Result<Done, Fault> {
 }
 
 /// When the day's session ends. A few are short.
-fn close(day: Date) -> Result<Time, Fault> {
+pub fn close(day: Date) -> Result<Time, Fault> {
     let session = day.session()?.map(|(opens, closes)| Time::try_from(closes - opens));
     let long = session.and_then(Result::ok);
     let long = long.ok_or_else(|| Fault::Input(format!("{day} has no session")))?;
@@ -746,6 +746,17 @@ pub(crate) mod tests {
             spread: None,
             eligible: vec![true; 3],
             stance_cap: vec![1.0; 3],
+        }
+    }
+
+    /// The evening before a day on which nothing splits.
+    pub(crate) fn unsplit(bars: Vec<Bar>) -> Eve {
+        Eve {
+            session: session(),
+            went: bars.clone(),
+            volumes: ["AAA", "BBB", "CCC"].map(|name| (name.to_owned(), 1.0)).into(),
+            bars,
+            splits_known: true,
         }
     }
 
