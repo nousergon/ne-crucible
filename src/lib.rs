@@ -29,6 +29,7 @@ pub mod portfolio;
 pub mod ranked;
 pub mod rankings;
 pub mod recipe;
+pub mod record;
 pub mod recorded;
 pub mod risk;
 pub mod session;
