@@ -36,7 +36,7 @@ const NAMES: &str = "names.json";
 const HALT: &str = "halt.json";
 const JOURNAL: &str = "journal";
 const END: &str = "end.json";
-/// How long the day waits for the first prices, from when it said which.
+/// How long after the day began the first prices may come. What the morning calculates is a part of that.
 const FIRST: Time = 300;
 
 /// The files of a day that is going on.
@@ -112,13 +112,14 @@ fn claim(folder: &Path) -> Result<(), Fault> {
 /// opened. `floor` is as for a dry run.
 pub fn morning(files: &Files, day: &str, floor: f64) -> Result<(), Fault> {
     let day = Date::parse(day)?;
+    let mut world = Wall::new(day, files.folder.join(HALT), now, thread::sleep)?;
+    let late = world.time().map(|now| now + FIRST);
     claim(files.folder)?;
     let (rules, limits) = rules(files.settings)?;
-    let mut world = Wall::new(day, files.folder.join(HALT), now, thread::sleep)?;
     let eve = Eve::read(files.store, files.scores, files.settings, day, floor)?;
     let opens = recorded::opening(files.folder, day.session_before()?, day)?;
     let set = limits.of_run(day, &Uuid::new_v4().to_string())?;
-    plan(files.folder, day, (eve, opens), &rules, &set, &mut world)
+    plan(files.folder, day, (eve, opens), &rules, &set, late, &mut world)
 }
 
 /// What is known in the morning, and the account with its notes.
@@ -182,13 +183,15 @@ fn go_on(folder: &Path, day: Date, world: &mut dyn World) -> Result<(), Fault> {
     Ok(())
 }
 
-/// The day's orders, written down before the first of them goes, and the broker at which they will.
+/// The day's orders, written down before the first of them goes, and the broker at which they will. Prices that aren't there
+/// before `late` don't count.
 fn plan(
     folder: &Path,
     day: Date,
     (eve, (cash, positions, notes)): Opens,
     rules: &Rules,
     set: &run::Settings,
+    late: Option<Time>,
     world: &mut dyn World,
 ) -> Result<(), Fault> {
     let shares = positions.iter().map(|(name, of)| (name.clone(), of.shares)).collect();
@@ -219,7 +222,6 @@ fn plan(
     let mut needed = morning.unpriced();
     needed.extend(positions.keys().cloned());
     replace(&folder.join(NAMES), &serde_json::to_vec(&needed)?)?;
-    let late = (&world).time().map(|now| now + FIRST);
     let mut prices = ByName::new();
     while prices.len() < needed.len() {
         let next = live.prices(&needed)?;
@@ -324,10 +326,17 @@ mod tests {
         Ok((unsplit(bars()), (1000.0, ByName::new(), notes)))
     }
 
-    fn traded(folder: &Path, halts: Time, prices: fn(Time) -> [(&'static str, f64); 2], opens: Opens) -> End {
+    /// `took` is how long the morning calculated.
+    fn traded(
+        folder: &Path,
+        took: Time,
+        halts: Time,
+        prices: fn(Time) -> [(&'static str, f64); 2],
+        opens: Opens,
+    ) -> End {
         let mut world = Fast {
             folder,
-            now: OPEN,
+            now: OPEN + took,
             halts,
             prices,
         };
@@ -335,7 +344,7 @@ mod tests {
         let day = Date::parse(DAY).unwrap();
         let set = limits.of_run(day, "run").unwrap();
         claim(folder).unwrap();
-        plan(folder, day, opens, &rules, &set, &mut world).unwrap();
+        plan(folder, day, opens, &rules, &set, Some(OPEN + FIRST), &mut world).unwrap();
         go_on(folder, day, &mut world).unwrap();
         serde_json::from_slice(&fs::read(folder.join(END)).unwrap()).unwrap()
     }
@@ -349,7 +358,7 @@ mod tests {
             36000..54600 => [("AAA", 10.6), ("BBB", 10.5)],
             _ => [("AAA", 9.0), ("BBB", 10.5)],
         };
-        let end = traded(&folder, Time::MAX, prices, opens().unwrap());
+        let end = traded(&folder, 240, Time::MAX, prices, opens().unwrap());
         let went: Vec<_> = end.rows.iter().filter(|row| row.filled > 0).collect();
         let went: Vec<_> = went
             .iter()
@@ -380,11 +389,25 @@ mod tests {
             36000..57120 => [("AAA", 10.6), ("BBB", 10.5)],
             _ => [("AAA", 0.0), ("BBB", 10.5)],
         };
-        let end = traded(&folder, 57180, prices, opens().unwrap());
+        let end = traded(&folder, 0, 57180, prices, opens().unwrap());
         assert_eq!(
             (end.unpriced, end.held.len(), end.halted),
             (vec!["AAA".to_owned()], 2, true)
         );
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_slow_morning_gives_the_first_prices_more_time() {
+        let folder = folder();
+        let end = traded(
+            &folder,
+            FIRST,
+            Time::MAX,
+            |_| [("AAA", 10.0), ("BBB", 10.0)],
+            opens().unwrap(),
+        );
+        assert!(end.rows.is_empty() && end.cash == 1000.0);
         fs::remove_dir_all(folder).unwrap();
     }
 
@@ -397,7 +420,7 @@ mod tests {
             let (eve, (cash, mut positions, notes)) = opens().unwrap();
             let (shares, cost, price) = (1, 10.0, 10.0);
             positions.insert("AAA".into(), Position { shares, cost, price });
-            let end = traded(&folder, Time::MAX, prices, (eve, (cash, positions, notes)));
+            let end = traded(&folder, 240, Time::MAX, prices, (eve, (cash, positions, notes)));
             assert!(end.rows.iter().all(|row| row.stop.is_some()) && end.cash == 1000.0);
             assert_eq!(end.without_stop.is_empty(), lacks != "AAA");
             let names: Vec<String> = serde_json::from_slice(&fs::read(folder.join(NAMES)).unwrap()).unwrap();
