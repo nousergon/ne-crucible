@@ -110,23 +110,25 @@ impl TradingDay {
     }
 
     /// What is held and has come down to its floor is sold whole now, whatever the plan had for it. Near the close every order
-    /// goes, and then the stop is enough.
-    pub fn fallen(&mut self, held: &ByName<u64>, floors: &ByName<f64>) {
-        for (name, floor) in floors {
+    /// goes, and then the stop is enough. Its floor goes with that, so a sale that can't be sent isn't tried for ever.
+    pub fn fallen(&mut self, held: &ByName<u64>, floors: &mut ByName<f64>) {
+        floors.retain(|name, floor| {
             let last = price(&self.now.1, name).filter(|last| last <= floor && !self.late());
             let shares = held.get(name).copied().unwrap_or(0);
-            if let (Some(sized), 1..) = (last, shares) {
-                self.waits.retain(|of| of.order.name != *name);
-                let (name, side) = (name.clone(), Side::Sell);
-                let fell = Waiting {
-                    order: Order { name, side, shares },
-                    sized,
-                    support: None,
-                    at_once: true,
-                };
-                self.waits.insert(0, fell);
-            }
-        }
+            let (Some(sized), 1..) = (last, shares) else {
+                return true;
+            };
+            self.waits.retain(|of| of.order.name != *name);
+            let (name, side) = (name.clone(), Side::Sell);
+            let fell = Waiting {
+                order: Order { name, side, shares },
+                sized,
+                support: None,
+                at_once: true,
+            };
+            self.waits.insert(0, fell);
+            false
+        });
     }
 
     pub fn late(&self) -> bool {

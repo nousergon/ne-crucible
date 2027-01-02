@@ -162,7 +162,7 @@ impl Desk<'_> {
             day.minute(at, prices);
             // One order a day for each name. After that the stop has to do.
             floors.retain(|name, _| look.held.contains_key(name) && !traded(&look.orders, self.day, name));
-            day.fallen(&look.held, &floors);
+            day.fallen(&look.held, &mut floors);
             let gone = look.gone(self.day, &self.broker.journal.sized()?);
             // Whoever is stopped sends nothing more, but keeps the stops until its open orders are done.
             let go = match self.halted()? {
@@ -653,21 +653,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// AAA has fallen to its floor, and the usual orders go from `all_from` on.
+    fn fallen(all_from: Time) -> Result<Settings, Fault> {
+        let moments = Moments {
+            near_price_from: LATE - 1,
+            all_from,
+            from_high: 1.0,
+            above_support: 0.0,
+            from_low: 1.0,
+            near_price: 0.0,
+        };
+        Ok(Settings {
+            timing: Timing::new(moments, 9 * 3600, 16 * 3600)?,
+            floors: [("AAA".into(), 100.0), ("CCC".into(), 100.0)].into(),
+            ..settings()?
+        })
+    }
+
     #[test]
     fn a_holding_that_falls_far_during_the_day_waits_for_its_stop_or_is_bought() -> Result<(), Broken> {
-        // At 15:00 the usual orders go in the one case, and wait for another half hour in the other.
         for (all_from, left) in [(LATE + 1800, None), (LATE, Some(&20))] {
-            let mut set = settings()?;
-            let moments = Moments {
-                near_price_from: LATE - 1,
-                all_from,
-                from_high: 1.0,
-                above_support: 0.0,
-                from_low: 1.0,
-                near_price: 0.0,
-            };
-            set.timing = Timing::new(moments, 9 * 3600, 16 * 3600)?;
-            set.floors = [("AAA".into(), 100.0), ("CCC".into(), 100.0)].into();
+            let set = fallen(all_from)?;
             let mut broker = broker(1000.0)?;
             let end = run(
                 &mut broker,
@@ -751,10 +757,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_holding_is_sold_although_its_stop_may_have_gone() -> Result<(), Broken> {
-        let mut broker = broker(0.0)?;
-        let mut journal = journal()?;
+    /// A stop that is written down, and nobody knows whether it went.
+    fn lost_stop(journal: &mut Journal) -> Result<Ticket, Fault> {
         let stop = Ticket {
             key: Key {
                 day: DAY.into(),
@@ -766,6 +770,32 @@ pub(crate) mod tests {
             sized: 100.0,
         };
         journal.write(&stop, "earlier")?;
+        Ok(stop)
+    }
+
+    #[test]
+    fn a_fallen_holding_that_cannot_be_sold_holds_up_the_other_orders() -> Result<(), Broken> {
+        let mut broker = broker(1000.0)?;
+        let mut journal = journal()?;
+        lost_stop(&mut journal)?;
+        let mut other = waiting("BBB", Side::Buy, 5);
+        other.at_once = true;
+        run(
+            &mut broker,
+            &mut world(),
+            &mut journal,
+            &fallen(LATE + 1800)?,
+            vec![other],
+        )?;
+        assert_eq!(broker.held, [("AAA".to_owned(), 10), ("BBB".to_owned(), 5)].into());
+        Ok(())
+    }
+
+    #[test]
+    fn a_holding_is_sold_although_its_stop_may_have_gone() -> Result<(), Broken> {
+        let mut broker = broker(0.0)?;
+        let mut journal = journal()?;
+        let stop = lost_stop(&mut journal)?;
         let end = run(&mut broker, &mut world(), &mut journal, &settings()?, swap())?;
         assert_eq!((end.unknown, end.unsent.len()), (vec![stop.key.text()], 2));
         assert!(broker.orders()?.is_empty());
