@@ -21,6 +21,7 @@ pub mod graded;
 pub mod hard_risk;
 pub mod learn;
 pub mod lineup;
+pub mod live;
 pub mod model;
 pub mod morning;
 pub mod opening;
