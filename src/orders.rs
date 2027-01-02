@@ -43,6 +43,8 @@ pub struct Inputs {
     pub ours: BTreeSet<String>,
     /// Names whose weight the book leaves as it is. They keep their shares, whatever rounding makes of the weight.
     pub kept: BTreeSet<String>,
+    /// A change of a holding that is worth less isn't worth an order.
+    pub band: f64,
     pub max_order: f64,
     pub max_session: f64,
     /// Hard risk sells them whole.
@@ -62,6 +64,8 @@ pub struct Plan {
     pub orders: Vec<Order>,
     /// So many of the first orders don't wait for a good moment.
     pub at_once: usize,
+    /// What the band left out. Each of them could go alone.
+    pub small: Vec<Order>,
 }
 
 /// Why there is no plan at all, and what it is about.
@@ -133,9 +137,15 @@ fn fit(weights: &ByName<f64>) -> Result<(), Refused> {
     Ok(())
 }
 
+/// E25: a change of a holding that the book goes on with. What comes or goes whole always has an order.
+pub fn too_small(wanted: u64, held: u64, price: f64, band: f64) -> bool {
+    held > 0 && wanted > 0 && (wanted.abs_diff(held) as f64) * price < band
+}
+
 pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     limits(&[
         ("money", of.money),
+        ("band", of.band),
         ("max_order", of.max_order),
         ("max_session", of.max_session),
         ("gap", of.gap),
@@ -171,7 +181,7 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     let mut orders: Vec<Order> = gapped.iter().copied().chain(forced).map(whole).collect();
     let at_once = orders.len();
 
-    let mut buys = Vec::new();
+    let (mut buys, mut small) = (Vec::new(), Vec::new());
     let names: BTreeSet<&String> = of.weights.keys().chain(of.held.keys()).collect();
     for name in names {
         let (weight, held) = (of.weights.get(name).copied().unwrap_or(0.0), held(name));
@@ -199,6 +209,11 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
         } else {
             (Side::Sell, &mut orders)
         };
+        let list = if too_small(wanted, held, price, of.band) {
+            &mut small
+        } else {
+            list
+        };
         list.push(Order {
             name: name.clone(),
             side,
@@ -220,8 +235,17 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     if all(&orders[at_once..]) + all(&buys) > of.max_session + ROUNDING {
         return Err(Refused::OverALimit("all orders together".into()));
     }
+    for order in &mut small {
+        let most = if order.side == Side::Buy {
+            room.min(of.max_session)
+        } else {
+            of.max_session
+        };
+        order.shares = order.shares.min(shares(most, worth(&order.name, 1)));
+    }
+    small.retain(|order| order.shares > 0);
     orders.append(&mut buys);
-    Ok(Plan { orders, at_once })
+    Ok(Plan { orders, at_once, small })
 }
 
 /// What to buy with the money that came free when the gap stop sold a name during the day.

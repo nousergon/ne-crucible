@@ -1,10 +1,10 @@
 //! Runs invented cases through the order part. The expected answers come from the trader that the rules were taken
 //! from. A case has only what differs from `common`, and its name says what goes wrong if it fails.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ne_crucible::{
-    orders::{Again, Inputs, Order, Refused, Side, buy_again, plan},
+    orders::{Again, ByName, Inputs, Order, Refused, Side, buy_again, plan},
     small_order::{LeftOut, Small, small_order},
     stops::{Changes, Holdings, stops},
     timing::{Moments, Seen, Time, Timing},
@@ -38,7 +38,7 @@ fn read<T: DeserializeOwned>(case: &Value) -> T {
 
 /// The cases leave out what is empty. The code does not, so that nothing is forgotten in silence.
 fn inputs(case: &Value) -> Inputs {
-    let mut whole = json!({"ours": [], "kept": [], "forced": [], "no_buys": false, "closes": {}});
+    let mut whole = json!({"ours": [], "kept": [], "band": 0.0, "forced": [], "no_buys": false, "closes": {}});
     for (key, value) in case.as_object().unwrap() {
         whole[key] = value.clone();
     }
@@ -75,6 +75,7 @@ fn money_or_a_limit_that_is_no_number_sells_or_buys_everything() {
     let refuses = |what, bad: Inputs| assert_eq!(plan(&bad), Err(Refused::NotUsable(what)));
     let of = || good.clone();
     for n in [f64::NAN, f64::INFINITY, -1.0] {
+        refuses("band", Inputs { band: n, ..of() });
         refuses("max_order", Inputs { max_order: n, ..of() });
         refuses("max_session", Inputs { max_session: n, ..of() });
     }
@@ -87,6 +88,54 @@ fn money_or_a_limit_that_is_no_number_sells_or_buys_everything() {
     let mut bad = good;
     bad.weights.insert("AAA".into(), f64::NAN);
     assert!(matches!(plan(&bad), Err(Refused::OverALimit(_))));
+}
+
+#[test]
+fn a_change_under_the_band_goes_or_a_quiet_day_has_no_order() {
+    // AAA should lose three shares and BBB gain two, CCC leaves the book and DDD enters it, each with one share.
+    let of = inputs(
+        &json!({"money": 1000.0, "max_order": 500.0, "max_session": 900.0, "gap": 0.2, "band": 30.0,
+        "weights": {"AAA": 0.27, "BBB": 0.22, "CCC": 0.0, "DDD": 0.01}, "held": {"AAA": 30, "BBB": 20, "CCC": 1},
+        "prices": {"AAA": 10.0, "BBB": 10.0, "CCC": 10.0, "DDD": 10.0}}),
+    );
+    let left = LeftOut {
+        steps: ByName::new(),
+        cash: 0.0,
+        cash_kept: 0.0,
+        largest: 1.0,
+        eligible: BTreeSet::new(),
+        forecasts: ByName::new(),
+        buy_multiplier: 1.0,
+        band: 0.03,
+        band_least: 0.0,
+    };
+    let orders = |of: &Inputs| plan(of).unwrap().orders.iter().map(row).collect::<Vec<_>>();
+    let whole = [
+        json!(["AAA", "sell", 3]),
+        json!(["CCC", "sell", 1]),
+        json!(["DDD", "buy", 1]),
+    ];
+    assert_eq!(orders(&of), whole);
+    let mut quiet = of;
+    quiet.band = 31.0;
+    assert_eq!(orders(&quiet), whole[1..]);
+    assert_eq!(small_order(&quiet, &left), Ok(Small::NotNeeded));
+    for name in ["CCC", "DDD"] {
+        quiet.weights.remove(name);
+        quiet.held.remove(name);
+    }
+    let taken = |of: &Inputs| match small_order(of, &left).unwrap() {
+        Small::Taken(plan) => plan.orders.iter().map(row).collect(),
+        other => vec![json!(format!("{other:?}"))],
+    };
+    assert_eq!(taken(&quiet), whole[..1]);
+    // The smaller one pays no more than there is.
+    quiet.kept.insert("AAA".into());
+    assert_eq!(taken(&quiet), [json!(["BBB", "buy", 2])]);
+    quiet.held.insert("AAA".into(), 79);
+    assert_eq!(taken(&quiet), [json!(["BBB", "buy", 1])]);
+    quiet.held.insert("AAA".into(), 80);
+    assert_eq!(taken(&quiet), [json!("Nothing")]);
 }
 
 #[test]
