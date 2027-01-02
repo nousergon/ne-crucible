@@ -9,7 +9,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{Account, Broker, Key, Known, Ticket, journal, pretend::Pretend, run::World};
@@ -20,22 +19,16 @@ const QUOTES: &str = "quotes.json";
 /// The pretended broker, after each change.
 const BROKER: &str = "broker.json";
 
-/// What is written down.
-#[derive(Clone, Deserialize, PartialEq, Serialize)]
-pub struct Kept {
-    pub broker: Pretend,
-    /// The minute at which each name last had a price of now.
-    seen: ByName<Time>,
-}
-
 /// The pretended broker at the prices of now. Each answer is of one moment: it reads the prices, then the clock, once, and all
 /// that it changes is of then. It never goes by what was before. After the close it refuses each order and fills none. One can
 /// still be called back, as at a real broker.
 pub struct Quoted<'a> {
-    pub kept: Kept,
+    pub broker: Pretend,
     folder: PathBuf,
     day: Date,
     world: &'a Shared<'a>,
+    /// The names that had a price of now at the last answer before the close.
+    priced: BTreeSet<String>,
     /// Nobody knows whether the last change is in the file. Then only the file can tell, so this one answers nothing more,
     /// and the run that comes after it begins with what is there.
     lost: bool,
@@ -44,9 +37,8 @@ pub struct Quoted<'a> {
 impl<'a> Quoted<'a> {
     /// A new one, which is written down at once. `folder` is that of the day, where the prices come too.
     pub fn new(broker: Pretend, folder: &Path, day: Date, world: &'a Shared<'a>) -> Result<Self, Fault> {
-        let seen = ByName::new();
-        let mut new = Self::with(Kept { broker, seen }, folder, day, world);
-        new.keep(new.kept.clone())?;
+        let mut new = Self::with(broker, folder, day, world);
+        new.keep(new.broker.clone())?;
         Ok(new)
     }
 
@@ -57,13 +49,14 @@ impl<'a> Quoted<'a> {
         Ok(Self::with(kept, folder, day, world))
     }
 
-    fn with(kept: Kept, folder: &Path, day: Date, world: &'a Shared<'a>) -> Self {
+    fn with(broker: Pretend, folder: &Path, day: Date, world: &'a Shared<'a>) -> Self {
         let folder = folder.to_owned();
         Self {
-            kept,
+            broker,
             folder,
             day,
             world,
+            priced: BTreeSet::new(),
             lost: false,
         }
     }
@@ -79,32 +72,34 @@ impl<'a> Quoted<'a> {
         }
         let prices = quotes::now(&self.folder.join(QUOTES), self.day);
         let now = self.world.borrow_mut().time();
-        let mut next = self.kept.clone();
+        let mut next = self.broker.clone();
         let mut priced = None;
-        if let Some(now) = now {
+        if now.is_some() {
             for (name, at) in &prices {
-                next.broker.awake(name, *at)?;
-                next.seen.insert(name.clone(), now - now % 60);
+                next.awake(name, *at)?;
             }
             priced = Some(prices.into_keys().collect());
         }
-        how(&mut next.broker, priced.as_ref())?;
-        if next != self.kept {
+        how(&mut next, priced.as_ref())?;
+        if next != self.broker {
             self.keep(next)?;
+        }
+        if let Some(priced) = &priced {
+            self.priced = priced.clone();
         }
         Ok(priced)
     }
 
-    fn keep(&mut self, next: Kept) -> Result<(), Fault> {
+    fn keep(&mut self, next: Pretend) -> Result<(), Fault> {
         let text = serde_json::to_vec(&next)?;
         // A number that isn't one would be written as nothing.
-        if journal::whole::<Kept>(&text).is_none() {
+        if journal::whole::<Pretend>(&text).is_none() {
             return Err(Fault::Input("the pretended account can't be written down".into()));
         }
         self.lost = true;
         replace(&self.folder.join(BROKER), &text)?;
         self.lost = false;
-        self.kept = next;
+        self.broker = next;
         Ok(())
     }
 
@@ -113,10 +108,12 @@ impl<'a> Quoted<'a> {
         self.answer(|_, _| Ok(()))
     }
 
-    /// What is held and has had no price since then.
-    pub fn unpriced(&self, since: Time) -> Vec<String> {
-        let held = self.kept.broker.held.keys();
-        held.filter(|name| self.kept.seen.get(*name).is_none_or(|at| *at < since))
+    /// What is held and has no price of now, or had none when this broker was last asked. Right after the close this says which
+    /// holdings `account` reckons at an older one.
+    pub fn unpriced(&self) -> Vec<String> {
+        let prices = quotes::now(&self.folder.join(QUOTES), self.day);
+        let held = self.broker.held.keys();
+        held.filter(|name| !self.priced.contains(*name) || !prices.contains_key(*name))
             .cloned()
             .collect()
     }
@@ -156,22 +153,22 @@ impl World for &Shared<'_> {
 impl Broker for Quoted<'_> {
     fn account(&mut self) -> Result<Account, Fault> {
         self.now()?;
-        self.kept.broker.account()
+        self.broker.account()
     }
 
     fn held(&mut self) -> Result<ByName<u64>, Fault> {
         self.now()?;
-        self.kept.broker.held()
+        self.broker.held()
     }
 
     fn prices(&mut self, names: &BTreeSet<String>) -> Result<ByName<f64>, Fault> {
         let priced = self.now()?.unwrap_or_default();
-        self.kept.broker.prices(&names.intersection(&priced).cloned().collect())
+        self.broker.prices(&names.intersection(&priced).cloned().collect())
     }
 
     fn orders(&mut self) -> Result<Vec<Known>, Fault> {
         self.now()?;
-        self.kept.broker.orders()
+        self.broker.orders()
     }
 
     fn place(&mut self, ticket: &Ticket) -> Result<(), Fault> {
@@ -251,7 +248,7 @@ mod tests {
         // Nobody knows its price now, so the stop isn't compared with the old one, and both wait.
         broker.place(&ticket("OLD", Kind::Stop(1), 2, Some(11.0))).unwrap();
         broker.place(&ticket("OLD", Kind::Sell, 3, None)).unwrap();
-        assert_eq!(broker.kept.broker.held["OLD"], 5);
+        assert_eq!(broker.broker.held["OLD"], 5);
         write(&folder, "OLD", 12.0);
         broker.now().unwrap();
         write(&folder, "NEW", 4.0);
@@ -259,25 +256,22 @@ mod tests {
         // Its price is gone between the look and the order.
         write(&folder, "OLD", 12.0);
         broker.place(&ticket("NEW", Kind::Buy, 10, None)).unwrap();
-        assert!(!broker.kept.broker.held.contains_key("NEW"));
+        assert!(!broker.broker.held.contains_key("NEW"));
         // The purchase and the stop are of one moment, and the market closes right after it.
         write(&folder, "NEW", 4.0);
         open.set(1);
         broker.place(&ticket("NEW", Kind::Stop(1), 10, Some(3.0))).unwrap();
 
         let mut again = Quoted::again(&folder, day, &world).unwrap();
-        assert!(again.kept.broker == broker.kept.broker && again.kept.broker.cash == 100.0 + 36.0 - 40.0);
-        assert_eq!(
-            (again.unpriced(36000), again.unpriced(36060)),
-            (vec![], vec!["NEW".to_owned(), "OLD".to_owned()])
-        );
+        assert!(again.broker == broker.broker && again.broker.cash == 100.0 + 36.0 - 40.0);
+        // The one never had a price of now lately, and the other loses it at the close.
+        assert_eq!(broker.unpriced(), ["OLD"]);
+        write(&folder, "OLD", 12.0);
+        assert_eq!(broker.unpriced(), ["NEW", "OLD"]);
         write(&folder, "NEW", 2.0);
         assert!(again.prices(&both).unwrap().is_empty());
         again.place(&ticket("NEW", Kind::Sell, 1, None)).unwrap();
-        assert_eq!(
-            (again.kept.broker.cash, again.kept.broker.held["NEW"]),
-            (broker.kept.broker.cash, 10)
-        );
+        assert_eq!((again.broker.cash, again.broker.held["NEW"]), (broker.broker.cash, 10));
         assert!(!again.orders().unwrap().last().unwrap().open, "it is there tomorrow");
         again.cancel(&ticket("NEW", Kind::Stop(1), 10, None).key).unwrap();
 

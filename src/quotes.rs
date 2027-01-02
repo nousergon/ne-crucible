@@ -2,7 +2,8 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{File, symlink_metadata},
+    io::Read as _,
     path::Path,
     time::{Duration, SystemTime},
 };
@@ -10,7 +11,6 @@ use std::{
 use serde::Deserialize;
 
 use crate::{
-    broker::journal,
     calendar::Date,
     orders::{ByName, is_price},
 };
@@ -35,22 +35,32 @@ struct Quote {
 /// The names that have a price of now, on `day`. None at all if the file isn't there, is old or can't be read: the next one
 /// may be fine. Before its first trade of the day a name has the price of another one, which doesn't count.
 pub fn now(file: &Path, day: Date) -> ByName<f64> {
-    let written = fs::metadata(file).and_then(|of| of.modified());
-    let age = written.map(|at| SystemTime::now().duration_since(at).unwrap_or_default());
-    if !age.is_ok_and(|age| age < OLD) {
-        return ByName::new();
-    }
-    let read = journal::text(file).and_then(|text| serde_json::from_slice::<Quotes>(&text).ok());
-    let all = read.map(|of| of.quotes).unwrap_or_default();
+    let all = read(file).unwrap_or_default();
     let good = all
         .into_iter()
         .filter(|(_, of)| of.day == day && !of.suspect && is_price(of.last));
     good.map(|(name, of)| (name, of.last)).collect()
 }
 
+/// The prices and their age are of one file, also while somebody puts another in its place.
+fn read(file: &Path) -> Option<BTreeMap<String, Quote>> {
+    // No link, and no pipe to wait for.
+    if !symlink_metadata(file).ok()?.is_file() {
+        return None;
+    }
+    let mut file = File::open(file).ok()?;
+    let written = file.metadata().and_then(|of| of.modified()).ok()?;
+    if SystemTime::now().duration_since(written).unwrap_or_default() >= OLD {
+        return None;
+    }
+    let mut text = Vec::new();
+    file.read_to_end(&mut text).ok()?;
+    Some(serde_json::from_slice::<Quotes>(&text).ok()?.quotes)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
+    use std::fs;
 
     use super::*;
 
