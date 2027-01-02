@@ -35,7 +35,7 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME [DAY] | choose ARCHIVE RECIPES NAME OTHER... | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | inputs ARCHIVE RECIPES NAME | book STORE ARCHIVE RECIPES NAME SETTINGS | spread STORE ARCHIVE | live STORE DAY SCORES SETTINGS DAY_FOLDER | account";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME [DAY] | choose ARCHIVE RECIPES NAME OTHER... | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | inputs ARCHIVE RECIPES NAME | book STORE ARCHIVE RECIPES NAME SETTINGS | spread STORE ARCHIVE | live STORE DAY SCORES SETTINGS DAY_FOLDER | calendar DAY | account";
 /// What `live` begins with. It starts that itself.
 const LIVE_MORNING: &str = "live-morning";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
@@ -388,6 +388,11 @@ enum Outcome {
 /// The program. It gets what it needs from its caller, so a test can call it.
 fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
     match args {
+        [command, day] if command == "calendar" => {
+            let day = Date::parse(day)?;
+            info!(%day, trades = day.is_trading_day()?, "calendar");
+            return Ok(Outcome::Same);
+        }
         [command, folder, out] if command == "write-features" => {
             let of = recorded::read_features(Path::new(folder))?;
             write_features(&of.day, &of.bars, &of.companies, Path::new(out))?;
