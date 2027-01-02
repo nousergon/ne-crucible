@@ -306,13 +306,14 @@ impl Known<'_> {
         parts[1].extend(&leases[0]);
         parts[2].extend(&leases[1]);
         let without_leases = || {
+            let parts = Self::of_parts(&plain)?;
             let below = |sum: f64, other: f64| other - sum > ROUNDED * other;
             // Two that differ are as doubtful as one below its part.
-            let doubtful = leases.iter().zip(&plain[1..]).any(|(sums, part)| {
-                let others = || sums.iter().chain(part);
+            let doubtful = leases.iter().zip(parts).any(|(sums, part)| {
+                let others = || sums.iter().chain([&part]);
                 sums.iter().any(|sum| others().any(|other| below(*sum, *other)))
             });
-            (!doubtful).then(|| Self::of_parts(&plain)).flatten()
+            (!doubtful).then_some(parts)
         };
         let whole = || {
             let all = ALL_DEBT
@@ -324,11 +325,15 @@ impl Known<'_> {
             let within = |value: &f64| value - most <= ROUNDED * most;
             (all.iter().all(near) && parts.iter().flatten().all(within)).then_some(most)
         };
-        Self::of_parts(&parts).or_else(whole).or_else(without_leases)
+        let all = |parts: [f64; 3]| parts.iter().sum();
+        Self::of_parts(&parts)
+            .map(all)
+            .or_else(whole)
+            .or_else(|| without_leases().map(all))
     }
 
-    /// What the numbers about parts of the debt, in the order of `DEBT`, say together.
-    fn of_parts(said: &[Vec<f64>; 6]) -> Option<f64> {
+    /// The three parts, as the numbers about them in the order of `DEBT` say together: due later, due soon, and short-term.
+    fn of_parts(said: &[Vec<f64>; 6]) -> Option<[f64; 3]> {
         let most = |values: &Vec<f64>| values.iter().copied().reduce(f64::max);
         let [long, later, soon, due, short, paper] = said.each_ref().map(most);
         let without = |sum: Option<f64>, part: Option<f64>| Some(sum? - part?);
@@ -349,7 +354,7 @@ impl Known<'_> {
         let least = [(later, 0.0), (soon, 0.0), (short, paper)];
         let fits =
             said.iter().zip(parts).all(agree) && least.iter().all(|(part, least)| part >= least || near(*part, *least));
-        fits.then_some(all)
+        fits.then_some([later, soon, short])
     }
 
     /// By how much the newest whole year is above the one so many years before, for each year between.
@@ -962,6 +967,19 @@ mod tests {
             (&[later, soon, (later_leases, 90.0)], None),
             (&[later, soon, (soon_leases, 8.0)], None),
             (&[later, soon, (later_leases, -1.0)], None),
+            // Here the parts that they are below follow from other numbers.
+            (&[("LongTermDebt", 110.0), later, (soon_leases, 5.0)], None),
+            (&[("LongTermDebt", 110.0), soon, (later_leases, 90.0)], None),
+            (
+                &[
+                    later,
+                    ("DebtCurrent", 15.0),
+                    ("ShortTermBorrowings", 5.0),
+                    (soon_leases, 8.0),
+                ],
+                None,
+            ),
+            (&[("LongTermDebt", 110.0), later, (soon_leases, 13.0)], Some(110.0)),
             (&[later, soon, (later_leases, 130.0), (all, 140.0)], Some(140.0)),
         ] {
             assert_eq!(debt(named), expected, "{named:?}");
