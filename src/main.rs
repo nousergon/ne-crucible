@@ -469,7 +469,12 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
         [command, lines, out] if command == "record" => {
             let lines = fs::read_to_string(lines).map_err(|_| "the evening's lines can't be read")?;
             let record = serde_json::to_vec_pretty(&record::record(&lines)?)?;
-            fs::write(out, record).map_err(|_| "the record can't be written")?;
+            // Written beside it and then put in its place, so the last record stands until a whole new one replaces it.
+            let out = Path::new(out);
+            let mut written = out.as_os_str().to_owned();
+            written.push(".part");
+            fs::write(&written, record).map_err(|_| "the record can't be written")?;
+            fs::rename(&written, out).map_err(|_| "the record can't be put in place")?;
             return Ok(Outcome::Same);
         }
         [command, store, archive] if command == "spread" => {

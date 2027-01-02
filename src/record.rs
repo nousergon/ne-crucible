@@ -58,11 +58,16 @@ fn now() -> Result<String, Fault> {
 
 /// In the form of every check record of the fleet. What is said once an evening is of the newest day; a stock or a
 /// sector has rows of its own. An input that broke is a finding for as long as its day is among the newest ones said.
-pub fn record(lines: &str) -> Result<Value, Fault> {
-    let lines: Vec<Value> = lines
+/// So is whatever keeps the record from being whole: a command that failed, a line that isn't ours, or an evening that
+/// said no day at all. Missing is unknown, never healthy.
+pub fn record(output: &str) -> Result<Value, Fault> {
+    let parsed: Vec<Option<Value>> = output
         .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).ok().filter(|line| said(line).is_some()))
         .collect();
+    let unreadable = parsed.iter().filter(|line| line.is_none()).count();
+    let lines: Vec<Value> = parsed.into_iter().flatten().collect();
     let said: Vec<_> = lines.iter().filter_map(said).collect();
     let of = |message: &str| -> Vec<Map<String, Value>> {
         said.iter()
@@ -92,6 +97,20 @@ pub fn record(lines: &str) -> Result<Value, Fault> {
     let (so_far, market) = (first("the book so far"), first("beside the market"));
 
     let mut findings = Vec::new();
+    for line in lines.iter().filter(|line| line["level"] == "ERROR") {
+        let what = line
+            .get("error")
+            .or_else(|| line.get("fault"))
+            .or_else(|| line.get("message"));
+        findings.push(json!({"key": "failed", "detail": text(what)}));
+    }
+    if unreadable > 0 {
+        findings.push(json!({"key": "lines", "detail": format!("{unreadable} lines are not a command's JSON line")}));
+    }
+    if days.is_empty() {
+        findings.push(json!({"key": "archive", "detail": "no day of the archive was said"}));
+    }
+    let whole = findings.len();
     for row in of("an input has more gaps") {
         findings.push(json!({
             "key": format!("{} {}", text(row.get("column")), text(row.get("day"))),
@@ -180,8 +199,21 @@ pub fn record(lines: &str) -> Result<Value, Fault> {
             percent(so_far.get("total"))
         );
     }
-    if !findings.is_empty() {
-        summary += &format!("; the model's inputs broke {} times in {SHOWN} days", findings.len());
+    if findings.len() > whole {
+        summary += &format!(
+            "; the model's inputs broke {} times in {SHOWN} days",
+            findings.len() - whole
+        );
+    }
+    if whole > 0 {
+        summary += &format!(
+            "; the record is not whole: {}",
+            findings[..whole]
+                .iter()
+                .map(|one| format!("{}: {}", text(one.get("key")), text(one.get("detail"))))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
     }
     let ran = now()?;
     Ok(json!({
@@ -205,7 +237,6 @@ mod tests {
 {"message":"made by a stock","since":"2026-12-31","stock":"AAA","dollars":20}
 {"message":"how the book is spread","day":"2026-12-31","invested":0.9}
 {"message":"in a sector","sector":"Tech","weight":0.3}
-not a line of ours
 {"level":"WARN","message":"an input has more gaps","day":"2026-12-31","since":"2026-12-30","column":"mom_20","before":0.01,"today":0.0512}"#;
 
     fn rows<'a>(record: &'a Value, table: &str) -> Vec<&'a Value> {
@@ -268,6 +299,25 @@ not a line of ours
                 .unwrap()
                 .contains("on not known ranked like today's engine: not known of 1")
         );
+    }
+
+    #[test]
+    fn a_failed_command_or_a_stray_line_is_no_healthy_record() {
+        let failed = record(
+            r#"{"message":"in the archive","day":"2026-12-31","stocks":480}
+{"level":"ERROR","message":"the inputs of a day can't be compared","fault":"no features"}
+half a line"#,
+        )
+        .unwrap();
+        assert_eq!(failed["status"], "attention");
+        let keys: Vec<_> = failed["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| one["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["failed", "lines"]);
+        assert_eq!(record("").unwrap()["findings"][0]["key"], "archive");
     }
 
     #[test]
