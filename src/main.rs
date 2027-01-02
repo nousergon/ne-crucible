@@ -7,7 +7,7 @@
 //! `book` trades them in the new engine's own book and reports how it has done. `spread` says how that book is spread.
 //! `live` trades a day while it goes on, at a pretended broker.
 
-use std::{collections::BTreeMap, error::Error, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
+use std::{collections::BTreeMap, error::Error, fs, io, path::Path, process::ExitCode, str::FromStr, time::Instant};
 
 use ne_crucible::{
     PRODUCT,
@@ -27,7 +27,7 @@ use ne_crucible::{
     portfolio::Day,
     rankings,
     recipe::Recipe,
-    recorded,
+    record, recorded,
     risk::Risk,
     session,
 };
@@ -35,7 +35,7 @@ use tracing::{Subscriber, error, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME [DAY] | choose ARCHIVE RECIPES NAME OTHER... | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | inputs ARCHIVE RECIPES NAME | book STORE ARCHIVE RECIPES NAME SETTINGS | spread STORE ARCHIVE | live STORE DAY SCORES SETTINGS DAY_FOLDER | calendar DAY | account";
+const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME [DAY] | choose ARCHIVE RECIPES NAME OTHER... | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | inputs ARCHIVE RECIPES NAME | book STORE ARCHIVE RECIPES NAME SETTINGS | spread STORE ARCHIVE | live STORE DAY SCORES SETTINGS DAY_FOLDER | calendar DAY | record LINES OUT_FILE | account";
 /// What `live` begins with. It starts that itself.
 const LIVE_MORNING: &str = "live-morning";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
@@ -488,6 +488,25 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
             let benchmark = dry_run::benchmark(Path::new(settings))?;
             let market = |day| collected::closes(Path::new(store), day, &benchmark);
             book(&archive, &recipe, trade, market)?;
+            return Ok(Outcome::Same);
+        }
+        [command, lines, out] if command == "record" => {
+            let lines = fs::read_to_string(lines).map_err(|_| "the evening's lines can't be read")?;
+            let record = serde_json::to_vec_pretty(&record::record(&lines)?)?;
+            // Written beside it in a file of this run's own and then put in its place, so the last record stands until a
+            // whole new one replaces it, and two runs at once never write one file.
+            let out = Path::new(out);
+            let mut written = out.as_os_str().to_owned();
+            written.push(format!(".{}.part", Uuid::new_v4()));
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&written)
+                .map_err(|_| "the record can't be written")?;
+            io::Write::write_all(&mut file, &record)
+                .and_then(|()| file.sync_all())
+                .map_err(|_| "the record can't be written")?;
+            fs::rename(&written, out).map_err(|_| "the record can't be put in place")?;
             return Ok(Outcome::Same);
         }
         [command, store, archive] if command == "spread" => {
