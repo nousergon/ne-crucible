@@ -10,7 +10,7 @@ use crate::{
     hard_risk::Limits,
     lineup::{Known, lineup},
     opening::{Notes, Position, opening},
-    orders::{ByName, Inputs, ROUNDING, Refused, is_price, plan, price},
+    orders::{ByName, Inputs, ROUNDING, Refused, floor, is_price, plan, price},
     portfolio::{DUST, Day},
     risk::Risk,
     session::Session,
@@ -204,6 +204,15 @@ impl Morning {
         names
             .filter(|name| !self.wanted.held.contains_key(*name))
             .cloned()
+            .collect()
+    }
+
+    /// The price of each holding at which it is sold whole during the day, as it would have been at the start.
+    pub fn floors(&self) -> ByName<f64> {
+        let held = self.wanted.held.keys();
+        let closes = held.filter_map(|name| Some((name.clone(), price(&self.wanted.closes, name)?)));
+        closes
+            .map(|(name, close)| (name, floor(close, self.wanted.gap)))
             .collect()
     }
 
