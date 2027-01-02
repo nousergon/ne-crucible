@@ -1,10 +1,10 @@
 //! Runs invented cases through the order part. The expected answers come from the trader that the rules were taken
 //! from. A case has only what differs from `common`, and its name says what goes wrong if it fails.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ne_crucible::{
-    orders::{Again, Inputs, Order, Refused, Side, buy_again, plan},
+    orders::{Again, ByName, Inputs, Order, Refused, Side, buy_again, plan},
     small_order::{LeftOut, Small, small_order},
     stops::{Changes, Holdings, stops},
     timing::{Moments, Seen, Time, Timing},
@@ -38,7 +38,8 @@ fn read<T: DeserializeOwned>(case: &Value) -> T {
 
 /// The cases leave out what is empty. The code does not, so that nothing is forgotten in silence.
 fn inputs(case: &Value) -> Inputs {
-    let mut whole = json!({"ours": [], "kept": [], "forced": [], "no_buys": false, "closes": {}});
+    let mut whole =
+        json!({"ours": [], "kept": [], "band": 0.0, "cash_kept": 0.0, "forced": [], "no_buys": false, "closes": {}});
     for (key, value) in case.as_object().unwrap() {
         whole[key] = value.clone();
     }
@@ -75,6 +76,8 @@ fn money_or_a_limit_that_is_no_number_sells_or_buys_everything() {
     let refuses = |what, bad: Inputs| assert_eq!(plan(&bad), Err(Refused::NotUsable(what)));
     let of = || good.clone();
     for n in [f64::NAN, f64::INFINITY, -1.0] {
+        refuses("band", Inputs { band: n, ..of() });
+        refuses("cash_kept", Inputs { cash_kept: n, ..of() });
         refuses("max_order", Inputs { max_order: n, ..of() });
         refuses("max_session", Inputs { max_session: n, ..of() });
     }
@@ -87,6 +90,92 @@ fn money_or_a_limit_that_is_no_number_sells_or_buys_everything() {
     let mut bad = good;
     bad.weights.insert("AAA".into(), f64::NAN);
     assert!(matches!(plan(&bad), Err(Refused::OverALimit(_))));
+}
+
+#[test]
+fn a_change_under_the_band_goes_or_a_quiet_day_has_no_order() {
+    // AAA should lose two shares and BBB gain two, CCC leaves the book and DDD enters it, each with one share.
+    let of = inputs(
+        &json!({"money": 1000.0, "max_order": 500.0, "max_session": 900.0, "gap": 0.2, "band": 20.0, "cash_kept": 0.5,
+        "weights": {"AAA": 0.28, "BBB": 0.22, "CCC": 0.0, "DDD": 0.01}, "held": {"AAA": 30, "BBB": 20, "CCC": 1},
+        "prices": {"AAA": 10.0, "BBB": 10.0, "CCC": 10.0, "DDD": 10.0}}),
+    );
+    let left = LeftOut {
+        steps: ByName::new(),
+        cash: 0.0,
+        largest: 1.0,
+        eligible: BTreeSet::new(),
+        forecasts: ByName::new(),
+        buy_multiplier: 1.0,
+        band: 0.03,
+        band_least: 0.0,
+    };
+    let orders = |of: &Inputs| plan(of).unwrap().orders.iter().map(row).collect::<Vec<_>>();
+    let all = [
+        ("AAA", "sell", 2),
+        ("CCC", "sell", 1),
+        ("BBB", "buy", 2),
+        ("DDD", "buy", 1),
+    ]
+    .map(|of| json!(of));
+    assert_eq!(orders(&of), all);
+    let mut quiet = of;
+    quiet.band = 21.0;
+    assert_eq!(orders(&quiet), [all[1].clone(), all[3].clone()]);
+    assert_eq!(small_order(&quiet, &left), Ok(Small::NotNeeded));
+    for name in ["CCC", "DDD"] {
+        quiet.weights.remove(name);
+        quiet.held.remove(name);
+    }
+    let taken = |of: &Inputs| match small_order(of, &left).unwrap() {
+        Small::Taken(plan) => plan.orders.iter().map(row).collect(),
+        other => vec![json!(format!("{other:?}"))],
+    };
+    assert_eq!(taken(&quiet), all[..1]);
+    // Without the band it would refuse the plan.
+    let most = Inputs {
+        max_session: 19.0,
+        ..quiet.clone()
+    };
+    assert_eq!(taken(&most), [json!("Nothing")]);
+    // The sale is left out now, so its money isn't there for the purchase.
+    let larger = Inputs {
+        held: [("AAA".to_owned(), 29), ("BBB".to_owned(), 20)].into(),
+        ..quiet.clone()
+    };
+    assert_eq!(taken(&larger), [json!(["AAA", "sell", 1])]);
+    quiet.kept.insert("AAA".into());
+    assert_eq!(taken(&quiet), all[2..3]);
+}
+
+#[test]
+fn a_sale_under_the_band_is_paid_from_the_cash_that_must_stay() {
+    // The book keeps 100 in cash. AAA is two shares over its weight, and BBB is bought for the rest.
+    let of = |band: f64, more: u64| {
+        let of = inputs(
+            &json!({"money": 1000.0, "max_order": 500.0, "max_session": 900.0, "gap": 0.2, "band": band, "cash_kept": 0.1,
+            "weights": {"AAA": 0.5, "BBB": 0.4}, "held": {"AAA": 50 + more}, "prices": {"AAA": 10.0, "BBB": 10.0}}),
+        );
+        plan(&of).unwrap().orders.iter().map(row).collect::<Vec<_>>()
+    };
+    let sells = [json!(["AAA", "sell", 2]), json!(["BBB", "buy", 40])];
+    assert_eq!(of(0.0, 2), sells);
+    // A change as large as the band isn't under it.
+    assert_eq!(of(20.0 + 1e-9, 2), sells);
+    assert_eq!(of(21.0, 2), [json!(["BBB", "buy", 38])]);
+    // A book that keeps less than that is bought whole.
+    let of = inputs(
+        &json!({"money": 1000.0, "max_order": 500.0, "max_session": 900.0, "gap": 0.2, "cash_kept": 0.1,
+        "weights": {"AAA": 0.5, "BBB": 0.48}, "held": {"AAA": 50}, "prices": {"AAA": 10.0, "BBB": 10.0}}),
+    );
+    assert_eq!(plan(&of).unwrap().orders[0].shares, 48);
+    // What rounding leaves of the other's weight is enough here.
+    let of = inputs(
+        &json!({"money": 1000.0, "max_order": 500.0, "max_session": 900.0, "gap": 0.2, "band": 30.0, "cash_kept": 0.1,
+        "weights": {"AAA": 0.5, "BBB": 0.4}, "held": {"AAA": 50}, "prices": {"AAA": 10.4, "BBB": 380.0}}),
+    );
+    let orders: Vec<Value> = plan(&of).unwrap().orders.iter().map(row).collect();
+    assert_eq!(orders, [json!(["BBB", "buy", 1])]);
 }
 
 #[test]
@@ -137,6 +226,11 @@ fn a_sale_that_is_cut_leaves_more_in_the_book_than_it_may_hold() {
         json!(["CCC", "buy", 6]),
     ];
     assert_eq!(orders, expected);
+    let kept = Inputs {
+        cash_kept: 0.1,
+        ..of.clone()
+    };
+    assert_eq!(plan(&kept).unwrap().orders[2].shares, 3);
     // What stays is more than the money already, so nothing is bought until the rest of it has gone.
     let over = Inputs {
         held: [("AAA".to_owned(), 200)].into(),

@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 
 use serde::Deserialize;
 
-use crate::orders::{ByName, Inputs, Plan, Refused, SHARE_ROUNDING, Side, known, largest_first, limits, plan};
+use crate::orders::{
+    ByName, Inputs, Order, Plan, ROUNDING, Refused, SHARE_ROUNDING, Side, known, largest_first, limits, plan,
+};
 
 const DUST: f64 = 1e-6;
 
@@ -14,8 +16,6 @@ pub struct LeftOut {
     /// Changes that were too small, as in `Book::left_out`. Above 0 is a buy.
     pub steps: ByName<f64>,
     pub cash: f64,
-    /// So much cash must stay.
-    pub cash_kept: f64,
     /// The most one name may weigh.
     pub largest: f64,
     pub eligible: BTreeSet<String>,
@@ -39,13 +39,21 @@ pub enum Small {
     Taken(Plan),
 }
 
-/// The largest step that was left out and may be taken after all, at the size of the band.
+/// The largest step that the book left out and may be taken after all, at the size of the band. Without one it is the largest
+/// order that the plan left out, as it is.
 pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
-    if !plan(of)?.orders.is_empty() {
+    let quiet = plan(of)?;
+    if !quiet.orders.is_empty() {
         return Ok(Small::NotNeeded);
     }
+    let alone = |order| {
+        Small::Taken(Plan {
+            orders: vec![order],
+            at_once: 0,
+            small: Vec::new(),
+        })
+    };
     limits(&[
-        ("cash_kept", left.cash_kept),
         ("largest", left.largest),
         ("buy_multiplier", left.buy_multiplier),
         ("band", left.band),
@@ -69,7 +77,7 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
             && left.forecasts.get(name).is_some_and(|forecast| *forecast >= 0.0)
         {
             let room = left.buy_multiplier * (left.largest - weight);
-            (Side::Buy, size.min(room).min(left.cash - left.cash_kept))
+            (Side::Buy, size.min(room).min(left.cash - of.cash_kept))
         } else {
             continue;
         };
@@ -85,7 +93,10 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
         changed.weights.insert(name.clone(), weight);
         changed.kept.remove(name);
         // A step that the plan refuses, such as one of a name without a price, is passed over like any other.
-        let Ok(changed) = plan(&changed) else { continue };
+        let Ok(mut changed) = plan(&changed) else { continue };
+        // The band doesn't hold back this one.
+        changed.small.retain(|order| order.name == *name);
+        changed.orders.append(&mut changed.small);
         let most = size * of.money * (1.0 + DUST);
         let fits = |shares: u64| of.prices.get(name).is_some_and(|price| shares as f64 * price <= most);
         if let [order] = changed.orders.as_slice()
@@ -93,8 +104,14 @@ pub fn small_order(of: &Inputs, left: &LeftOut) -> Result<Small, Refused> {
             && order.side == side
             && fits(order.shares)
         {
-            return Ok(Small::Taken(changed));
+            return Ok(alone(order.clone()));
         }
     }
-    Ok(Small::Nothing)
+    let worth = |order: &Order| order.shares as f64 * of.prices.get(&order.name).copied().unwrap_or(0.0);
+    let mut small: Vec<(f64, &String, f64)> = quiet.small.iter().map(|of| (worth(of), &of.name, 0.0)).collect();
+    largest_first(&mut small, ROUNDING);
+    let largest = small
+        .first()
+        .and_then(|(_, name, _)| quiet.small.iter().find(|of| of.name == **name));
+    Ok(largest.cloned().map_or(Small::Nothing, alone))
 }

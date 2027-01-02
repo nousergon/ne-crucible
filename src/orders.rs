@@ -43,6 +43,10 @@ pub struct Inputs {
     pub ours: BTreeSet<String>,
     /// Names whose weight the book leaves as it is. They keep their shares, whatever rounding makes of the weight.
     pub kept: BTreeSet<String>,
+    /// A change of a holding that is worth less isn't worth an order.
+    pub band: f64,
+    /// So much cash must stay, as a share of the money.
+    pub cash_kept: f64,
     pub max_order: f64,
     pub max_session: f64,
     /// Hard risk sells them whole.
@@ -62,6 +66,8 @@ pub struct Plan {
     pub orders: Vec<Order>,
     /// So many of the first orders don't wait for a good moment.
     pub at_once: usize,
+    /// What the band left out. Each of them could go alone.
+    pub small: Vec<Order>,
 }
 
 /// Why there is no plan at all, and what it is about.
@@ -133,9 +139,16 @@ fn fit(weights: &ByName<f64>) -> Result<(), Refused> {
     Ok(())
 }
 
+/// E25: a change of a holding that the book goes on with. What comes or goes whole always has an order.
+pub fn too_small(wanted: u64, held: u64, price: f64, band: f64) -> bool {
+    held > 0 && wanted > 0 && (wanted.abs_diff(held) as f64) * price < band - ROUNDING
+}
+
 pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     limits(&[
         ("money", of.money),
+        ("band", of.band),
+        ("cash_kept", of.cash_kept),
         ("max_order", of.max_order),
         ("max_session", of.max_session),
         ("gap", of.gap),
@@ -171,7 +184,7 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     let mut orders: Vec<Order> = gapped.iter().copied().chain(forced).map(whole).collect();
     let at_once = orders.len();
 
-    let mut buys = Vec::new();
+    let (mut buys, mut small) = (Vec::new(), Vec::new());
     let names: BTreeSet<&String> = of.weights.keys().chain(of.held.keys()).collect();
     for name in names {
         let (weight, held) = (of.weights.get(name).copied().unwrap_or(0.0), held(name));
@@ -199,6 +212,11 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
         } else {
             (Side::Sell, &mut orders)
         };
+        let list = if too_small(wanted, held, price, of.band) {
+            &mut small
+        } else {
+            list
+        };
         list.push(Order {
             name: name.clone(),
             side,
@@ -207,21 +225,46 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     }
     let worth = |name: &String, shares: u64| shares as f64 * price(&of.prices, name).unwrap_or(0.0);
     let all = |orders: &[Order]| orders.iter().map(|of| worth(&of.name, of.shares)).sum::<f64>();
-    // What a sale leaves behind, because it was cut at the largest order, takes the place of buys. If that alone is more
-    // than the money, the rest goes on the next days.
-    let stays = of.held.keys().map(|name| worth(name, held(name))).sum::<f64>() - all(&orders);
-    let mut room = of.money - stays;
+    // What a sale leaves behind, because it was cut at the largest order or left out, takes the place of buys, so that the cash that
+    // must stay never pays for them. The book itself may keep less than that. A name whose weight the book leaves as it is counts with that.
+    let sold = |name: &String| {
+        orders
+            .iter()
+            .filter(|of| of.name == *name)
+            .map(|of| of.shares)
+            .sum::<u64>()
+    };
+    let stays = of.held.keys().map(|name| match of.weights.get(name) {
+        Some(weight) if of.kept.contains(name) => weight * of.money,
+        _ => worth(name, held(name) - sold(name)),
+    });
+    let mut room = of.weights.values().sum::<f64>().max(1.0 - of.cash_kept) * of.money - stays.sum::<f64>()
+        + ROUNDING * of.held.len() as f64;
     for buy in &mut buys {
         buy.shares = buy.shares.min(shares(room, worth(&buy.name, 1)));
         room -= worth(&buy.name, buy.shares);
     }
-    buys.retain(|buy| buy.shares > 0);
+    // What is left of a purchase may be under the band now.
+    let still = |buy: &Order| {
+        !too_small(
+            held(&buy.name) + buy.shares,
+            held(&buy.name),
+            worth(&buy.name, 1),
+            of.band,
+        )
+    };
+    buys.retain(|buy| buy.shares > 0 && still(buy));
     // Only what will go counts against the limit for the day.
     if all(&orders[at_once..]) + all(&buys) > of.max_session + ROUNDING {
         return Err(Refused::OverALimit("all orders together".into()));
     }
+    // Each goes whole or not at all.
+    small.retain(|order| {
+        let cost = worth(&order.name, order.shares);
+        cost <= of.max_session + ROUNDING && (order.side == Side::Sell || cost <= room + ROUNDING)
+    });
     orders.append(&mut buys);
-    Ok(Plan { orders, at_once })
+    Ok(Plan { orders, at_once, small })
 }
 
 /// What to buy with the money that came free when the gap stop sold a name during the day.
