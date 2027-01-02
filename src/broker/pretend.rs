@@ -56,6 +56,20 @@ impl Pretend {
         Ok(())
     }
 
+    /// The name has a price of now again. An order that waited for it is filled at it, as at a real broker.
+    pub fn awake(&mut self, name: &str, at: f64) -> Result<(), Fault> {
+        self.price(name, at)?;
+        self.slow.remove(name);
+        let waits = self
+            .orders
+            .iter()
+            .find(|of| of.open && of.stop.is_none() && of.order.name == name);
+        match waits.map(|of| of.order.shares - of.filled) {
+            Some(shares) => self.fill(name, shares),
+            None => Ok(()),
+        }
+    }
+
     /// So many shares more of the open order of a slow name that isn't a stop.
     pub fn fill(&mut self, name: &str, shares: u64) -> Result<(), Fault> {
         let waits = |of: &Known| of.open && of.stop.is_none() && of.order.name == name;
@@ -281,6 +295,23 @@ mod tests {
         broker.next_day();
         let states: Vec<_> = broker.orders()?.iter().map(state).collect();
         assert_eq!(states, [(15, 21.0, true)], "what ended yesterday is still there");
+        Ok(())
+    }
+
+    #[test]
+    fn an_order_goes_at_a_price_of_yesterday() -> Result<(), Fault> {
+        let mut broker = Pretend::new("PAPER", 1000.0, [("OLD".to_owned(), 10)].into());
+        broker.price("OLD", 50.0)?;
+        broker.price("NEW", 5.0)?;
+        broker.slow.extend(["OLD".into(), "NEW".into()]);
+        broker.place(&ticket("OLD", Kind::Stop(1), 10, Some(45.0)))?;
+        broker.place(&ticket("NEW", Kind::Buy, 10, None))?;
+        assert!(broker.orders()?.iter().all(|of| of.open));
+        // The stop sells at it, and there is no order beside it that waits.
+        broker.awake("OLD", 44.0)?;
+        broker.awake("NEW", 6.0)?;
+        assert_eq!((broker.cash, broker.held.len()), (1000.0 + 440.0 - 60.0, 1));
+        assert!(broker.slow.is_empty() && broker.orders()?.iter().all(|of| !of.open));
         Ok(())
     }
 

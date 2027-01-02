@@ -146,7 +146,7 @@ impl Desk<'_> {
         let mut day = TradingDay::new(set.timing.clone(), set.max_order, set.max_session, orders)?;
         // At most one order goes in each round. All that a round knows is of this round, the time too.
         while self.world.time().is_some() {
-            self.protect()?;
+            let bare = !self.protect()?.lacking.is_empty();
             let mut names = self.look()?.names();
             names.extend(day.waiting().cloned());
             let prices = self.broker.prices(&names)?;
@@ -168,7 +168,8 @@ impl Desk<'_> {
             }
             let ours = |(key, of): &(Option<Key>, Known)| of.open && of.stop.is_none() && key.is_some();
             let done = self.halted || day.waiting().next().is_none();
-            if done && !look.orders.iter().any(ours) {
+            // A holding may have no stop only because nobody knew its price for a while.
+            if done && !bare && !look.orders.iter().any(ours) {
                 break;
             }
             self.world.minute();
@@ -533,6 +534,8 @@ mod tests {
         ended: bool,
         /// Somebody else sells so many shares of AAA, and that is open.
         others: u64,
+        /// Nobody knows the price of AAA for so many times.
+        unpriced: u32,
     }
 
     impl Unlucky {
@@ -562,7 +565,12 @@ mod tests {
                 self.inner.fill("BBB", 10)?;
             }
             self.fills = self.fills.and_then(|times| times.checked_sub(1));
-            self.inner.prices(names)
+            let mut prices = self.inner.prices(names)?;
+            if self.unpriced > 0 {
+                self.unpriced -= 1;
+                prices.remove("AAA");
+            }
+            Ok(prices)
         }
         fn orders(&mut self) -> Result<Vec<Known>, Fault> {
             let mut orders = self.inner.orders()?;
@@ -614,6 +622,7 @@ mod tests {
             fails: 0,
             ended: false,
             others: 0,
+            unpriced: 0,
         })
     }
 
@@ -632,6 +641,17 @@ mod tests {
                 false => Ok(false),
             }
         }
+    }
+
+    #[test]
+    fn a_holding_whose_price_comes_back_stays_without_a_stop() -> Result<(), Broken> {
+        let mut broker = unlucky(0.0)?;
+        broker.unpriced = 6;
+        // The end asks once more, so the stop must be there before.
+        let end = run(&mut broker, &mut world(), &mut journal()?, &settings()?, vec![])?;
+        assert!(broker.unpriced == 0 && end.without_stop.is_empty());
+        assert_eq!(stops(&mut broker)?, [("AAA".to_owned(), 10)]);
+        Ok(())
     }
 
     #[test]

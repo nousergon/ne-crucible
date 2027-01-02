@@ -11,6 +11,7 @@ pub mod look;
 pub mod market;
 pub mod pretend;
 pub mod protect;
+pub mod quoted;
 pub mod run;
 pub mod summary;
 
