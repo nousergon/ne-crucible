@@ -105,6 +105,11 @@ pub(crate) fn reaches(share: f64, limit: f64) -> bool {
     share >= limit - SHARE_ROUNDING
 }
 
+/// A holding that costs so little or less since a close at `close` has fallen by the share `gap`, and is sold whole.
+pub(crate) fn floor(close: f64, gap: f64) -> f64 {
+    close * (1.0 - gap + SHARE_ROUNDING)
+}
+
 /// Sizes with their name and one more number, the largest size first. Sizes that differ only by rounding are equal, and
 /// go by name.
 pub(crate) fn largest_first(sizes: &mut [(f64, &String, f64)], rounding: f64) {
@@ -167,14 +172,15 @@ pub fn plan(of: &Inputs) -> Result<Plan, Refused> {
     }
     fit(&of.weights)?;
 
-    let fell = |name: &String| {
-        let close = price(&of.closes, name)?;
-        let live = price(of.live.as_ref().unwrap_or(&of.prices), name)?;
-        Some((close - live) / close)
+    let fell = |name: &&String| {
+        let close = price(&of.closes, name);
+        let live = price(of.live.as_ref().unwrap_or(&of.prices), name);
+        close
+            .zip(live)
+            .is_some_and(|(close, live)| live <= floor(close, of.gap))
     };
     let holdings = of.held.keys().filter(|name| held(name) > 0);
-    let (gapped, others): (Vec<&String>, Vec<&String>) =
-        holdings.partition(|name| fell(name).is_some_and(|fell| reaches(fell, of.gap)));
+    let (gapped, others): (Vec<&String>, Vec<&String>) = holdings.partition(fell);
     let whole = |name: &String| Order {
         name: name.clone(),
         side: Side::Sell,

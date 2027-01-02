@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     Fault,
-    orders::Side,
+    orders::{ByName, Side},
     timing::{Time, Timing},
     trading_day::{Go, TradingDay, Waiting},
 };
@@ -44,6 +44,8 @@ pub struct Settings {
     pub max_session: f64,
     /// How far under the price a stop is, as a share of it.
     pub stop_below: f64,
+    /// A holding that comes down to this price during the day is sold whole.
+    pub floors: ByName<f64>,
     /// How many pauses the broker has for what it was asked for.
     pub tries: usize,
     /// Written down with each order.
@@ -145,6 +147,7 @@ impl Desk<'_> {
         let before = self.look()?.orders;
         orders.retain(|of| !traded(&before, self.day, &of.order.name));
         let mut day = TradingDay::new(set.timing.clone(), set.max_order, set.max_session, orders)?;
+        let mut floors = set.floors.clone();
         // At most one order goes in each round. All that a round knows is of this round, the time too.
         while self.world.time().is_some() {
             self.protect()?;
@@ -157,6 +160,9 @@ impl Desk<'_> {
                 break;
             };
             day.minute(at, prices);
+            // One order a day for each name. After that the stop has to do.
+            floors.retain(|name, _| look.held.contains_key(name) && !traded(&look.orders, self.day, name));
+            day.fallen(&look.held, &floors);
             let gone = look.gone(self.day, &self.broker.journal.sized()?);
             // Whoever is stopped sends nothing more, but keeps the stops until its open orders are done.
             let go = match self.halted()? {
@@ -168,7 +174,8 @@ impl Desk<'_> {
                 continue;
             }
             let ours = |(key, of): &(Option<Key>, Known)| of.open && of.stop.is_none() && key.is_some();
-            let done = self.halted || day.waiting().next().is_none();
+            let watches = !floors.is_empty() && !day.late();
+            let done = self.halted || (day.waiting().next().is_none() && !watches);
             // A holding may have no stop only because nobody knew its price for a while. Asked anew, because the last buy may
             // have been filled since the stops were set.
             if done && !look.orders.iter().any(ours) && self.protect()?.lacking.is_empty() {
@@ -319,6 +326,7 @@ pub(crate) mod tests {
             max_order: 1e6,
             max_session: 1e6,
             stop_below: 0.2,
+            floors: ByName::new(),
             tries: 3,
             run: "run".into(),
         })
@@ -643,6 +651,35 @@ pub(crate) mod tests {
                 false => Ok(false),
             }
         }
+    }
+
+    #[test]
+    fn a_holding_that_falls_far_during_the_day_waits_for_its_stop_or_is_bought() -> Result<(), Broken> {
+        // At 15:00 the usual orders go in the one case, and wait for another half hour in the other.
+        for (all_from, left) in [(LATE + 1800, None), (LATE, Some(&20))] {
+            let mut set = settings()?;
+            let moments = Moments {
+                near_price_from: LATE - 1,
+                all_from,
+                from_high: 1.0,
+                above_support: 0.0,
+                from_low: 1.0,
+                near_price: 0.0,
+            };
+            set.timing = Timing::new(moments, 9 * 3600, 16 * 3600)?;
+            set.floors = [("AAA".into(), 100.0), ("CCC".into(), 100.0)].into();
+            let mut broker = broker(1000.0)?;
+            let end = run(
+                &mut broker,
+                &mut world(),
+                &mut journal()?,
+                &set,
+                vec![waiting("AAA", Side::Buy, 10)],
+            )?;
+            assert_eq!(broker.held.get("AAA"), left);
+            assert_eq!((end.without_stop.len(), end.unsent.len()), (0, 0));
+        }
+        Ok(())
     }
 
     #[test]

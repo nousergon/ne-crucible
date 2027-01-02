@@ -257,9 +257,12 @@ fn plan(
         say!(warn)
     }
     Journal::open(&folder.join(JOURNAL), &day.to_string())?.begin(&Beginning {
+        settings: run::Settings {
+            floors: morning.floors(),
+            ..set.clone()
+        },
         notes: morning.notes,
         orders,
-        settings: set.clone(),
     })
 }
 
