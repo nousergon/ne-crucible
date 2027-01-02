@@ -3,6 +3,7 @@
 //! It is a loop: look, do one thing, look again. Of money, holdings and orders it remembers nothing between two looks, so
 //! a start in the middle of the day is like any other step.
 
+use serde::{Deserialize, Serialize};
 use tracing::{info, info_span, warn};
 
 use super::{
@@ -32,7 +33,7 @@ pub trait World {
     fn halted(&mut self) -> Result<bool, Fault>;
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Settings {
     /// The only account that this may trade in.
     pub account: String,
@@ -263,7 +264,7 @@ impl Desk<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
@@ -302,7 +303,7 @@ mod tests {
         Minutes { left: 20, free: 100 }
     }
 
-    fn settings() -> Result<Settings, Fault> {
+    pub(crate) fn settings() -> Result<Settings, Fault> {
         let moments = Moments {
             near_price_from: 14 * 3600,
             all_from: LATE,

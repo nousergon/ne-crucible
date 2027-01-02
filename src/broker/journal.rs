@@ -12,7 +12,7 @@ use std::{
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{Key, Known, Ticket};
+use super::{Key, Known, Ticket, run::Settings};
 use crate::{Fault, alone, calendar::Date, opening::Notes, orders::ByName, trading_day::Waiting};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -30,7 +30,8 @@ pub struct Beginning {
     /// For the next session.
     pub notes: Notes,
     pub orders: Vec<Waiting>,
-    pub run: String,
+    /// How the day is traded, and by which run. What changes the operator's files later changes nothing of it.
+    pub settings: Settings,
 }
 
 /// Of the file itself, so a link is no file, and a pipe isn't waited for.
@@ -106,7 +107,7 @@ impl Journal {
 
     /// Writes down what the day is going to do, before its first order. A day begins once.
     pub fn begin(&self, with: &Beginning) -> Result<(), Fault> {
-        if with.notes.day != self.date || with.run.is_empty() || !self.read()?.is_empty() {
+        if with.notes.day != self.date || with.settings.run.is_empty() || !self.read()?.is_empty() {
             return Err(Fault::Input(
                 "a day begins with its own notes, a run and no order".into(),
             ));
@@ -146,7 +147,7 @@ impl Journal {
 
     fn beginning(&self, day: Date) -> Result<Beginning, Fault> {
         let read = text(&self.beginning_of(day)).and_then(|text| whole(&text));
-        let right = read.filter(|of: &Beginning| of.notes.day == day && !of.run.is_empty());
+        let right = read.filter(|of: &Beginning| of.notes.day == day && !of.settings.run.is_empty());
         right.ok_or_else(|| Fault::Input(format!("nobody can read what {day} began with")))
     }
 
@@ -286,7 +287,7 @@ mod tests {
                 support: None,
                 at_once: true,
             }],
-            run: "run".into(),
+            settings: crate::broker::run::tests::settings()?,
         })
     }
 

@@ -13,7 +13,7 @@ pub type Time = u32;
 /// The close that the settings' times are for.
 pub const USUAL_CLOSE: Time = 16 * 3600;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Moments {
     /// From here on a price near the one at which the order was sized is good enough.
     pub near_price_from: Time,
@@ -27,7 +27,7 @@ pub struct Moments {
 }
 
 /// The settings on a day with its own open and close.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Timing {
     set: Moments,
     open: Time,

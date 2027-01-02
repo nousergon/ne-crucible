@@ -534,13 +534,13 @@ fn trade(
     let planned = orders.len();
     let day = of.day.to_string();
     let mut journal = Journal::open(journal, &day)?;
+    let set = limits.of_run(of.day, &run_id)?;
     journal.begin(&Beginning {
         notes: morning.notes.clone(),
         orders: orders.clone(),
-        run: run_id.clone(),
+        settings: set.clone(),
     })?;
 
-    let set = limits.of_run(of.day, &run_id)?;
     // Without orders for the book the stops of the session before stay as they are.
     let unsent = if unpriced.is_empty() {
         let end = run(&mut market, &mut &clock, &mut journal, &set, orders);

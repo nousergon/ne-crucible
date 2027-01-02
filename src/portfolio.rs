@@ -113,9 +113,7 @@ impl Day<'_> {
         let (step, budget) = self.towards(&aim, &limits, budget)?;
         let traded = turnover(&step.weights, &self.held());
         if budget.is_some_and(|budget| traded > budget + step.dropped + DUST) {
-            return Err(Fault::Rule(format!(
-                "it trades {traded:.6} of the book, over the budget"
-            )));
+            return Err(Fault::Rule("it trades more than the budget".into()));
         }
         let weights = self.without_small_trades(step.weights.clone(), &limits);
         let left_out = |i: usize| {
