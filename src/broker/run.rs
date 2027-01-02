@@ -146,7 +146,7 @@ impl Desk<'_> {
         let mut day = TradingDay::new(set.timing.clone(), set.max_order, set.max_session, orders)?;
         // At most one order goes in each round. All that a round knows is of this round, the time too.
         while self.world.time().is_some() {
-            let bare = !self.protect()?.lacking.is_empty();
+            self.protect()?;
             let mut names = self.look()?.names();
             names.extend(day.waiting().cloned());
             let prices = self.broker.prices(&names)?;
@@ -168,8 +168,9 @@ impl Desk<'_> {
             }
             let ours = |(key, of): &(Option<Key>, Known)| of.open && of.stop.is_none() && key.is_some();
             let done = self.halted || day.waiting().next().is_none();
-            // A holding may have no stop only because nobody knew its price for a while.
-            if done && !bare && !look.orders.iter().any(ours) {
+            // A holding may have no stop only because nobody knew its price for a while. Asked anew, because the last buy may
+            // have been filled since the stops were set.
+            if done && !look.orders.iter().any(ours) && self.protect()?.lacking.is_empty() {
                 break;
             }
             self.world.minute();

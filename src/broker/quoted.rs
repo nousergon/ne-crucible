@@ -20,7 +20,7 @@ const QUOTES: &str = "quotes.json";
 const BROKER: &str = "broker.json";
 
 /// The pretended broker at the prices of now. It looks at the clock and at the prices each time it is asked, and never goes by
-/// what they were before. After the close it takes no order and fills none. One can still be called back, as at a real broker.
+/// what they were before. After the close it refuses each order and fills none. One can still be called back, as at a real broker.
 pub struct Quoted<'a> {
     pub inner: Pretend,
     folder: PathBuf,
@@ -44,7 +44,7 @@ impl<'a> Quoted<'a> {
             priced: BTreeSet::new(),
             lost: false,
         };
-        new.change(|_| Ok(()))?;
+        new.keep(new.inner.clone())?;
         Ok(new)
     }
 
@@ -66,6 +66,13 @@ impl<'a> Quoted<'a> {
         self.known()?;
         let mut next = self.inner.clone();
         how(&mut next)?;
+        if next == self.inner {
+            return Ok(());
+        }
+        self.keep(next)
+    }
+
+    fn keep(&mut self, next: Pretend) -> Result<(), Fault> {
         let text = serde_json::to_vec(&next)?;
         // A number that isn't one would be written as nothing.
         if journal::whole::<Pretend>(&text).is_none() {
@@ -133,12 +140,12 @@ impl World for &Shared<'_> {
 
 impl Broker for Quoted<'_> {
     fn account(&mut self) -> Result<Account, Fault> {
-        self.known()?;
+        self.now()?;
         self.inner.account()
     }
 
     fn held(&mut self) -> Result<ByName<u64>, Fault> {
-        self.known()?;
+        self.now()?;
         self.inner.held()
     }
 
@@ -148,28 +155,26 @@ impl Broker for Quoted<'_> {
     }
 
     fn orders(&mut self) -> Result<Vec<Known>, Fault> {
-        self.known()?;
+        self.now()?;
         self.inner.orders()
     }
 
     fn place(&mut self, ticket: &Ticket) -> Result<(), Fault> {
-        let Some(priced) = self.now()? else {
-            return Err(Fault::Rule("the market is closed".into()));
-        };
-        let waits = !priced.contains(&ticket.key.name);
-        if waits && ticket.stop.is_some() {
-            return Err(Fault::Rule("a stop needs a price of now".into()));
-        }
+        let priced = self.now()?;
+        let name = ticket.key.name.clone();
         self.change(|inner| {
-            // As at a real broker it waits for a price.
-            if waits {
-                inner.slow.insert(ticket.key.name.clone());
-            }
+            // As at a real broker it is refused after the close, and without a price it is taken and waits for one.
+            match priced {
+                None => inner.refused.insert(name),
+                Some(priced) => !priced.contains(&name) && inner.asleep.insert(name),
+            };
             inner.place(ticket)
         })
     }
 
     fn cancel(&mut self, key: &Key) -> Result<(), Fault> {
+        // A stop that the price has reached, or an order that waited for one, is filled and can't be called back.
+        self.now()?;
         self.change(|inner| inner.cancel(key))
     }
 }
@@ -226,8 +231,8 @@ mod tests {
             broker.prices(&both).unwrap().is_empty(),
             "it has the price of the morning"
         );
-        // Nobody knows its price now, so a stop isn't compared with it and the sale waits.
-        assert!(broker.place(&ticket("OLD", Kind::Stop(1), 5, Some(11.0))).is_err());
+        // Nobody knows its price now, so the stop isn't compared with the old one, and both wait.
+        broker.place(&ticket("OLD", Kind::Stop(1), 2, Some(11.0))).unwrap();
         broker.place(&ticket("OLD", Kind::Sell, 3, None)).unwrap();
         assert_eq!(broker.inner.held["OLD"], 5);
         write(&folder, "OLD", 12.0);
@@ -246,16 +251,15 @@ mod tests {
         open.set(false);
         write(&folder, "NEW", 2.0);
         assert!(again.prices(&both).unwrap().is_empty());
-        assert!(again.place(&ticket("OLD", Kind::Sell, 1, None)).is_err());
-        assert_eq!(again.inner, broker.inner);
-
-        // It called an order back after the close.
+        again.place(&ticket("NEW", Kind::Sell, 1, None)).unwrap();
+        assert_eq!((again.inner.cash, again.inner.held["NEW"]), (broker.inner.cash, 10));
+        assert!(!again.orders().unwrap().last().unwrap().open, "it is there tomorrow");
         again.cancel(&ticket("NEW", Kind::Stop(1), 10, None).key).unwrap();
-        assert_ne!(again.inner, broker.inner);
 
         // Nobody knows whether the last change was written down, and it goes on all the same.
         open.set(true);
         fs::remove_dir_all(folder).unwrap();
+        assert!(broker.cancel(&ticket("NEW", Kind::Stop(1), 10, None).key).is_err());
         assert!(broker.place(&ticket("NEW", Kind::Sell, 1, None)).is_err());
         assert!(broker.held().is_err() && broker.orders().is_err() && broker.account().is_err());
         assert!(broker.prices(&both).is_err());

@@ -22,6 +22,8 @@ pub struct Pretend {
     prices: ByName<f64>,
     /// Orders for these names stay open until `fill`.
     pub slow: BTreeSet<String>,
+    /// Nobody knows the prices of these names now. Their orders and stops are taken, and wait for `awake`.
+    pub asleep: BTreeSet<String>,
     /// Orders for these names are refused.
     pub refused: BTreeSet<String>,
     /// While it is set, nothing answers.
@@ -59,7 +61,7 @@ impl Pretend {
     /// The name has a price of now again. An order that waited for it is filled at it, as at a real broker.
     pub fn awake(&mut self, name: &str, at: f64) -> Result<(), Fault> {
         self.price(name, at)?;
-        self.slow.remove(name);
+        self.asleep.remove(name);
         let waits = self
             .orders
             .iter()
@@ -197,7 +199,7 @@ impl Broker for Pretend {
             ending: false,
         });
         let at = match ticket.stop {
-            _ if refused => return Ok(()),
+            _ if refused || self.asleep.contains(&name) => return Ok(()),
             // A stop that the price has reached already doesn't wait for the next price.
             Some(stop) => match self.prices.get(&name) {
                 Some(at) if *at <= stop => Ok(*at),
@@ -301,9 +303,9 @@ mod tests {
     #[test]
     fn an_order_goes_at_a_price_of_yesterday() -> Result<(), Fault> {
         let mut broker = Pretend::new("PAPER", 1000.0, [("OLD".to_owned(), 10)].into());
-        broker.price("OLD", 50.0)?;
+        broker.price("OLD", 40.0)?;
         broker.price("NEW", 5.0)?;
-        broker.slow.extend(["OLD".into(), "NEW".into()]);
+        broker.asleep.extend(["OLD".into(), "NEW".into()]);
         broker.place(&ticket("OLD", Kind::Stop(1), 10, Some(45.0)))?;
         broker.place(&ticket("NEW", Kind::Buy, 10, None))?;
         assert!(broker.orders()?.iter().all(|of| of.open));
@@ -311,7 +313,7 @@ mod tests {
         broker.awake("OLD", 44.0)?;
         broker.awake("NEW", 6.0)?;
         assert_eq!((broker.cash, broker.held.len()), (1000.0 + 440.0 - 60.0, 1));
-        assert!(broker.slow.is_empty() && broker.orders()?.iter().all(|of| !of.open));
+        assert!(broker.asleep.is_empty() && broker.orders()?.iter().all(|of| !of.open));
         Ok(())
     }
 
