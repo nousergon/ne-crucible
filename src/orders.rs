@@ -41,7 +41,7 @@ pub struct Inputs {
     pub prices: ByName<f64>,
     /// Names that an earlier order of ours bought. They may be sold when the book drops them.
     pub ours: BTreeSet<String>,
-    /// Names whose weight the book leaves as it is. They keep their shares, whatever rounding makes of the weight.
+    /// Names that keep their shares, because the book leaves their weight as it is or changes it too little.
     pub kept: BTreeSet<String>,
     pub max_order: f64,
     pub max_session: f64,
@@ -131,6 +131,12 @@ fn fit(weights: &ByName<f64>) -> Result<(), Refused> {
         return Err(Refused::OverALimit("all weights together".into()));
     }
     Ok(())
+}
+
+/// E25: a change of a holding that the book goes on with isn't worth an order if it is worth less than `least`. What came or goes
+/// whole always has one.
+pub fn too_small(wanted: u64, held: u64, price: f64, least: f64) -> bool {
+    held > 0 && wanted > 0 && (wanted.abs_diff(held) as f64) * price < least
 }
 
 pub fn plan(of: &Inputs) -> Result<Plan, Refused> {

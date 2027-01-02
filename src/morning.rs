@@ -10,7 +10,7 @@ use crate::{
     hard_risk::Limits,
     lineup::{Known, lineup},
     opening::{Notes, Position, opening},
-    orders::{ByName, Inputs, ROUNDING, Refused, is_price, plan, price},
+    orders::{ByName, Inputs, ROUNDING, Refused, is_price, plan, price, shares, too_small},
     portfolio::{DUST, Day},
     risk::Risk,
     session::Session,
@@ -143,14 +143,25 @@ impl Morning {
         let worth = |of: &Position| of.shares as f64 * of.price;
         let rounding = ROUNDING * of.positions.len() as f64;
         let fits = of.positions.values().map(worth).sum::<f64>() <= open.money + rounding;
-        let changes = names.names.iter().zip(&names.stocks).zip(&book.weights);
-        let kept = changes.filter(|((_, stock), weight)| fits && (*weight - stock.held).abs() < DUST);
-        let kept = kept.map(|((name, _), _)| name.clone()).collect();
+        let least = set.rebalance_band_pct.unwrap_or_default() * open.money;
+        let mut kept = BTreeSet::new();
+        let mut steps: ByName<f64> = by_name(&names.names, &book.left_out);
+        for ((name, stock), weight) in names.names.iter().zip(&names.stocks).zip(&book.weights) {
+            let step = *weight - stock.held;
+            if fits && step.abs() < DUST {
+                kept.insert(name.clone());
+            } else if let Some(of) = of.positions.get(name)
+                && too_small(shares(weight * open.money, of.price), of.shares, of.price, least)
+            {
+                kept.insert(name.clone());
+                // The one order of a quiet day may take it.
+                steps.insert(name.clone(), step);
+            }
+        }
         let mut weights: ByName<f64> = by_name(&names.names, &book.weights);
         let cash = weights.remove(CASH).unwrap_or_default();
         // It stands for the market in the model. Nobody trades it.
         weights.remove(&recipe.benchmark);
-        let steps = by_name(&names.names, &book.left_out).into_iter();
         let eligible = names
             .names
             .iter()
@@ -161,7 +172,7 @@ impl Morning {
             fallback: book.fallback,
             unknown,
             left_out: LeftOut {
-                steps: steps.filter(|(_, step)| *step != 0.0).collect(),
+                steps: steps.into_iter().filter(|(_, step)| *step != 0.0).collect(),
                 cash,
                 cash_kept: set.cash_sleeve_pct,
                 largest: set.max_position_pct.unwrap_or(1.0),
@@ -452,16 +463,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_small_sale_that_the_book_needs_is_left_out() -> Result<(), Fault> {
-        // It weighs more than half of the book, which is the most.
-        let day = orders("0.95", 10.4, &bars())?;
-        assert_eq!(said(&day), [("AAA", Side::Sell, 2, false)]);
+    fn a_sale_of_less_than_the_band_goes_or_one_of_more_does_not() -> Result<(), Fault> {
+        // It weighs more than half of the book, which is the most, by two shares.
+        let sells = |band: &str| -> Result<Vec<u64>, Fault> {
+            let day = orders(band, 10.4, &bars())?;
+            let day = day.iter().filter(|of| of.order.name == "AAA");
+            Ok(day.map(|of| of.order.shares).collect())
+        };
+        assert_eq!((sells("0.02")?, sells("0.03")?), (vec![2], vec![]));
         // It is worth 600, and the book may be 595 in all, half of it in one name.
-        let yaml = SETTINGS.replace("BAND", "0.95");
+        let yaml = SETTINGS.replace("BAND", "0.02");
         let day = morning(&yaml, 595.0, 12.0, &bars())?.orders(&[("BBB".to_owned(), 10.0)].into())?;
-        assert_eq!(said(&day), [("AAA", Side::Sell, 26, false)]);
-        // The holding is the whole book and stays, but it is worth a fraction of a cent too much.
-        let mut yaml = SETTINGS.replace("BAND", "0.95");
+        assert_eq!(said(&day)[0], ("AAA", Side::Sell, 26, false));
+        // The holding is the whole book and stays, but it is worth a fraction of a cent too much. Without a band that counts.
+        let mut yaml = SETTINGS.replace("BAND", "null");
         for (from, to) in [
             ("cash_sleeve_pct: 0.1", "cash_sleeve_pct: 0.0"),
             ("max_position_pct: 0.5", "max_position_pct: null"),
