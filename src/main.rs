@@ -22,7 +22,7 @@ use ne_crucible::{
     features::{self, Bar, Company},
     gaps,
     learn::Archive,
-    live::{self, live},
+    live::{self, live, morning},
     model,
     portfolio::Day,
     rankings,
@@ -36,6 +36,8 @@ use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
 const USAGE: &str = "usage: compare|features|members|session|chain|hard-risk DAYS_FOLDER DAY... | write-features DAY_FOLDER OUT_FILE | write-features STORE DAY OUT_FILE | dry-run STORE DAY SCORES SETTINGS OUT_FILE [LAST_FILE] | score ARCHIVE RECIPES NAME [DAY] | choose ARCHIVE RECIPES NAME OTHER... | evening STORE ARCHIVE RECIPES NAME OTHER_SCORES | inputs ARCHIVE RECIPES NAME | book STORE ARCHIVE RECIPES NAME SETTINGS | spread STORE ARCHIVE | live STORE DAY SCORES SETTINGS DAY_FOLDER | account";
+/// What `live` begins with. It starts that itself.
+const LIVE_MORNING: &str = "live-morning";
 /// The dollar volume a name must trade in a day to count as liquid. Operator configuration.
 const LIQUIDITY_FLOOR: &str = "NE_CRUCIBLE_LIQUIDITY_FLOOR_USD";
 /// A Python with the libraries of `model/`, if it isn't the one that a release is installed with.
@@ -407,14 +409,17 @@ fn run(args: &[String]) -> Result<Outcome, Box<dyn Error>> {
             dry_run(&files, day, liquidity_floor()?)?;
             return Ok(Outcome::Same);
         }
-        [command, store, day, scores, settings, folder] if command == "live" => {
+        [command, store, day, scores, settings, folder] if command == "live" || command == LIVE_MORNING => {
             let files = live::Files {
                 store: Path::new(store),
                 scores: Path::new(scores),
                 settings: Path::new(settings),
                 folder: Path::new(folder),
             };
-            live(&files, day, liquidity_floor()?)?;
+            match &**command {
+                LIVE_MORNING => morning(&files, day, liquidity_floor()?)?,
+                _ => live(&files, day, LIVE_MORNING)?,
+            }
             return Ok(Outcome::Same);
         }
         [command, archive, recipes, name, day @ ..] if command == "score" && day.len() < 2 => {

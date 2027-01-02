@@ -169,9 +169,11 @@ The day begins with the account that the engine this replaces had that morning, 
 | `journal/`, `broker.json` | The plan, each order before it goes, and the pretended account |
 | `end.json` | Written after the close: the account, each order, and what was not sent |
 
-If a run breaks off, start it again: it goes on with the plan and the orders in the folder. If a name that the book wants
+A day that broke off is over. What it had seen of the prices is gone, so `live` refuses a folder in which a day was begun, and the
+files say how far it came. If a name that the book wants
 or holds has no price within five minutes of the start, there are no orders for the book on the day, only stops. An order whose
-name has no price at its moment waits for the next one. What is held without a price at the close is named in `end.json`.
+name has no price at its moment waits for the next one. What is held and had no
+price in the last five minutes before the close is named in `end.json`.
 
 ## Release
 

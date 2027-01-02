@@ -24,7 +24,7 @@ const BROKER: &str = "broker.json";
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct Kept {
     pub broker: Pretend,
-    /// The minute at which each name last had a price of now.
+    /// The minute of each name's newest price.
     seen: ByName<Time>,
 }
 
@@ -42,8 +42,12 @@ pub struct Quoted<'a> {
 }
 
 impl<'a> Quoted<'a> {
-    /// A new one, which is written down at once. `folder` is that of the day, where the prices come too.
+    /// A new one, which is written down at once, and never in the place of another. `folder` is that of the day, where the
+    /// prices come too.
     pub fn new(broker: Pretend, folder: &Path, day: Date, world: &'a Shared<'a>) -> Result<Self, Fault> {
+        if folder.join(BROKER).exists() {
+            return Err(Fault::Input("the folder has a pretended broker already".into()));
+        }
         let seen = ByName::new();
         let mut new = Self::with(Kept { broker, seen }, folder, day, world);
         new.keep(new.kept.clone())?;
@@ -77,14 +81,15 @@ impl<'a> Quoted<'a> {
         if self.lost {
             return Err(Fault::Input("nobody knows what the pretended broker has".into()));
         }
-        let prices = quotes::now(&self.folder.join(QUOTES), self.day);
+        let (age, prices) = quotes::now(&self.folder.join(QUOTES), self.day);
         let now = self.world.borrow_mut().time();
         let mut next = self.kept.clone();
         let mut priced = None;
         if let Some(now) = now {
+            let written = now.saturating_sub(age.as_secs() as Time);
             for (name, at) in &prices {
                 next.broker.awake(name, *at)?;
-                next.seen.insert(name.clone(), now - now % 60);
+                next.seen.insert(name.clone(), written - written % 60);
             }
             priced = Some(prices.into_keys().collect());
         }
@@ -113,7 +118,7 @@ impl<'a> Quoted<'a> {
         self.answer(|_, _| Ok(()))
     }
 
-    /// What is held and has had no price since then.
+    /// What is held and has no price of then or later.
     pub fn unpriced(&self, since: Time) -> Vec<String> {
         let held = self.kept.broker.held.keys();
         held.filter(|name| self.kept.seen.get(*name).is_none_or(|at| *at < since))
@@ -265,6 +270,7 @@ mod tests {
         open.set(1);
         broker.place(&ticket("NEW", Kind::Stop(1), 10, Some(3.0))).unwrap();
 
+        assert!(Quoted::new(Pretend::default(), &folder, day, &world).is_err());
         let mut again = Quoted::again(&folder, day, &world).unwrap();
         assert!(again.kept.broker == broker.kept.broker && again.kept.broker.cash == 100.0 + 36.0 - 40.0);
         assert_eq!(
